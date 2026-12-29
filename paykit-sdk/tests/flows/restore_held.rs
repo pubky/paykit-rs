@@ -20,8 +20,8 @@ use pubky_dispatch_client::testing::{Fault, Router, ScriptedDispatch, TestSigner
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
 
 use crate::common::{
-    asked, draft, endpoint, pay_hanging, receive_message, request_from, store, FailingRecordReads,
-    World,
+    asked, draft, endpoint, pay_hanging, receive_message, received_request, request_from, store,
+    FailingRecordReads, World,
 };
 use crate::{allowances, outcome_record, periods, publishing};
 
@@ -170,10 +170,7 @@ async fn released(app: &mut Paykit, id: &str) {
 /// The shop's cancellation of the request it sent, recorded in its sale and queued, never
 /// sent: the wallet and the shop, the request, the sale's record key and the cancellation.
 async fn queued_cancellation(w: &World) -> (Paykit, Paykit, RequestRef, [u8; 32], String) {
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (wallet, mut shop, request) = received_request(w, "1").await;
     let sale = shop.payee_activity().await.unwrap()[0].record;
     shop.app_mut().hold_queued(&w.alice_id()).await.unwrap();
     let id = shop.cancel_sent_request(&sale, None).await.unwrap();
@@ -913,10 +910,7 @@ pub(super) async fn carried_proof(
     (AttemptId, String),
     PaykitBackup,
 ) {
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, shop, request) = received_request(w, "1").await;
     wallet.app_mut().hold_queued(&w.bob_id()).await.unwrap();
     let outcome = wallet
         .pay_request(&request, PayOptions::default())
@@ -1026,10 +1020,7 @@ async fn test_restore_held_proof_waits_for_a_stored_receipt_not_placed() {
 #[tokio::test]
 async fn test_restore_held_paid_proof_withdrawn_then_credited_once() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     w.rail.settle(&attempt_id, true);
     let Some(RailOutcome::Paid(paid)) = w.rail.payment(attempt_id).await.unwrap() else {
@@ -1369,10 +1360,7 @@ async fn queue_unrecorded_stop(
 }
 
 async fn unrecorded_rejection(w: &World) -> (Paykit, RequestRef, String, PaykitBackup) {
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(w, "1").await;
     let stop = queue_unrecorded_rejection(&mut wallet, &request).await;
     let backup = wallet.backup().await.unwrap();
     (wallet, request, stop, backup)
@@ -1463,10 +1451,7 @@ async fn test_restore_held_paused_wallet_gives_up_nothing_past_thirty_days() {
 #[tokio::test]
 async fn test_restore_held_cancellation_withdrawn_silently_after_the_payer_rejects() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     let sale = shop.payee_activity().await.unwrap()[0].record;
     shop.app_mut().hold_queued(&w.alice_id()).await.unwrap();
     let id = shop.cancel_sent_request(&sale, None).await.unwrap();

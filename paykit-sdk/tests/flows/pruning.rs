@@ -7,16 +7,13 @@ use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::claims::RECONCILIATION_MS;
 use pubky_dispatch_core::records::DAY_MS;
 
-use crate::common::{draft, request_from, World};
+use crate::common::{draft, received_request, request_from, World};
 
 /// Alice's wallet pays bob's request, which expires a day from now, with the rail doing
 /// `behaviour`. Returns the wallet.
 async fn paid(w: &World, behaviour: Behaviour) -> Paykit {
     let hang = matches!(behaviour, Behaviour::Hang);
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(w, "1").await;
     w.rail.next(behaviour);
     let outcome = wallet
         .pay_request(&request, PayOptions::default())

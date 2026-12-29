@@ -12,7 +12,10 @@ use pubky_dispatch_core::claims::{Basis, ClaimStatus, ClaimView, EntryKind};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::DAY_MS;
 
-use crate::common::{draft, pay_hanging, request_from, store, FinishRestore, World};
+use crate::common::{
+    draft, pay_hanging, received_request, request_from, store, FinishRestore, World,
+};
+use crate::paid_after_failure::orphan;
 
 /// Past a request's deadline, a day after it was sent, and the 30 days its claim is kept.
 const PAST_THE_CLAIM_MS: u64 = 32 * DAY_MS;
@@ -114,24 +117,11 @@ async fn test_notices_paid_after_the_user_resolved_unknown_then_failed_raises_on
         )
         .with_history(true),
     );
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     // `unknown` is for an attempt orphaned on its claim.
-    let orphan_after_s = wallet
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .unwrap()
-        .view
-        .attempt(&attempt_id.to_bytes())
-        .unwrap()
-        .orphan_after;
-    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    orphan(&w, &mut wallet, &obligation, attempt_id).await;
     for resolution in [Resolution::Unknown, Resolution::Failed] {
         wallet
             .resolve_attempt(
@@ -190,24 +180,11 @@ async fn test_notices_claim_failure_read_by_an_unwritten_outcome_outlives_the_cl
         )
         .with_history(true),
     );
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     // `unknown` is for an attempt orphaned on its claim.
-    let orphan_after_s = wallet
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .unwrap()
-        .view
-        .attempt(&attempt_id.to_bytes())
-        .unwrap()
-        .orphan_after;
-    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    orphan(&w, &mut wallet, &obligation, attempt_id).await;
     let confirmed = pubky_dispatch_client::app::UserConfirmed::new;
     wallet
         .resolve_attempt(&obligation, attempt_id, Resolution::Unknown, confirmed())
@@ -379,10 +356,7 @@ async fn test_notices_late_receipt_raised_by_an_owner_restored_from_before_the_f
     // The wallet's backup predates the payment: restored, it has no journal entry of the
     // attempt, and holds the failure from the claim view its reconcile reads.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     let backup = wallet.backup().await.unwrap();
     w.rail.next(Behaviour::Fail);
     let PayOutcome::Failed { attempt_id, .. } = wallet
@@ -546,10 +520,7 @@ async fn test_notices_receipt_claim_read_settled_keeps_its_mark() {
     // then, as of any read, though the client tells no change of the claim (Paykit spec 7.2,
     // Kept proofs).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     let paid = wallet.pay_request(&request, PayOptions::default()).await;
     assert!(matches!(paid.outcome, Ok(PayOutcome::Paid { .. })));
     let obligation = wallet.payments().await.unwrap()[0].obligation;
@@ -722,10 +693,7 @@ async fn test_notices_receipt_within_the_claim_settles_it_and_raises_none() {
 #[tokio::test]
 async fn test_notices_late_receipt_of_a_payment_written_done_raises_none() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     let outcome = wallet
         .pay_request(&request, PayOptions::default())
         .await

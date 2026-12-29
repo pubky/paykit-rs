@@ -16,6 +16,7 @@ use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::enc::b64;
 
 use crate::common::{draft, request_from, World};
+use crate::paid_after_failure::orphan;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
 use pubky_dispatch_core::claims::ClaimStatus;
 use pubky_dispatch_core::records::RemovedApp;
@@ -268,17 +269,7 @@ async fn test_other_app_failed_attempt_written_failed_by_a_third_app_holds() {
         .unwrap()
         .attempt_id();
     let obligation = first.payments().await.unwrap()[0].obligation;
-    let orphan_after_s = first
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .unwrap()
-        .view
-        .attempt(&attempt.to_bytes())
-        .unwrap()
-        .orphan_after;
-    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    orphan(&w, &mut first, &obligation, attempt).await;
     let maker = first.app_id();
     let now = w.clock.now_ms();
     w.alice
@@ -511,17 +502,7 @@ async fn unknown_by_another_app(w: &World) -> (Paykit, RequestRef, AttemptId) {
         .unwrap()
         .attempt_id();
     let obligation = first.payments().await.unwrap()[0].obligation;
-    let orphan_after_s = first
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .unwrap()
-        .view
-        .attempt(&attempt.to_bytes())
-        .unwrap()
-        .orphan_after;
-    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    orphan(w, &mut first, &obligation, attempt).await;
     second.receive(None).await.unwrap();
     second
         .resolve_attempt(
@@ -683,17 +664,7 @@ async fn test_other_app_unknown_attempt_this_apps_own_answered_paid_is_written_d
         .unwrap()
         .attempt_id();
     let obligation = first.payments().await.unwrap()[0].obligation;
-    let orphan_after_s = first
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .unwrap()
-        .view
-        .attempt(&attempt.to_bytes())
-        .unwrap()
-        .orphan_after;
-    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    orphan(&w, &mut first, &obligation, attempt).await;
     first
         .resolve_attempt(
             &obligation,
@@ -752,17 +723,7 @@ async fn own_paying_entry_over_unknown_by_another_app(history_paid: bool) {
         .unwrap()
         .attempt_id();
     let obligation = first.payments().await.unwrap()[0].obligation;
-    let orphan_after_s = first
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .unwrap()
-        .view
-        .attempt(&attempt.to_bytes())
-        .unwrap()
-        .orphan_after;
-    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    orphan(&w, &mut first, &obligation, attempt).await;
     second.receive(None).await.unwrap();
     second
         .resolve_attempt(
@@ -843,17 +804,7 @@ async fn test_other_app_unknown_over_own_paying_entry_pending_then_past_history_
         .unwrap()
         .attempt_id();
     let obligation = first.payments().await.unwrap()[0].obligation;
-    let orphan_after_s = first
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .unwrap()
-        .view
-        .attempt(&attempt.to_bytes())
-        .unwrap()
-        .orphan_after;
-    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    orphan(&w, &mut first, &obligation, attempt).await;
     second.receive(None).await.unwrap();
     second
         .resolve_attempt(

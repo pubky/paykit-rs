@@ -10,7 +10,7 @@ use paykit_sdk::{
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
 
-use crate::common::{draft, request_from, store, FinishRestore, World};
+use crate::common::{draft, received_request, request_from, store, FinishRestore, World};
 
 async fn shown(app: &Paykit, request: &RequestRef) -> paykit_sdk::HeldRequest {
     assert_eq!(
@@ -45,10 +45,7 @@ async fn restored(w: &World, backup: &PaykitBackup) -> Paykit {
 #[tokio::test]
 async fn test_hold_confirmation_payment_rejects_a_second_missed_item_at_the_same_time() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     missed(&w, &mut wallet).await;
     let confirmed = shown(&wallet, &request).await;
     let at = w.clock.now_ms();
@@ -79,10 +76,7 @@ async fn test_hold_confirmation_payment_rejects_a_second_missed_item_at_the_same
 #[tokio::test]
 async fn test_hold_confirmation_explicit_rejects_a_second_missed_item_at_the_same_time() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     missed(&w, &mut wallet).await;
     let confirmed = shown(&wallet, &request).await;
     let at = w.clock.now_ms();
@@ -149,10 +143,7 @@ async fn test_hold_confirmation_subscription_rejects_a_second_missed_item_at_the
 #[tokio::test]
 async fn test_hold_confirmation_rejects_another_restore_of_the_same_backup() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
     let first = restored(&w, &backup).await;
@@ -181,10 +172,7 @@ async fn test_hold_confirmation_rejects_another_restore_of_the_same_backup() {
 #[tokio::test]
 async fn test_hold_confirmation_current_payment_pays() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     missed(&w, &mut wallet).await;
     let confirmed = shown(&wallet, &request).await;
     let result = wallet
@@ -202,10 +190,7 @@ async fn test_hold_confirmation_current_payment_pays() {
 #[tokio::test]
 async fn test_hold_confirmation_current_explicit_confirmation_clears_hold() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     missed(&w, &mut wallet).await;
     let confirmed = shown(&wallet, &request).await;
     wallet
@@ -335,10 +320,7 @@ async fn test_hold_confirmation_reload_preserves_the_current_token() {
 async fn unread_epoch(missing: bool) {
     use pubky_dispatch_client::app::LocalWrite;
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     missed(&w, &mut wallet).await;
     let confirmed = shown(&wallet, &request).await;
     let original = wallet
@@ -412,10 +394,7 @@ async fn test_hold_confirmation_malformed_epoch_refuses() {
 #[tokio::test]
 async fn test_hold_confirmation_cancellation_overrides_a_current_token() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     missed(&w, &mut wallet).await;
     let confirmed = shown(&wallet, &request).await;
     let record = shop.payee_activity().await.unwrap()[0].record;
@@ -565,10 +544,7 @@ async fn restore_commit(after: bool) {
     use pubky_dispatch_client::store::{client_namespace, StateStore};
     use std::sync::atomic::Ordering;
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     missed(&w, &mut wallet).await;
     let confirmed = shown(&wallet, &request).await;
     let id = wallet.app_id();
@@ -655,10 +631,7 @@ async fn confirmation_applied_after_a_newer_hold(w: &World) -> (Paykit, RequestR
 /// kept batch lands when `confirm_newer`.
 async fn kept_confirmation_lands(w: &World, confirm_newer: bool) -> (Paykit, RequestRef) {
     use pubky_dispatch_client::testing::Fault;
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(w, "1").await;
     missed(w, &mut wallet).await;
     let confirmed = shown(&wallet, &request).await;
     w.alice.dispatch().fail_next(Fault::Unanswered {

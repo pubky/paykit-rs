@@ -8,7 +8,9 @@ use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{AppScopes, PaidFor, PayOptions, PayOutcome, UnrequestedPayment};
 use pubky_dispatch_client::clock::Clock;
 
-use crate::common::{btc, day_window, draft, endpoint, list_version, request_from, store, World};
+use crate::common::{
+    btc, day_window, draft, endpoint, list_version, received_request, request_from, store, World,
+};
 
 /// The payer and the payee of each proof check so far, in the order of the calls.
 fn checked(w: &World) -> Vec<([u8; 32], [u8; 32])> {
@@ -44,10 +46,7 @@ fn stating_carol(w: &World) -> serde_json::Map<String, serde_json::Value> {
 #[tokio::test]
 async fn test_method_facts_one_time_request() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     // What the proof object states changes neither side's identities.
     w.rail.set_next_proof(stating_carol(&w));
     let outcome = wallet

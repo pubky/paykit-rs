@@ -6,7 +6,7 @@ use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{PayOptions, PayOutcome, Refusal, RequestStatus};
 use pubky_dispatch_client::clock::Clock;
 
-use crate::common::{draft, inject_raw_value, pay_hanging, request_from, World};
+use crate::common::{draft, inject_raw_value, pay_hanging, received_request, request_from, World};
 
 #[tokio::test]
 async fn test_wallets_race_and_exactly_one_pays() {
@@ -664,10 +664,7 @@ async fn test_wallets_status_shows_the_records_cancellation_over_a_kept_open_att
 #[tokio::test]
 async fn test_wallets_receipt_waits_for_its_proof_before_reading_an_unseen_claim() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
 
@@ -1055,10 +1052,7 @@ async fn test_wallets_live_attempt_of_an_app_the_wallet_has_not_seen_join_is_bei
     // orphaned (Dispatch spec 10.2): paying is refused as being handled by the other wallet,
     // and the request shows the same (Paykit spec 7.1, 8.5).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let mut phone = w.wallet("phone").await;
     phone.receive(None).await.unwrap();
     w.rail.next(Behaviour::Hang);

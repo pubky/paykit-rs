@@ -12,7 +12,8 @@ use pubky_dispatch_client::transport::Transport;
 use pubky_dispatch_core::message::MessagePlaintext;
 
 use crate::common::{
-    asked, draft, refuse_writes, request_from, store, FinishRestore, ListsStore, ReadHook, World,
+    asked, draft, received_request, refuse_writes, request_from, store, FinishRestore, ListsStore,
+    ReadHook, World,
 };
 use crate::stored::kept;
 
@@ -8856,10 +8857,7 @@ async fn test_blocked_return_settled_check_waits_for_a_record_that_does_not_read
     // the record reads again the next check marks it `manual_only`: an automatic payment of it
     // only waits, and no pay call is made.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let target = request_record_target(&request);
     let key = wallet.app().record_key(&target).unwrap();
     let readable = wallet

@@ -8,16 +8,15 @@ use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::records::RemovedApp;
 
-use crate::common::{btc, draft, endpoint, list_version, request_from, World, HOUR_MS};
+use crate::common::{
+    btc, draft, endpoint, list_version, received_request, request_from, World, HOUR_MS,
+};
 use crate::request_destination::{lightning_list, public, publish_endpoints, LIGHTNING};
 
 #[tokio::test]
 async fn test_destinations_from_a_revoked_app_refused() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, shop, request) = received_request(&w, "1").await;
 
     // Bob's signer revokes the shop app; its request is still held.
     let shop_id = shop.app_id();
@@ -54,10 +53,7 @@ async fn test_destinations_from_a_revoked_app_refused() {
 #[tokio::test]
 async fn test_destinations_from_a_current_app_paid() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     // Another app of bob's added meanwhile doesn't change the shop's standing.
     let _other = w.labelled_shop("other", "other").await;
     let outcome = wallet
@@ -75,10 +71,7 @@ async fn test_destinations_from_a_current_app_paid() {
 async fn test_destinations_identity_source_expires_at_ten_minutes() {
     for age in [10 * 60_000 - 1, 10 * 60_000] {
         let w = World::new();
-        let mut wallet = w.wallet("wallet").await;
-        let mut shop = w.shop().await;
-        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-        wallet.receive(None).await.unwrap();
+        let (mut wallet, _shop, request) = received_request(&w, "1").await;
         let first = wallet
             .app_mut()
             .identity_of(&w.bob_id(), true)
@@ -114,10 +107,7 @@ async fn test_destinations_identity_source_expires_at_ten_minutes() {
 #[tokio::test]
 async fn test_destinations_identity_source_at_zero_is_required_before_payment() {
     let w = World::at(0);
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
 
     // Only the directory has supplied this higher, honestly signed version.
     let higher = w.bob_directory_version(&mut wallet).await;
@@ -170,10 +160,7 @@ async fn test_destinations_identity_source_at_zero_is_required_before_payment() 
 #[tokio::test]
 async fn test_destinations_request_endpoint_paid_without_the_dispatch_confirmation() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     // The payee's Dispatch can't be reached, but its Homeserver gives a fresh identity.json
     // listing the shop: the request's own endpoint is paid without the Dispatch's
     // confirmation, which only public endpoints need (Dispatch spec 4.3, Paykit spec 7.2).
@@ -194,10 +181,7 @@ async fn test_destinations_request_endpoint_paid_without_the_dispatch_confirmati
 #[tokio::test]
 async fn test_destinations_own_identity_missing_for_over_60s_refused() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     // The wallet's own identity.json was confirmed, then goes missing from its Homeserver
     // for more than 60 s: no read confirms the copy held any more (Paykit spec 4, Dispatch
     // spec 12.6), so the payment is refused before any write and the rail is never called.
@@ -229,10 +213,7 @@ async fn test_destinations_own_identity_missing_for_over_60s_refused() {
 #[tokio::test]
 async fn test_destinations_own_identity_confirmed_under_60s_ago_paid() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     // Missing now, but confirmed 30 s ago: within the 60 s the payment goes on.
     wallet.app_mut().refresh_identity().await.unwrap();
     w.homeserver
@@ -1594,10 +1575,7 @@ async fn test_destinations_confirmed_transfer_quoted_again_differently_refused_a
     // amount, nothing paid. Confirmed at 3, it is paid, once.
     let w = World::new();
     w.rail.set_transfer_amount(Some(crate::common::btc("2")));
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let refused = wallet
         .pay_request(&request, PayOptions::default())
         .await

@@ -16,8 +16,10 @@ use pubky_dispatch_client::store::{client_namespace, KeyValue, StateStore, Write
 use pubky_dispatch_client::testing::Fault;
 
 use crate::common::{
-    draft, finish_listing, list_version, pay_hanging, request_from, store, FinishRestore, World,
+    draft, finish_listing, list_version, pay_hanging, received_request, request_from, store,
+    FinishRestore, World,
 };
+use crate::paid_after_failure::orphan;
 
 pub(crate) async fn restored(w: &World, backup: &paykit_sdk::PaykitBackup) -> Paykit {
     let mut app = Paykit::restore(
@@ -546,10 +548,7 @@ async fn test_restore_same_backup_twice_is_clean_when_nobody_else_acted() {
     use pubky_dispatch_client::app::{AppEvent, HeldCursor};
     for read_between in [false, true] {
         let w = World::new();
-        let mut wallet = w.wallet("wallet").await;
-        let mut shop = w.shop().await;
-        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-        wallet.receive(None).await.unwrap();
+        let (mut wallet, _shop, request) = received_request(&w, "1").await;
         let backup = wallet.backup().await.unwrap();
         drop(wallet);
         let sent = w.bob.dispatch().entries_from(&w.alice_id());
@@ -591,10 +590,7 @@ async fn test_restore_same_backup_twice_is_clean_when_nobody_else_acted() {
 #[tokio::test]
 async fn test_restore_reconciles_a_payment_made_after_the_backup() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let backup = wallet.backup().await.unwrap();
 
     // Paid after the backup, then the device is lost before the outcome is written.
@@ -644,10 +640,7 @@ async fn test_restore_reconciles_a_payment_made_after_the_backup() {
 #[tokio::test]
 async fn test_restore_resolves_a_restored_journal_entry_and_sends_its_proof() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     // The backup holds the journal with the payment in flight.
     let backup = wallet.backup().await.unwrap();
@@ -678,10 +671,7 @@ async fn test_restore_restored_entry_found_paid_stays_paid_once_the_history_forg
     // is still refused as paid, not shown as a doubt the user may pay over (Paykit spec 7.1,
     // No new attempt once paid).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let backup = wallet.backup().await.unwrap();
     // The device is restored from the backup while the payment is still pending at the
@@ -735,10 +725,7 @@ async fn test_restore_restored_failure_found_paid_stays_paid_once_the_history_fo
     // entry keeps that answer: once the method's history no longer lists the payment, the
     // obligation is still refused as paid (Paykit spec 7.1, No new attempt once paid).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let backup = wallet.backup().await.unwrap();
     let mut app = restored(&w, &backup).await;
@@ -800,10 +787,7 @@ async fn test_restore_restored_failure_found_paid_keeps_its_claim_failure_throug
     // reads as made after `failed` was on its claim: a receipt that comes once the claim is
     // gone tells the user (Paykit spec 7.2, What a payment method declares).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
@@ -864,10 +848,7 @@ async fn test_restore_restored_failure_found_paid_keeps_its_claim_failure_throug
 #[tokio::test]
 async fn test_restore_unresolvable_attempt_stays_doubtful() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let backup = wallet.backup().await.unwrap();
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     drop(wallet);
@@ -930,10 +911,7 @@ async fn paid_after_the_backup(
 #[tokio::test]
 async fn test_restore_paid_attempt_after_the_backup_writes_and_sends_its_proof() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     let (attempt_id, backup) =
         paid_after_the_backup(&w, &mut wallet, &request, PayOptions::default()).await;
     drop(wallet);
@@ -1009,10 +987,7 @@ async fn test_restore_rebuilt_payment_keeps_its_facts_no_longer_than_its_entry()
 #[tokio::test]
 async fn test_restore_paid_attempt_whose_outcome_write_fails_is_written_at_a_resume() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let (attempt_id, backup) =
         paid_after_the_backup(&w, &mut wallet, &request, PayOptions::default()).await;
     drop(wallet);
@@ -2657,10 +2632,7 @@ async fn test_restore_installs_both_layers_loadable() {
 #[tokio::test]
 async fn test_restore_failure_rebuilt_that_completed_after_all_sends_its_proof() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     let backup = wallet.backup().await.unwrap();
     // Paid after the backup; the method reports a failure, and the device is lost before
     // the outcome is written.
@@ -3564,10 +3536,7 @@ async fn restored_with_a_released_acceptance(
     delivered: bool,
 ) -> (World, Paykit, Paykit, paykit_sdk::RequestRef) {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     if !delivered {
         // Bob's Dispatch doesn't answer the delivery: the acceptance stays in the outbox.
         w.bob
@@ -3715,10 +3684,7 @@ async fn test_restore_bare_then_resume_sends_no_acceptance_the_record_holds() {
     // the record holding the acceptance and the proof. A bare restore that resumes first
     // lists the records, finds the acceptance placed, and sends no other.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     assert_eq!(acceptances_taken(&mut shop).await, 1);
     let backup = wallet.backup().await.unwrap();
@@ -4105,10 +4071,7 @@ async fn test_restore_refuses_a_payments_facts_under_another_attempts_key() {
     // attempt's key: a backup holding one payment's proof under another attempt's key would
     // make that attempt paid, so it is refused, writing nothing.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let paid = wallet
         .pay_request(&request, PayOptions::default())
         .await
@@ -4228,10 +4191,7 @@ async fn test_restore_refuses_journal_and_facts_disagreement_and_fills_missing_m
     // proof or payment time (writing nothing), while applying compatible missing metadata from
     // the facts (Paykit spec 7.2).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let PayOutcome::Paid { attempt_id, .. } = wallet
         .pay_request(&request, PayOptions::default())
         .await
@@ -5003,10 +4963,7 @@ async fn test_restore_fresh_store_keeps_an_issued_receipt_without_assuming_deliv
     // The signed receipt proves credit. After the original batch loses its answer, a
     // fresh installation cannot tell whether another copy finished the delivery.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     wallet
         .pay_request(&request, PayOptions::default())
         .await
@@ -5238,10 +5195,7 @@ async fn test_an_unanswered_receipt_keeps_its_batch_id_when_saving_the_applicati
 async fn test_restore_shared_receipt_alone_does_not_create_a_delivery() {
     // The shared receipt survives restore. Its presence alone cannot establish an original delivery.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     wallet
         .pay_request(&request, PayOptions::default())
         .await
@@ -6033,10 +5987,7 @@ async fn test_restore_attempt_whose_batch_never_reached_the_claim_is_judged_by_t
                 .with_history(true),
             );
         }
-        let mut wallet = w.wallet("wallet").await;
-        let mut shop = w.shop().await;
-        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-        wallet.receive(None).await.unwrap();
+        let (mut wallet, _shop, request) = received_request(&w, "1").await;
         w.alice
             .dispatch()
             .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
@@ -6093,10 +6044,7 @@ async fn test_restore_attempt_no_claim_shows_resolved_paid_by_the_user_is_never_
         )
         .with_history(true),
     );
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     w.alice
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
@@ -6341,10 +6289,7 @@ async fn test_restore_in_place_keeps_the_users_done_given_after_the_backup() {
         )
         .with_history(true),
     );
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     w.alice
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
@@ -6409,10 +6354,7 @@ async fn test_restore_in_place_keeps_the_users_done_the_backup_holds() {
         )
         .with_history(true),
     );
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     w.alice
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
@@ -6482,10 +6424,7 @@ async fn test_restore_in_place_keeps_a_sent_proof_over_the_users_done() {
     // it sent: the user's `done` never displaces a proof, and no second proof is sent
     // (Paykit spec 7.2).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let paid = wallet
         .pay_request(&request, PayOptions::default())
         .await
@@ -6994,17 +6933,7 @@ async fn claim_failure_after_the_backup(
     let open = wallet.backup().await.unwrap();
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     // `unknown` is for an attempt orphaned on its claim.
-    let orphan_after_s = wallet
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .unwrap()
-        .view
-        .attempt(&attempt_id.to_bytes())
-        .unwrap()
-        .orphan_after;
-    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    orphan(w, &mut wallet, &obligation, attempt_id).await;
     wallet
         .resolve_attempt(
             &obligation,

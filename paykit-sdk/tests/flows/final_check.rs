@@ -21,6 +21,7 @@ use crate::common::{
     day_window, draft, homeserver_copy, pay_hanging, request_from, ScriptedIdentityReads,
     SlowDispatch, World, BOB_ORIGIN,
 };
+use crate::paid_after_failure::orphan;
 
 type Hook = Box<dyn FnOnce() + Send>;
 
@@ -4418,17 +4419,7 @@ async fn paid_after_unknown_then_failed_cut_off(stopped: bool) {
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     // `unknown` is for an attempt orphaned on its claim.
-    let orphan_after_s = wallet
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .unwrap()
-        .view
-        .attempt(&attempt_id.to_bytes())
-        .unwrap()
-        .orphan_after;
-    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    orphan(&w, &mut wallet, &obligation, attempt_id).await;
     for resolution in [Resolution::Unknown, Resolution::Failed] {
         wallet
             .resolve_attempt(

@@ -29,7 +29,9 @@ use pubky_dispatch_client::testing::{ScriptedDispatch, DISPATCH_ORIGIN};
 use pubky_dispatch_core::claims::ClaimStatus;
 use pubky_dispatch_core::records::{Inbox, CLOCK_TOLERANCE_MS};
 
-use crate::common::{draft, pay_hanging, request_from, store, FinishRestore, World, ALICE_ORIGIN};
+use crate::common::{
+    draft, pay_hanging, received_request, request_from, store, FinishRestore, World, ALICE_ORIGIN,
+};
 use crate::restore::{is_refused, layer_of, nothing_restored, refused_restore, with_layer};
 
 /// The new service's key secret.
@@ -2061,10 +2063,7 @@ async fn test_provider_loss_request_paid_at_the_old_service_needs_confirmation_b
 #[tokio::test]
 async fn test_provider_loss_own_attempt_before_the_loss_stays_in_doubt() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     // This app attempts the request at the old service, and the method reports it failed:
     // the claim there is FREE again, its attempt `failed`.
     w.rail.next(Behaviour::Fail);
@@ -2160,10 +2159,7 @@ pub(crate) async fn restored(w: &World, backup: &PaykitBackup) -> Paykit {
 #[tokio::test]
 async fn test_provider_loss_doubt_survives_a_restore_from_a_backup_after_the_loss() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     w.clock.advance_ms(60_000);
     declare_loss(&w);
     follow_loss(&mut wallet).await;
@@ -2334,10 +2330,7 @@ async fn test_provider_loss_consent_to_one_attempt_pays_it_once_and_states_nothi
     // consent states nothing: no statement is kept, and the doubt ends only because the
     // claim at the new service is SETTLED. The same consent pays nothing more.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     w.clock.advance_ms(60_000);
     declare_loss(&w);
     follow_loss(&mut wallet).await;
@@ -2666,10 +2659,7 @@ async fn test_provider_loss_resume_never_repeats_a_handoff_from_before_the_loss(
         )
         .with_idempotent(true),
     );
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     // Handed off at the old service, its answer never coming: a resume on this idempotent
     // method without a history would repeat it.
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
@@ -2708,10 +2698,7 @@ async fn test_provider_loss_resume_never_repeats_a_handoff_from_before_the_loss(
 #[tokio::test]
 async fn test_provider_loss_newer_loss_puts_a_stated_obligation_in_doubt_again() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     w.clock.advance_ms(60_000);
     declare_loss(&w);
     follow_loss(&mut wallet).await;
@@ -2757,10 +2744,7 @@ async fn test_provider_loss_newer_loss_puts_a_stated_obligation_in_doubt_again()
 #[tokio::test]
 async fn test_provider_loss_confirm_not_paid_before_loss_refused_without_a_loss_kept() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     // No loss followed: nothing to state, and nothing is written.
     let refused = wallet
         .confirm_not_paid_before_loss(&[7; 32], &some_loss(), UserConfirmed::new())
@@ -3238,10 +3222,7 @@ async fn test_provider_loss_applied_unknown_commit_reloads_boundary_and_cleared_
 
 async fn loss_with_statement() -> (World, Paykit, RequestRef, Vec<(Vec<u8>, Vec<u8>)>) {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     w.clock.advance_ms(60_000);
     declare_loss(&w);
     follow_loss(&mut wallet).await;
@@ -3405,10 +3386,7 @@ async fn journaled_orphan_report(after_loss: bool) {
         paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
         paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
     ));
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap().remove(0).obligation;
     w.clock.advance_ms(2 * 3_600_000);
