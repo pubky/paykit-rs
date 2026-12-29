@@ -163,6 +163,7 @@ async fn test_many_contacts_unanswered_wait_once_and_go_later() {
 
         // The host sends what is kept, and the same call again adds nothing twice.
         send_kept(&mut shop).await;
+        assert_eq!(admitted(&shop, &contacts).await, all(20));
         let added = keep(&mut shop, &contacts).await;
         assert_eq!(refused(&contacts, &added), [0; 0], "applied {applied}");
         assert_eq!(admitted(&shop, &contacts).await, all(20));
@@ -196,7 +197,8 @@ async fn test_many_contacts_without_a_dispatch_wait_once() {
         assert!(added.iter().all(kept));
         assert!(!removed.iter().any(kept));
         w.router.add_dispatch(BOB_ORIGIN, w.bob.dispatch());
-        send_kept(&mut shop).await;
+        Box::pin(shop.receive(None)).await.unwrap();
+        assert_eq!(admitted(&shop, &contacts).await, all(count));
         let removed = remove(&mut shop, &contacts).await;
         assert_eq!(refused(&contacts, &removed), [0; 0]);
         let lists = shop.app_mut().allow_list().await.unwrap();
