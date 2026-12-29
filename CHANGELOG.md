@@ -16,8 +16,9 @@ Fifteenth published build of Paykit v0.2, for integration work. It is not the la
 - `stopWaitingForDispatch` no longer ends a payment by hand, or a proposal of an
   Allowance, that only waits for its turn behind one of the wallet's own reads,
   such as `payments` or `requests`. With many past payments an app could stop a
-  payment there that no server kept waiting. While a server is asked, the stop
-  still ends the payment at once, also when it comes together with the answer.
+  payment there that no server kept waiting. While either one reads from a server
+  and isn't saved yet, the stop still ends it at once, also when it comes together
+  with the answer. Once it is saved, a stop doesn't take it back.
   The host does nothing for it, and goes on calling it about once a second.
 
 ### Known limits
