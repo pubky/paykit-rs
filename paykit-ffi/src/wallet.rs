@@ -75,7 +75,7 @@ pub(crate) struct Calls {
 /// The waits that [`NativeWallet::stop_waiting_for_dispatch`] can end. It ends those of the first
 /// kind that anything waits for.
 #[derive(Default)]
-struct Ends {
+pub(crate) struct Ends {
     /// For the record of a payment that the method has answered ([`NativeWallet::later_outcome`]).
     recorded: watch::Sender<()>,
     /// Of the call under way in the wallet. Held while one is told and while a wait begins, so a
@@ -87,13 +87,20 @@ struct Ends {
     /// Of the calls between two turns there: they have written nothing. A receiver keeps what it
     /// was told until the call looks.
     between: watch::Sender<()>,
+    /// Of those that wait for a server meanwhile ([`Ends::unless_ended`]), told alone while the
+    /// wallet only reads what it holds: no server keeps the others from their turn then.
+    outside: watch::Sender<()>,
 }
 
-/// The call under way in the wallet that the host can end ([`endable`]).
+/// The call under way in the wallet, as far as it decides what the host ends.
 #[derive(Default)]
 enum UnderWay {
+    /// None, or one the host can't end.
     #[default]
     None,
+    /// One that asks no server ([`NativeWallet::read_wallet`]).
+    Reads,
+    /// One the host can end ([`endable`]).
     Waits,
     Ended {
         _counted: WaitingCall,
@@ -108,10 +115,21 @@ impl Ends {
         end.subscribe()
     }
 
-    /// A call the host can end is under way, until what this returns is dropped.
-    fn begin(&self) -> Endable<'_> {
-        *lock(&self.call) = UnderWay::Waits;
-        Endable(self)
+    /// A call the host can end is under way, until what this returns is dropped. `None` for one it
+    /// ended at `stop` before: that one never begins, and takes no end meant for another call.
+    fn begin(&self, stop: Option<&watch::Receiver<()>>) -> Option<Marked<'_>> {
+        let mut call = lock(&self.call);
+        if stop.is_some_and(was_told) {
+            return None;
+        }
+        *call = UnderWay::Waits;
+        Some(Marked(self))
+    }
+
+    /// A call that asks no server is under way, until what this returns is dropped.
+    fn read(&self) -> Marked<'_> {
+        *lock(&self.call) = UnderWay::Reads;
+        Marked(self)
     }
 
     fn tell(&self) {
@@ -122,6 +140,7 @@ impl Ends {
         }
         match *call {
             UnderWay::None => drop(self.between.send(())),
+            UnderWay::Reads => drop(self.outside.send(())),
             UnderWay::Waits => {
                 *call = UnderWay::Ended {
                     _counted: self.ended.add(),
@@ -130,12 +149,38 @@ impl Ends {
             UnderWay::Ended { .. } => {}
         }
     }
+
+    /// The answer of `work`, which waits for a server while the wallet is free and writes nothing,
+    /// unless the host ends the call at `stop`. It hears that also while the wallet only reads what
+    /// it holds, and also where the answer comes at that moment. From then on the call waits for
+    /// its turn alone.
+    pub(crate) async fn unless_ended<T>(
+        &self,
+        stop: Option<&mut watch::Receiver<()>>,
+        work: impl Future<Output = Result<T, WalletError>>,
+    ) -> Result<T, WalletError> {
+        let Some(stop) = stop else {
+            return work.await;
+        };
+        let mut outside = self.listen(&self.outside);
+        let answer = tokio::select! {
+            // Ended before this, it never begins.
+            biased;
+            () = told(Some(&mut *stop)) => None,
+            () = told(Some(&mut outside)) => None,
+            answer = work => Some(answer),
+        };
+        match answer {
+            Some(answer) if !was_told(stop) && !was_told(&outside) => answer,
+            _ => Err(WalletError::wait_ended()),
+        }
+    }
 }
 
-/// Held while the host can end the call under way.
-struct Endable<'a>(&'a Ends);
+/// Held while the call under way is marked as such.
+struct Marked<'a>(&'a Ends);
 
-impl Endable<'_> {
+impl Marked<'_> {
     /// Whether the host ended the call, which returned.
     fn ended(self) -> bool {
         matches!(
@@ -145,7 +190,7 @@ impl Endable<'_> {
     }
 }
 
-impl Drop for Endable<'_> {
+impl Drop for Marked<'_> {
     fn drop(&mut self) {
         *lock(&self.0.call) = UnderWay::None;
     }
@@ -378,10 +423,6 @@ impl NativeWallet {
                 self.with_wallet(move |app| {
                     Box::pin(async move {
                         let turn = async {
-                            // Ended while it waited for this turn.
-                            if stopped.is_some_and(|stop| was_told(&stop)) {
-                                return Err(WalletError::wait_ended());
-                            }
                             begins.store(true, Ordering::Release);
                             match app.payee_turn(look_up, call).await {
                                 PayeeTurn::Ask(ask) => Ok(PayeeTurn::Ask(ask)),
@@ -393,7 +434,7 @@ impl NativeWallet {
                         };
                         let lacks =
                             |turn: &_| matches!(turn, PayeeTurn::Done(told) if unanswered(told));
-                        match until_ended(&own, turn, lacks).await {
+                        match until_ended(&own, stopped.as_ref(), turn, lacks).await {
                             (Ok(PayeeTurn::Ask(_)), true) => Err(WalletError::wait_ended()),
                             (turn, _) => turn,
                         }
@@ -414,15 +455,18 @@ impl NativeWallet {
                 }
             };
             look_up = match turn? {
-                PayeeTurn::Ask(ask) => tokio::select! {
-                    // Ended before this, it asks nobody.
-                    biased;
-                    () = told(stop.as_mut()) => return Err(WalletError::wait_ended()),
-                    asked = on_heap(|| self.senders.ask_payee(ask)) => asked?,
-                },
+                PayeeTurn::Ask(ask) => {
+                    let asked = on_heap(|| self.senders.ask_payee(ask));
+                    self.ends().unless_ended(stop.as_mut(), asked).await?
+                }
                 PayeeTurn::Done(told) => return Ok(told),
             };
         }
+    }
+
+    /// The waits of this wallet's calls that the host can end.
+    pub(crate) fn ends(&self) -> &Ends {
+        &self.commands.calls.ends
     }
 
     /// [`Self::with_payee`] for a payment. The refusal of a removed app is the payment's
@@ -559,13 +603,25 @@ impl NativeWallet {
     }
 
     /// [`Self::with_wallet`] for a call that only reads or tidies what the wallet holds, and
-    /// changes nothing at the Dispatch: it runs in a removed app too.
+    /// changes nothing at the Dispatch: it runs in a removed app too. While it runs the host doesn't
+    /// end a call that waits for its turn ([`NativeWallet::stop_waiting_for_dispatch`]). So a call
+    /// that asks a server must not go through this: a stop would be dropped behind it.
     pub(crate) async fn read_wallet<T, F>(&self, call: F) -> Result<T, WalletError>
     where
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
-        self.run(call, false).await
+        let ends = self.commands.calls.ends.clone();
+        self.run(
+            move |app| {
+                Box::pin(async move {
+                    let _marked = ends.read();
+                    call(app).await
+                })
+            },
+            false,
+        )
+        .await
     }
 
     /// [`Self::with_wallet`] for a read of the feed, which `call` ends while one of the calls it
@@ -700,19 +756,22 @@ pub(crate) async fn endable<T>(
     call: impl Future<Output = Result<T, WalletError>>,
     unanswered: impl FnOnce(&T) -> bool,
 ) -> Result<T, WalletError> {
-    until_ended(own, call, unanswered).await.0
+    until_ended(own, None, call, unanswered).await.0
 }
 
-/// [`endable`], and whether the host ended the call.
+/// [`endable`], and whether the host ended the call. One it ended at `stop` before isn't made.
 async fn until_ended<T>(
     own: &OwnDispatch,
+    stop: Option<&watch::Receiver<()>>,
     call: impl Future<Output = Result<T, WalletError>>,
     unanswered: impl FnOnce(&T) -> bool,
 ) -> (Result<T, WalletError>, bool) {
     let Ok(calls) = CURRENT.try_with(|current| current.calls.clone()) else {
         return (call.await, false);
     };
-    let under_way = calls.ends.begin();
+    let Some(under_way) = calls.ends.begin(stop) else {
+        return (Err(WalletError::wait_ended()), false);
+    };
     let answer = call.await;
     let ended = under_way.ended();
     if ended
@@ -821,11 +880,7 @@ pub(crate) async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> b
         return true;
     }
     let kept = flights.late_of(id);
-    let before = if kept.is_empty() {
-        Ok(Vec::new())
-    } else {
-        app.payments().await
-    };
+    let before = payments_of(app, &kept).await;
     if crate::swap_requests::ready_outbox(app).await.is_err()
         || app.resume_payments().await.is_err()
     {
@@ -835,31 +890,47 @@ pub(crate) async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> b
     if kept.is_empty() {
         return true;
     }
-    let (Ok(before), Ok(journal)) = (before, app.payments().await) else {
+    let (Ok(before), Ok(journal)) = (before, payments_of(app, &kept).await) else {
         return false;
     };
     let mut done = true;
-    for attempt in kept {
-        let of_attempt = |entry: &&PaymentView| entry.attempt_id.to_text() == attempt;
-        match journal.iter().find(of_attempt) {
-            Some(entry) => match flights.own_late(&attempt, id) {
-                Some(answer) if journaled(&answer, entry) => {
+    for ((attempt, before), entry) in kept.iter().zip(before).zip(journal) {
+        match entry {
+            Some(entry) => match flights.own_late(attempt, id) {
+                Some(answer) if journaled(&answer, &entry) => {
                     // The call that funded a swap may be gone. Where this fails, the swap's next
                     // call ends it.
                     if entry.never_started {
                         let _ = Box::pin(crate::swap_payment::end_unfunded(app, &entry.attempt_id))
                             .await;
                     }
-                    flights.recorded(&attempt);
+                    flights.recorded(attempt);
                 }
                 Some(_) => done = false,
                 None => {}
             },
-            None if before.iter().any(|entry| of_attempt(&entry)) => flights.recorded(&attempt),
+            None if before.is_some() => flights.recorded(attempt),
             None => {}
         }
     }
     done
+}
+
+/// The payment of each of `attempts`, in their order, `None` for one the journal doesn't hold.
+/// Only these are read, however many payments the journal holds.
+async fn payments_of(
+    app: &Paykit,
+    attempts: &[String],
+) -> Result<Vec<Option<PaymentView>>, PaykitError> {
+    let mut payments = Vec::with_capacity(attempts.len());
+    for attempt in attempts {
+        payments.push(match AttemptId::parse(attempt) {
+            Ok(attempt) => app.payment(&attempt).await?,
+            // The journal names every attempt by its ID.
+            Err(_) => None,
+        });
+    }
+    Ok(payments)
 }
 
 /// Whether no call on this handle records an answer any more: the app is removed, or paused for
@@ -1148,7 +1219,12 @@ impl NativeWallet {
     /// It means a payment that waits for its record, if there is one, and otherwise the call under
     /// way. With neither it ends every payment by hand and every
     /// `proposeAllowance` that waits for the other side's servers or for its turn in the wallet:
-    /// those end together and at once, whatever holds the wallet, with nothing paid or sent.
+    /// those end together and at once, with nothing paid or sent, also while something else, such as
+    /// a `receive`, holds the wallet. The exception is a call under way that only reads or
+    /// updates what the wallet holds and asks no server, such as `payments`, `requests`,
+    /// `allowances` or `acknowledgeEvents`: behind it, one that waits for its turn may go on and
+    /// pay or send, as it begins right after. The stop can be dropped then, so call this again,
+    /// such as once a second, while the payment or the proposal hasn't answered.
     /// Otherwise it does nothing: it says nothing about a later call, nor about another Allowance
     /// call that still waits for its turn. No automatic payment ends. It doesn't end a
     /// `sendRequest` either, which has [`NativeWallet::stop_waiting_for_first_try`]. When to call
@@ -1256,8 +1332,12 @@ impl NativeWallet {
     /// The bytes are UTF-8 text, which the host may store as a string. Give `restore` the same
     /// bytes back; what the text says is the SDK's own.
     pub async fn backup(&self) -> Result<Vec<u8>, WalletError> {
-        self.read_wallet(|app| Box::pin(async move { Ok(app.backup().await?.to_bytes()?) }))
-            .await
+        // No `read_wallet`, since this can ask the Dispatch. It runs in a removed app too.
+        self.run(
+            |app| Box::pin(async move { Ok(app.backup().await?.to_bytes()?) }),
+            false,
+        )
+        .await
     }
 }
 impl WalletHost {
@@ -1399,10 +1479,9 @@ mod ends_tests {
                     ends.tell();
                 });
                 start.wait();
-                let turn = ends.begin();
-                (was_told(&between), turn)
+                ends.begin(Some(&between))
             });
-            assert!(heard.0 || heard.1.ended());
+            assert!(heard.is_none_or(Marked::ended));
         }
     }
 
@@ -1412,7 +1491,7 @@ mod ends_tests {
     fn test_ends_count_the_call_under_way_at_once() {
         let ends = Ends::default();
         for _ in 0..2 {
-            let turn = ends.begin();
+            let turn = ends.begin(None).unwrap();
             assert!(!ends.ended.any());
             ends.tell();
             ends.tell();
@@ -1420,10 +1499,47 @@ mod ends_tests {
             assert!(turn.ended());
             assert!(!ends.ended.any());
         }
-        let dropped = ends.begin();
+        let dropped = ends.begin(None);
         ends.tell();
         drop(dropped);
         assert!(!ends.ended.any());
-        assert!(!ends.begin().ended());
+        assert!(!ends.begin(None).unwrap().ended());
+    }
+
+    /// The host ends a call just as the server answers it, while the wallet only reads what it holds.
+    /// The call hears that. Without a stop meanwhile the answer counts, and so it does for a call the
+    /// host can't end.
+    #[tokio::test]
+    async fn test_ends_told_as_a_server_answers_is_heard() {
+        let ends = Ends::default();
+        let mut stop = ends.listen(&ends.between);
+        let _read = ends.read();
+        let told = async {
+            ends.tell();
+            Ok(())
+        };
+        let ended = ends.unless_ended(Some(&mut stop), told).await;
+        assert!(ended.is_err_and(|error| error.is_wait_ended()));
+        let untold = ends.unless_ended(Some(&mut stop), async { Ok(()) });
+        assert!(untold.await.is_ok());
+        let told = async {
+            ends.tell();
+            Ok(())
+        };
+        assert!(ends.unless_ended(None, told).await.is_ok());
+    }
+
+    /// The turn of a call that was ended while it waited comes up. It isn't the call under way, so
+    /// the next end goes to a call that waits now.
+    #[test]
+    fn test_ends_leave_out_a_turn_ended_before_it_began() {
+        let ends = Ends::default();
+        let first = ends.listen(&ends.between);
+        ends.tell();
+        let second = ends.listen(&ends.between);
+        let turn = ends.begin(Some(&first));
+        ends.tell();
+        assert!(was_told(&second));
+        assert!(turn.is_none());
     }
 }

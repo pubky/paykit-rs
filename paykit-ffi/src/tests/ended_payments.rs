@@ -26,7 +26,7 @@ use std::{
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
-use tokio::task::JoinHandle;
+use tokio::{sync::Notify, task::JoinHandle};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -153,6 +153,49 @@ async fn goes_on<T>(call: &JoinHandle<T>) -> bool {
     !call.is_finished()
 }
 
+/// A call that only reads what the wallet holds, and holds the wallet until the test ends it.
+pub(super) struct LocalRead {
+    end: Arc<Notify>,
+    call: JoinHandle<Result<(), WalletError>>,
+}
+
+impl LocalRead {
+    /// The call, once the wallet runs it.
+    pub(super) async fn hold(wallet: &Arc<NativeWallet>) -> Self {
+        let (begun, end) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let call = tokio::spawn({
+            let (wallet, begun, end) = (wallet.clone(), begun.clone(), end.clone());
+            async move {
+                let reads = wallet.read_wallet(move |_| {
+                    Box::pin(async move {
+                        begun.notify_one();
+                        end.notified().await;
+                        Ok(())
+                    })
+                });
+                reads.await
+            }
+        });
+        soon(begun.notified()).await;
+        Self { end, call }
+    }
+
+    pub(super) async fn end(self) -> TestResult {
+        self.end.notify_one();
+        Ok(soon(self.call).await??)
+    }
+}
+
+/// Ends once a call waits for its turn in the wallet.
+pub(super) async fn queued(wallet: &NativeWallet) {
+    soon(async {
+        while !wallet.call_waits() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+}
+
 /// Ended while it reads, each payment answers so at once and leaves nothing; ended while its
 /// attempt is written, it goes on and pays once.
 async fn ends_until_its_attempt(world: &World) -> TestResult {
@@ -259,6 +302,122 @@ async fn repeated_stops_end_both(world: &World) -> TestResult {
 fn test_payment_by_hand_repeated_stops_end_each_that_waits() {
     run(Backend::Scripted, repeated_stops_end_both);
     run(Backend::Service, repeated_stops_end_both);
+}
+
+/// Each payment waits for its turn behind a call that only reads what the wallet holds. No server
+/// keeps it waiting, so no stop ends it: it pays once that call has ended, one time.
+async fn goes_on_behind_a_local_read(world: &World) -> TestResult {
+    let p = Box::pin(Wallets::open(world, false)).await?;
+    for (before, what) in BY_HAND.into_iter().enumerate() {
+        let request = Box::pin(what.target(&p, world)).await?;
+        soon(p.payer.flush()).await?;
+        let read = LocalRead::hold(&p.payer).await;
+        let call = what.pay(&p, &request)?;
+        queued(&p.payer).await;
+        for _ in 0..3 {
+            p.payer.stop_waiting_for_dispatch();
+            assert!(goes_on(&call).await, "{what:?}");
+        }
+        assert_eq!(p.account.count(), before, "{what:?}");
+        read.end().await?;
+        was_paid(call)
+            .await
+            .map_err(|error| format!("{what:?}: {error}"))?;
+        assert_eq!(p.account.count(), before + 1, "{what:?}");
+        assert_eq!(soon(p.payer.payments()).await?.len(), before + 1);
+    }
+    p.close().await
+}
+
+#[test]
+fn test_payment_by_hand_behind_a_local_read_is_paid_once() {
+    run(Backend::Scripted, goes_on_behind_a_local_read);
+    run(Backend::Service, goes_on_behind_a_local_read);
+}
+
+/// The Dispatch is silent too: the stop made during the local read is dropped, and the next one,
+/// once the payment has its turn, ends it with nothing paid.
+async fn ends_in_its_turn_after_a_local_read(world: &World) -> TestResult {
+    let p = Box::pin(Wallets::open(world, false)).await?;
+    publish_list(&p, world).await?;
+    soon(p.payer.flush()).await?;
+    hold_reads(world)?;
+    let read = LocalRead::hold(&p.payer).await;
+    let call = unrequested(&p.payer, &p);
+    queued(&p.payer).await;
+    p.payer.stop_waiting_for_dispatch();
+    assert!(goes_on(&call).await);
+    read.end().await?;
+    held_back(world).await;
+    assert!(goes_on(&call).await);
+    p.payer.stop_waiting_for_dispatch();
+    was_ended(call).await?;
+    assert!(soon(p.payer.payments()).await?.is_empty());
+    assert_eq!(p.account.count(), 0);
+    world.let_go();
+    was_paid(unrequested(&p.payer, &p)).await?;
+    assert_eq!(p.account.count(), 1);
+    p.close().await
+}
+
+#[test]
+fn test_payment_by_hand_ends_in_its_turn_after_a_local_read() {
+    run(Backend::Scripted, ends_in_its_turn_after_a_local_read);
+    run(Backend::Service, ends_in_its_turn_after_a_local_read);
+}
+
+/// The payment waits for its turn behind a call that waits for the silent Dispatch: a `receive`,
+/// or the first `backup` after a load. One stop ends the payment, whose turn hasn't come.
+async fn ends_behind_a_call_that_asks(world: &World, backup: bool) -> TestResult {
+    let mut p = Box::pin(Wallets::open(world, false)).await?;
+    publish_list(&p, world).await?;
+    soon(p.payer.flush()).await?;
+    if backup {
+        p.payer.shutdown().await?;
+        p.payer = p.host.load(p.app_id.clone()).await?;
+    }
+    hold_reads(world)?;
+    let asking = tokio::spawn({
+        let wallet = p.payer.clone();
+        async move {
+            if backup {
+                wallet.backup().await.map(drop)
+            } else {
+                wallet.receive().await.map(drop)
+            }
+        }
+    });
+    held_back(world).await;
+    let call = unrequested(&p.payer, &p);
+    queued(&p.payer).await;
+    p.payer.stop_waiting_for_dispatch();
+    was_ended(call).await?;
+    assert!(!asking.is_finished());
+    world.let_go();
+    soon(asking).await??;
+    assert!(soon(p.payer.payments()).await?.is_empty());
+    assert_eq!(p.account.count(), 0);
+    p.close().await
+}
+
+async fn ends_behind_a_receive(world: &World) -> TestResult {
+    Box::pin(ends_behind_a_call_that_asks(world, false)).await
+}
+
+async fn ends_behind_a_backup(world: &World) -> TestResult {
+    Box::pin(ends_behind_a_call_that_asks(world, true)).await
+}
+
+#[test]
+fn test_payment_by_hand_ends_behind_a_receive_without_an_answer() {
+    run(Backend::Scripted, ends_behind_a_receive);
+    run(Backend::Service, ends_behind_a_receive);
+}
+
+#[test]
+fn test_payment_by_hand_ends_behind_a_backup_without_an_answer() {
+    run(Backend::Scripted, ends_behind_a_backup);
+    run(Backend::Service, ends_behind_a_backup);
 }
 
 /// An automatic payment under an Allowance isn't one the user waits for: a stop doesn't end it.
