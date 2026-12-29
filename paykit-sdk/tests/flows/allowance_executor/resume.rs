@@ -2123,8 +2123,14 @@ async fn test_allowance_resume_complete_history_keeps_the_allowance_confirmation
     // needed, only the Allowance's confirmation.
     let view = restored.allowance(&key).await.unwrap();
     assert!(view.confirmation_needed && !view.resume_needed, "{view:?}");
-    world.clock.advance_ms(60_001);
-    Box::pin(assert_pay_refused(&world, &mut restored, &mut shop, &key)).await;
+    // Past the clock tolerance, so no hold of a request made at the restore refuses it.
+    world.clock.advance_ms(360_001);
+    assert_eq!(
+        Box::pin(assert_pay_refused(&world, &mut restored, &mut shop, &key)).await,
+        Some(Refusal::AllowanceConfirmationNeeded {
+            hold: view.hold.clone()
+        })
+    );
     Box::pin(restored.confirm_allowance_executor(&view.hold, UserConfirmed::new()))
         .await
         .unwrap();
@@ -2167,8 +2173,13 @@ async fn test_allowance_resume_in_place_restore_asks_again_under_a_complete_hist
     Box::pin(finish_restored_reconciliation(&mut second)).await;
     assert_held_for_resume(&mut second, &key).await;
     assert!(second.allowance(&key).await.unwrap().resume_needed);
-    world.clock.advance_ms(60_001);
-    Box::pin(assert_pay_refused(&world, &mut second, &mut shop, &key)).await;
+    world.clock.advance_ms(360_001);
+    assert_eq!(
+        Box::pin(assert_pay_refused(&world, &mut second, &mut shop, &key)).await,
+        Some(Refusal::HeldForUser(
+            paykit_sdk::HeldForUserReason::AllowanceNotResumedAfterRestore
+        ))
+    );
     let again = offered(&mut second, &key).await;
     assert_eq!(
         Box::pin(second.confirm_allowance_resume(&again, UserConfirmed::new()))

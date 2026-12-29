@@ -1747,12 +1747,13 @@ async fn test_allowance_restored_executor_still_needs_complete_history() {
 }
 
 /// A payment under the Allowance at `key` is refused, and nothing reaches the method.
+/// Returns the refusal.
 async fn assert_pay_refused(
     world: &World,
     payer: &mut paykit_sdk::Paykit,
     shop: &mut paykit_sdk::Paykit,
     key: &[u8; 32],
-) {
+) -> Option<paykit_sdk::Refusal> {
     let request = Box::pin(request_from(
         shop,
         payer.identity(),
@@ -1761,11 +1762,12 @@ async fn assert_pay_refused(
     .await;
     Box::pin(payer.receive(None)).await.unwrap();
     let before = world.rail.all_executions();
-    assert!(Box::pin(payer.pay_under_allowance(&request, key))
+    let error = Box::pin(payer.pay_under_allowance(&request, key))
         .await
         .outcome
-        .is_err());
+        .unwrap_err();
     assert_eq!(world.rail.all_executions(), before);
+    error.refusal().cloned()
 }
 
 #[tokio::test]
@@ -6631,9 +6633,17 @@ async fn resume_seller_proposal(lose_answer: bool) {
             older.allowance(&key).await.unwrap().status,
             AllowanceStatus::Accepted
         );
-        assert!(Box::pin(older.resume_allowance_executor(&key))
-            .await
-            .is_err());
+        Box::pin(older.reconcile()).await.unwrap();
+        Box::pin(older.finish_restore()).await.unwrap();
+        let refused = Box::pin(older.resume_allowance_executor(&key)).await;
+        assert_eq!(
+            refused.unwrap_err().refusal(),
+            Some(&paykit_sdk::Refusal::HeldForUser(
+                paykit_sdk::HeldForUserReason::AllowanceExecutionHeld(
+                    "the executor cannot establish the original Allowance grant and ledger"
+                )
+            ))
+        );
     }
     let app_id = payer.app_id();
     drop(payer);
@@ -7308,8 +7318,8 @@ async fn test_executor_restore_that_isnt_clean_needs_a_new_confirmation() {
     assert!(!Box::pin(restored_approval(false)).await);
 }
 
-/// After a first grant, the consent list's entry for it is `consent`; a resume, which turns
-/// an approval into consent, leaves the entry exactly as it is.
+/// After a first grant, the consent list's entry for it is `consent`; a later resume of the
+/// granted Allowance leaves the entry exactly as it is.
 async fn promote_keeps(consent: serde_json::Value) {
     use pubky_dispatch_client::app::LocalWrite;
     let (_world, mut payer, _shop, key) = Box::pin(first_grant()).await;

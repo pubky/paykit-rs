@@ -556,9 +556,18 @@ async fn restores_across_two_answers(second: Answer, backed_up: BackedUp, in_pla
     let confirmed = payer.confirm_allowance_executor(&shown.hold, UserConfirmed::new());
     let confirmed = Box::pin(confirmed).await;
     if !in_place && backed_up == BackedUp::Before {
-        // The new phone never held the user's acceptance: the user ends the Allowance here,
-        // or pays by hand.
+        // The new phone never held the user's acceptance: nothing confirms, resumes or pays,
+        // and the user ends the Allowance here, or pays by hand.
         assert!(confirmed.is_err(), "{case}");
+        let resumed = Box::pin(payer.resume_allowance_executor(&key)).await;
+        assert!(resumed.is_err(), "{case}");
+        past_the_floor(&world);
+        let paid = Box::pin(pays_under(&world, &mut shop, &mut payer, &key, "1")).await;
+        assert!(paid.outcome.is_err(), "{case}: {paid:?}");
+        assert!(world.rail.all_executions().is_empty(), "{case}");
+        Box::pin(payer.end_allowance(&key)).await.unwrap();
+        let ended = payer.allowance(&key).await.unwrap();
+        assert_eq!(ended.status, AllowanceStatus::Ended, "{case}");
         return;
     }
     confirmed.unwrap();
