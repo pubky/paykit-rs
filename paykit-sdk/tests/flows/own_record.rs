@@ -1037,6 +1037,10 @@ async fn test_own_record_withdrawal_reports_its_unanswered_delivery() {
         on_homeserver(&w, &shop).unwrap().signed(),
         shop.app().record()
     );
+    assert!(PaykitMember::read(&on_homeserver(&w, &shop).unwrap())
+        .unwrap()
+        .public_endpoints
+        .is_empty());
 }
 
 #[tokio::test]
@@ -1739,45 +1743,6 @@ async fn test_own_record_failed_publication_retries_the_newest_record_after_rest
         shop.own_public_endpoints().unwrap().get(&id),
         Some(&payload("lno1second"))
     );
-}
-
-#[tokio::test]
-async fn test_own_record_withdrawal_waits_for_delivery_before_publication() {
-    let w = World::new();
-    let mut shop = publishing_shop(&w).await;
-    let id = endpoint("btc-lightning-bolt12");
-    shop.set_public_endpoint(id.clone(), payload("lno1tips"))
-        .await
-        .unwrap();
-    let published = on_homeserver(&w, &shop).unwrap();
-    w.bob
-        .dispatch()
-        .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
-            path: "/ops".into(),
-            after: 0,
-        });
-    let error = shop.remove_public_endpoint(&id).await.unwrap_err();
-    assert!(
-        matches!(
-            error,
-            PaykitError::Client(pubky_dispatch_client::app::AppError::Transport(_))
-        ),
-        "{error:?}"
-    );
-    assert!(shop.own_public_endpoints().unwrap().is_empty());
-    assert_eq!(
-        on_homeserver(&w, &shop).unwrap().signed(),
-        published.signed()
-    );
-    shop.receive(None).await.unwrap();
-    assert_eq!(
-        on_homeserver(&w, &shop).unwrap().signed(),
-        shop.app().record()
-    );
-    assert!(PaykitMember::read(&on_homeserver(&w, &shop).unwrap())
-        .unwrap()
-        .public_endpoints
-        .is_empty());
 }
 
 #[tokio::test]

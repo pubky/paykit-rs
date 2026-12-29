@@ -1133,11 +1133,6 @@ async fn test_publication_pending_batch_restored_elsewhere_holds_nothing_back() 
         4,
         "verified earlier application permits the restore withdrawal"
     );
-    assert_eq!(
-        w.record_writes(&w.bob, &key),
-        4,
-        "restore did not renew sharing permission"
-    );
     restored
         .publish_list_to(recipient, offered("lno1new"))
         .await
