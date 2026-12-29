@@ -6314,6 +6314,8 @@ async fn end_goes_while_held(how: SendsHeld, role: AllowanceRole) {
             fail_list_read(&w);
             wallet.receive(None).await.unwrap();
             assert_eq!(wallet.allowance(&mine).await.unwrap().blocked, None);
+            // The lists don't read within the call either.
+            fail_list_read(&w);
         }
     }
     wallet.end_allowance(&mine).await.unwrap();
@@ -6991,9 +6993,16 @@ async fn taken_or_duplicate(app: &mut Paykit, kind: &str) -> usize {
         .count()
 }
 
-/// An older backup carries the undelivered rejection of a previous proposal.
-/// A different signed proposal now occupies the same pending key.
-async fn restored_rejection_over_conflict(w: &World, shop: &mut Paykit, shared: bool) {
+/// The wallet's rejection of a previous proposal is undelivered when a different signed
+/// proposal occupies the same pending key and is established as a conflict. The rejection
+/// never goes, whether the wallet still holds it, or, `from_backup`, an older backup carries
+/// it (Paykit spec 8.3, "Conflicted").
+async fn queued_rejection_over_conflict(
+    w: &World,
+    shop: &mut Paykit,
+    shared: bool,
+    from_backup: bool,
+) {
     let mut wallet = Box::pin(wallet(w)).await;
     let mut phone = Box::pin(alice_app(
         w,
@@ -7006,11 +7015,25 @@ async fn restored_rejection_over_conflict(w: &World, shop: &mut Paykit, shared: 
     let original = Box::pin(queued_rejection(w, &mut wallet, &key)).await;
     let backup = wallet.backup().await.unwrap();
     let app_id = wallet.app_id();
-    drop(wallet);
+    let live = if from_backup {
+        drop(wallet);
+        None
+    } else {
+        // Kept from going until the conflict is established.
+        assert!(wallet
+            .app_mut()
+            .hold_message("paykit", &original)
+            .await
+            .unwrap());
+        Some(wallet)
+    };
     let p = signed_pending_proposal(shop, w.alice_id(), &id, "allowee");
     phone.receive(None).await.unwrap();
     assert_eq!(Box::pin(records_proposal(&mut phone, &p, &id)).await, key);
-    let mut restored = Box::pin(restored_unreceived(w, &backup)).await;
+    let mut restored = match live {
+        Some(wallet) => wallet,
+        None => Box::pin(restored_unreceived(w, &backup)).await,
+    };
     Box::pin(read_listed_records(&mut restored)).await;
     assert_eq!(
         Box::pin(pending_at(&restored, &key))
@@ -7046,6 +7069,17 @@ async fn restored_rejection_over_conflict(w: &World, shop: &mut Paykit, shared: 
     assert_eq!(current.proposal().hash(), p.hash());
     assert_eq!(current.conflicted().is_some(), shared);
     w.clock.advance_ms(60_000);
+    if !from_backup {
+        assert!(matches!(
+            restored.app().delivery(&original).await.unwrap(),
+            Some(pubky_dispatch_client::app::Delivery::Queued { .. })
+        ));
+        restored
+            .app_mut()
+            .release_message("paykit", &original, ReplyGrantOnRelease::IfOwed)
+            .await
+            .unwrap();
+    }
     restored.app_mut().flush_message(&original).await.unwrap();
     assert!(!matches!(
         restored.app().delivery(&original).await.unwrap(),
@@ -7058,14 +7092,28 @@ async fn restored_rejection_over_conflict(w: &World, shop: &mut Paykit, shared: 
 async fn test_allowances_restore_sends_nothing_under_a_kept_conflict() {
     let w = World::new();
     let mut shop = Box::pin(shop(&w)).await;
-    Box::pin(restored_rejection_over_conflict(&w, &mut shop, false)).await;
+    Box::pin(queued_rejection_over_conflict(&w, &mut shop, false, true)).await;
+}
+
+#[tokio::test]
+async fn test_allowances_queued_rejection_sends_nothing_under_a_kept_conflict() {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    Box::pin(queued_rejection_over_conflict(&w, &mut shop, false, false)).await;
 }
 
 #[tokio::test]
 async fn test_allowances_restore_sends_nothing_for_a_conflicted_record() {
     let w = World::new();
     let mut shop = Box::pin(shop(&w)).await;
-    Box::pin(restored_rejection_over_conflict(&w, &mut shop, true)).await;
+    Box::pin(queued_rejection_over_conflict(&w, &mut shop, true, true)).await;
+}
+
+#[tokio::test]
+async fn test_allowances_queued_rejection_sends_nothing_for_a_conflicted_record() {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    Box::pin(queued_rejection_over_conflict(&w, &mut shop, true, false)).await;
 }
 
 #[derive(Clone, Copy)]
@@ -10677,6 +10725,22 @@ async fn test_allowances_end_goes_over_a_divergent_record() {
         AllowanceStatus::Ended
     );
     assert!(!Box::pin(value(&wallet, &mine)).await["end"].is_null());
+
+    // Bob has sent no end here.
+    let w = World::new();
+    let (mut shop, mut wallet, _, mine, base) = Box::pin(proposed_over_divergent(&w)).await;
+    Box::pin(accept_elsewhere(&w, &mut wallet, &mine)).await;
+    shop.receive(None).await.unwrap();
+    crate::divergent::set_divergent(&base, &wallet, &mine, true);
+    wallet.receive(None).await.unwrap();
+    assert!(crate::divergent::shown_paused(&wallet, &mine).await);
+    wallet.end_allowance(&mine).await.unwrap();
+    assert_eq!(
+        wallet.allowance(&mine).await.unwrap().status,
+        AllowanceStatus::Ended
+    );
+    assert!(!Box::pin(value(&wallet, &mine)).await["end"].is_null());
+    assert_eq!(Box::pin(taken(&mut shop, "paykit.allowance_end")).await, 1);
 }
 
 #[tokio::test]
@@ -13288,6 +13352,16 @@ async fn queued_allowance_after_renewal(
         delivered,
         "{kind:?}",
     );
+    if !delivered {
+        // Held back, not dropped: it still waits.
+        assert!(
+            matches!(
+                retried,
+                Some(pubky_dispatch_client::app::Delivery::Queued { .. })
+            ),
+            "{kind:?} {retried:?}",
+        );
+    }
     let summary = shop.receive(None).await.unwrap();
     assert_eq!(received(&summary, kind.as_str()), delivered, "{kind:?}");
     if kind == AllowanceRejection {
@@ -14424,6 +14498,12 @@ async fn held_pending_replies(by: PendingReplyCase) {
             usize::from(matches!(by, PendingReplyCase::LiveSuccessor))
         );
         assert!(w.rail.all_executions().is_empty());
+        // With no stop, both replies are still kept rather than dropped.
+        if matches!(by, PendingReplyCase::UnwitnessedBoundary) {
+            for reply in [SENT_FIRST, SENT_SECOND] {
+                assert!(Box::pin(keeps(&wallet, b"pr/", reply)).await, "{reply}");
+            }
+        }
         return;
     }
     if matches!(
@@ -15261,7 +15341,9 @@ async fn test_pending_proposal_received_again_after_its_signed_acceptance_stays_
             &[counter.app_id()],
         )
         .unwrap();
-    for _ in 0..3 {
+    let first = counter.receive(None).await.unwrap();
+    assert!(received(&first, "paykit.allowance_proposal"), "{first:?}");
+    for _ in 0..2 {
         counter.receive(None).await.unwrap();
     }
     let view = counter.allowance(&permanent).await.unwrap();
