@@ -4,12 +4,13 @@ use crate::{
     fixed,
     lists::list_endpoints,
     payee::{deadlines, identifiers},
+    requests::ReadCounts,
     Amount, BillingPeriod, ConversionRate, ListEndpoint, MessageDelivery, NativeWallet,
     PaymentOptions, PaymentRefusal, PaymentResult, PeriodView, Receipt, Recurrence,
     RequestConversion, RequestDestination, RequestId, ShownDestination, WalletError,
 };
 use paykit_lib::{bodies, periods::PeriodRef, PaymentEndpointIdentifier, Rate};
-use paykit_sdk::{HistoryWork, PeriodPrice, Refusal, RequestStatus};
+use paykit_sdk::{HistoryWork, PeriodPrice, Refusal, RequestStatus, RequestView};
 use pubky_dispatch_core::time::MAX_TIME_MS;
 use std::sync::Arc;
 
@@ -37,6 +38,28 @@ pub struct RecurringRequestList {
     /// so: read the list again after each. A paused wallet lists nothing more, so there it stays as
     /// it is.
     pub complete: bool,
+}
+
+impl RecurringRequestList {
+    /// The recurring requests among `views`, with the counts of their read.
+    pub(crate) fn of(
+        counts: ReadCounts,
+        views: impl IntoIterator<Item = RequestView>,
+    ) -> Result<Self, WalletError> {
+        Ok(Self {
+            entries: views
+                .into_iter()
+                .filter_map(|request| {
+                    request
+                        .recurrence
+                        .map(|rule| RecurringRequest::from_view(request, rule))
+                })
+                .collect::<Result<_, WalletError>>()?,
+            left_out: counts.left_out,
+            not_loaded: counts.not_loaded,
+            complete: counts.complete,
+        })
+    }
 }
 
 /// A recurring request as of the payer's last read (Paykit spec 8.2, 8.5).
@@ -434,19 +457,7 @@ impl NativeWallet {
         self.read_wallet(|app| {
             Box::pin(async move {
                 let requests = app.requests().await?;
-                Ok(RecurringRequestList {
-                    left_out: crate::payee::count(requests.left_out),
-                    not_loaded: crate::payee::count(requests.not_loaded),
-                    complete: requests.complete,
-                    entries: requests
-                        .into_iter()
-                        .filter_map(|request| {
-                            request
-                                .recurrence
-                                .map(|rule| RecurringRequest::from_view(request, rule))
-                        })
-                        .collect::<Result<_, WalletError>>()?,
-                })
+                RecurringRequestList::of(ReadCounts::of(&requests), requests)
             })
         })
         .await
