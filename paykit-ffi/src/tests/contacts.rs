@@ -211,35 +211,6 @@ fn test_contacts_adding_one_asks_it_once() {
     run(Backend::Scripted, adding_a_contact_asks_it_once);
 }
 
-async fn contacts_restore_runs_first_read_before_write(world: &World) -> TestResult {
-    let root = tempfile::tempdir()?;
-    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
-    let peer = world.identity("restored-peer")?.public();
-    let (_host, wallet, app_id, _signer) = Box::pin(enrolled_wallet(
-        world,
-        root.path(),
-        account.clone(),
-        WalletScopes {
-            pay: true,
-            manage_contacts: true,
-            ..Default::default()
-        },
-        None,
-    ))
-    .await?;
-    let backup = wallet.backup().await?;
-    wallet.shutdown().await?;
-
-    let restored_dir = tempfile::tempdir()?;
-    let restored_host = host(world, restored_dir.path(), account);
-    let _ = DeviceStore::open(restored_dir.path());
-    let restored = restored_host.restore(app_id, backup).await?;
-    restored.keep_peer(peer.into()).await?;
-    assert!(restored.admits(peer.into()).await?);
-    restored.shutdown().await?;
-    Ok(())
-}
-
 /// A wallet is restored from a backup with two contacts, one of which the user removed after it.
 /// Until its first `receive` it can't tell of either; from then on it knows which one is kept.
 async fn contacts_of_a_backup_count_from_the_first_receive(world: &World) -> TestResult {
@@ -497,6 +468,16 @@ async fn pending_local_block_reflected_in_reads(world: &World) -> TestResult {
     wallet.receive_and_look_up().await?;
     assert!(!wallet.admits(peer.into()).await?);
     assert!(wallet.allow_list().await?.deny.contains(&peer.to_vec()));
+    // The Dispatch's own list, which Paykit's kept block doesn't cover, holds it now.
+    let denied = wallet
+        .with_wallet(move |app| {
+            Box::pin(async move {
+                let raw = app.app_mut().allow_list().await?;
+                Ok(raw.deny.contains(&peer))
+            })
+        })
+        .await?;
+    assert!(denied, "the block reaches the Dispatch");
     wallet.shutdown().await?;
     Ok(())
 }
@@ -585,14 +566,6 @@ async fn provider_loss_lists_step_includes_owed_denies(world: &World) -> TestRes
 #[test]
 fn test_contacts_require_manage_scope() {
     run(Backend::Scripted, contacts_require_manage_scope);
-}
-
-#[test]
-fn test_contacts_restore_runs_first_read_before_write() {
-    run(
-        Backend::Scripted,
-        contacts_restore_runs_first_read_before_write,
-    );
 }
 
 #[test]

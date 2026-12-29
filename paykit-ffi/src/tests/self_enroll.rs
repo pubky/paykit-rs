@@ -157,7 +157,8 @@ async fn self_enrollment_roundtrip(world: &World) -> TestResult {
     // Debug must never expose claim bytes.
     let debug = format!("{approved:?}");
     assert!(debug.contains("claim_bytes"));
-    assert!(!debug.contains(&format!("{:?}", &approved.claim[..4])));
+    let listed = format!("{:?}", &approved.claim[..4]);
+    assert!(!debug.contains(listed.trim_end_matches(']')), "{debug}");
 
     // The origin is for a first set-up only: from then on the identity's own one counts.
     let other_origin = "https://other-dispatch.payments.test";
