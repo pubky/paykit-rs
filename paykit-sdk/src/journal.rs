@@ -3571,8 +3571,14 @@ pub(crate) mod tests {
         assert!(!entry.restored_for_history());
         assert!(entry.restored);
         assert_eq!(entry.state_holds(), restored_holds);
+        // Not restored, with a transfer bound as each entry handed off here: only the mark
+        // makes it wrong.
         entry.restored = false;
-        assert!(!entry.state_holds());
+        entry.history_vouched = false;
+        entry.transfer_bound = Some(TransferBound::Asked {});
+        assert!(entry.state_holds());
         assert!(!entry.restored_for_history());
+        entry.history_vouched = true;
+        assert!(!entry.state_holds());
     }
 }

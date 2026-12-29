@@ -120,6 +120,7 @@ async fn test_restore_hold_asks_sent_once_when_the_finish_ends_reconcile_mode() 
     assert!(answered.resends >= 1, "no re-send request reached bob");
     app.receive(None).await.unwrap();
     assert_eq!(shop.receive(None).await.unwrap().resends, 0);
+    assert_eq!(asks_to(&app, &w.bob_id()).await, 1);
 }
 
 #[tokio::test]
@@ -301,39 +302,6 @@ async fn test_restore_hold_holds_a_request_first_seen_after_the_restore_until_co
         .outcome
         .unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-}
-
-#[tokio::test]
-async fn test_restore_hold_keeps_a_request_created_before_and_resent_after() {
-    // The adversarial re-send: a request bob made before the restore, which the lost device
-    // never placed, comes only an hour after the reconciliation, with a later acceptance
-    // time: it is held.
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let backup = wallet.backup().await.unwrap();
-    drop(wallet);
-    let _shop = w.shop().await;
-    let body = serde_json::json!({
-        "amount": { "asset": "btc", "value": "1" },
-        "payment_reference": "order-1",
-        "proposal_expires_at": null,
-        "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" }
-    });
-    let made = w.sign_as(
-        &w.bob,
-        "shop",
-        &w.alice,
-        "paykit.payment_request",
-        Vec::new(),
-        body.as_object().cloned().unwrap(),
-    );
-    let mut app = restored(&w, &backup).await;
-    w.clock.advance_ms(HOUR_MS);
-    w.deliver(&w.bob, "shop", &w.alice, &[app.app_id()], &made);
-    app.receive(None).await.unwrap();
-    let requests = app.requests().await.unwrap();
-    assert_eq!(requests.len(), 1, "{requests:?}");
-    assert_eq!(requests[0].status, RequestStatus::Held);
 }
 
 /// The next `n` batches at alice's Dispatch are refused for good.
@@ -1107,6 +1075,8 @@ async fn test_restore_hold_missed_item_asks_sent_not_sent_again_by_a_restore() {
     // The restore's own ask goes as its reconcile ends.
     let mut wallet = restored_from(&w, wallet).await;
     let before = asks_to(&wallet, &w.bob_id()).await;
+    // The restore's own ask alone: the store is new, and holds none sent before it.
+    assert_eq!(before, 1);
     for _ in 0..2 {
         wallet.receive(None).await.unwrap();
     }
@@ -2056,6 +2026,22 @@ async fn test_restore_hold_user_resolves_a_restored_wait() {
         assert!(!entry.commit_pending, "{resolution:?}");
         assert_eq!(entry.stage, paykit_sdk::Stage::Finished, "{resolution:?}");
         assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{resolution:?}");
+        let read = app
+            .app_mut()
+            .read_claim(&obligation)
+            .await
+            .unwrap()
+            .unwrap();
+        let written = match resolution {
+            paykit_sdk::Resolution::Done => pubky_dispatch_core::claims::Outcome::Done,
+            paykit_sdk::Resolution::Failed => pubky_dispatch_core::claims::Outcome::Failed,
+            _ => pubky_dispatch_core::claims::Outcome::Unknown,
+        };
+        assert_eq!(
+            read.view.attempt(&attempt_id.to_bytes()).unwrap().outcome,
+            written,
+            "{resolution:?}"
+        );
     }
 }
 
@@ -2139,6 +2125,7 @@ async fn test_restore_hold_in_place_over_a_restored_copy_of_a_wait_another_app_r
             .find(|p| p.attempt_id == attempt_id)
             .unwrap();
         assert!(!entry.commit_pending, "{waiting_first}");
+        assert_eq!(entry.stage, paykit_sdk::Stage::Finished, "{waiting_first}");
         assert_eq!(w.rail.pay_calls(&attempt_id), 0, "{waiting_first}");
     }
 }

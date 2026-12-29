@@ -553,6 +553,14 @@ async fn test_answer_kept_holds_automatic_payment_after_a_restore() {
             assert!(s.pay_automatically().await.is_err(), "{case}");
             assert!(s.w.rail.all_pay_calls().is_empty(), "{case}");
         }
+        // With the restore finished, the kept answer alone leaves the request to the user.
+        Box::pin(s.wallet.reconcile()).await.unwrap();
+        s.wallet.finish_restore().await.unwrap();
+        s.receive().await;
+        assert_eq!(s.kept_answers().await, 1, "{case}");
+        let error = s.pay_automatically().await.unwrap_err();
+        assert!(left_to_the_user(&error), "{case}: {error:?}");
+        assert!(s.w.rail.all_pay_calls().is_empty(), "{case}");
         Stop::Rejection.send(&mut s).await.unwrap();
         assert_eq!(s.kept_answers().await, 0, "{case}");
     }
@@ -1236,7 +1244,16 @@ async fn test_answer_kept_outlasts_an_absent_record_after_a_provider_loss() {
     s.receive().await;
     assert!(s.wallet.app().shared_record(&key).await.unwrap().is_some());
     assert_eq!(s.kept_answers().await, 1);
+    // Right after the read that brought the record.
     assert!(s.pay_automatically().await.is_err());
+    assert!(s.w.rail.all_pay_calls().is_empty());
+    // With the restore finished, the kept answer alone leaves the request to the user.
+    Box::pin(s.wallet.reconcile()).await.unwrap();
+    s.wallet.finish_restore().await.unwrap();
+    s.receive().await;
+    assert_eq!(s.kept_answers().await, 1);
+    let error = s.pay_automatically().await.unwrap_err();
+    assert!(left_to_the_user(&error), "{error:?}");
     assert!(s.w.rail.all_pay_calls().is_empty());
 }
 

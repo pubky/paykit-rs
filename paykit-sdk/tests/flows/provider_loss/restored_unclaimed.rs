@@ -290,14 +290,13 @@ async fn test_restored_unclaimed_request_found_paid_stops_a_waiting_one() {
     let waiting = waits_before_its_handoff(&mut open.wallet, &open.request).await;
     open.w.rail.settle(&open.attempt, true);
     let ended = Box::pin(open.wallet.fund_staged_attempt(waiting)).await;
+    let refusal = ended.as_ref().err().and_then(PaykitError::refusal);
     assert!(
-        !matches!(
-            ended,
-            Ok(PayOutcome::Paid { .. } | PayOutcome::Pending { .. })
-        ),
+        matches!(refusal, Some(Refusal::AttemptFailed(reason)) if **reason == Refusal::AlreadyPaid),
         "{ended:?}"
     );
     assert_eq!(open.w.rail.pay_calls(&waiting), 0);
+    assert_eq!(stage_of(&open.wallet, &waiting).await, Stage::Finished);
     assert_eq!(open.handed_off(), 1);
     open.ends_as_paid().await;
 }

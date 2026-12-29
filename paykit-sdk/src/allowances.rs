@@ -4808,6 +4808,19 @@ mod tests {
         assert_eq!(pending.matches(".record_op(").count(), 6);
         assert_eq!(pending.matches("batch.queue(reply)").count(), 1);
         assert!(pending.contains("if is_fenced { batch } else { batch.queue(reply) }"));
+        // `replies.rs` writes a record at two places: it adds a pending one for the second
+        // proposal, and removes one that is answered.
+        let replies = include_str!("allowances/replies.rs");
+        assert!(!replies.contains(".put_record("));
+        assert_eq!(replies.matches(".record_op(").count(), 2);
+        for other in [
+            include_str!("allowances/application.rs"),
+            include_str!("allowances/delivery.rs"),
+            include_str!("allowances/evidence.rs"),
+            include_str!("allowances/original.rs"),
+        ] {
+            assert!(!other.contains(".put_record(") && !other.contains(".record_op("));
+        }
     }
 
     #[test]

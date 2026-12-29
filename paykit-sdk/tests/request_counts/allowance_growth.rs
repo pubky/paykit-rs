@@ -5,12 +5,15 @@
 //! doesn't depend on its claim, which is read once, on the first read that takes the
 //! method's history after the payment went through (a payment, an automatic acceptance or a
 //! reconciliation) (Paykit spec 8.3, Outcomes in the ledger; Paykit spec 14). Counted on the
-//! scripted backend only, with and without the payee's receipts.
+//! scripted backend only, with and without the payee's receipts, and for a method whose
+//! history doesn't survive a restore: it gives no complete history, so the wallet looks up
+//! only its own attempts without a `done` outcome (Paykit spec 8.3, Own lookups outside a
+//! restore).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use paykit_lib::allowances::AllowanceTerms;
-use paykit_sdk::rail::Behaviour;
+use paykit_sdk::rail::{Behaviour, Rail};
 use paykit_sdk::{AppScopes, PayOutcome, PaykitConfig, RequestRef};
 use pubky_dispatch_client::app::UserConfirmed;
 
@@ -40,12 +43,28 @@ async fn test_request_counts_allowance_payments_without_receipts_do_not_grow() -
     on_scripted_backend(without_receipts).await
 }
 
+#[tokio::test]
+async fn test_request_counts_allowance_payments_by_own_lookups_do_not_grow() -> TestResult {
+    on_scripted_backend(with_own_lookups).await
+}
+
 async fn with_receipts(lab: &Lab) -> TestResult {
-    repeat(lab, true).await
+    repeat(lab, true).await?;
+    Ok(())
 }
 
 async fn without_receipts(lab: &Lab) -> TestResult {
-    repeat(lab, false).await
+    repeat(lab, false).await?;
+    Ok(())
+}
+
+async fn with_own_lookups(lab: &Lab) -> TestResult {
+    let declared = lab.fake_rail.declaration();
+    lab.fake_rail
+        .set_declaration(declared.with_history_survives_restore(false));
+    let histories = repeat(lab, true).await?;
+    assert_eq!(histories, 0, "the method was asked for a complete history");
+    Ok(())
 }
 
 /// What one payment cost before the rail was asked to pay.
@@ -164,10 +183,13 @@ async fn with_failures(lab: &Lab) -> TestResult {
     Ok(())
 }
 
-async fn repeat(lab: &Lab, receipts: bool) -> TestResult {
+/// Pays [`PAYMENTS`] requests under one Allowance, each at the cost of the second, and returns
+/// how many times the payments asked the method for its complete history.
+async fn repeat(lab: &Lab, receipts: bool) -> TestResult<usize> {
     let (mut checkout, key) = Box::pin(granted(lab)).await?;
     let (wallet, shop) = (&mut checkout.wallet, &mut checkout.shop);
     let mut seen = Vec::new();
+    let mut histories = 0;
     for payment in 0..PAYMENTS {
         let reference = format!("auto-{payment}");
         let draft = invoice("0.0003", &reference, &format!("lnbc-{reference}"))?
@@ -182,6 +204,12 @@ async fn repeat(lab: &Lab, receipts: bool) -> TestResult {
         }))
         .await?;
         assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+        histories += calls
+            .iter()
+            .filter(|call| {
+                matches!(call.kind, CallKind::Rail { method, .. } if method == "allowance_history")
+            })
+            .count();
         let money = calls
             .iter()
             .find(|call| matches!(call.kind, CallKind::Rail { method: "pay", .. }))
@@ -237,7 +265,7 @@ async fn repeat(lab: &Lab, receipts: bool) -> TestResult {
             index + 1
         );
     }
-    Ok(())
+    Ok(histories)
 }
 
 /// What a payment under an Allowance and [`paykit_sdk::Paykit::allowances`] read of the store

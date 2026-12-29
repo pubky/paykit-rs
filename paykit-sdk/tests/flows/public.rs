@@ -2363,19 +2363,26 @@ async fn test_public_payment_after_the_clock_steps_back_judges_again() {
     // record is ahead of it: a public payment judges the record again at that clock and pays
     // nothing to it (Dispatch spec 4.2; Paykit spec 4).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let _shop = w.shop().await;
+    let storage = crate::common::store();
+    let wallet = w.wallet_on("wallet", std::sync::Arc::clone(&storage)).await;
+    let app_id = wallet.app_id();
+    drop(wallet);
     let t0 = w.clock.now_ms();
+    // The payer's own clock, so that it steps back without the services'.
+    let device = w.device_clock(t0);
+    let mut wallet = w
+        .load_on_clock(&w.alice, storage, app_id, std::sync::Arc::clone(&device))
+        .await;
+    let _shop = w.shop().await;
     let expiry = Some(t0 + 30 * DAY_MS);
     publish_at(&w, tip_jar(), t0, expiry);
     assert_eq!(listed(&mut wallet, &w).await, ["btc-lightning-bolt12"]);
-    w.clock
-        .set_ms(t0 - pubky_dispatch_core::records::CLOCK_TOLERANCE_MS - 60_000);
+    device.set_ms(t0 - pubky_dispatch_core::records::CLOCK_TOLERANCE_MS - 60_000);
     let paid = wallet.pay_without_request(public_to_bob(&w)).await;
+    let refused = paid.outcome.unwrap_err();
     assert!(
-        !matches!(paid.outcome, Ok(PayOutcome::Paid { .. })),
-        "{:?}",
-        paid.outcome
+        refused.to_string().contains("ahead of the payer's clock"),
+        "{refused:?}"
     );
     assert!(w.rail.all_executions().is_empty());
 }
@@ -2417,7 +2424,14 @@ async fn test_public_repeat_never_pays_a_record_the_comparison_left_behind() {
         expiry,
     );
     assert_eq!(listed(&mut wallet, &w).await, ["btc-lightning-bolt11"]);
-    let _ = wallet.resume_payments().await;
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [PayOutcome::Uncertain { attempt_id: id, .. }] if *id == attempt_id
+        ),
+        "{outcomes:?}"
+    );
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);
 }
 

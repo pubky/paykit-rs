@@ -5717,8 +5717,10 @@ async fn test_restore_own_unread_record_and_a_blocked_counterparty_both_wait() {
 }
 
 #[tokio::test]
-async fn test_restore_own_record_found_unreadable_25_days_after_the_restore_waited_for_5_more() {
-    // Open records identify possibly delivered messages. A counterparty block does not extend the record scan.
+async fn test_restore_ended_scan_stays_closed_over_a_later_unreadable_record() {
+    // The restore's scan of the own records has ended. A record that turns up unreadable 25
+    // days later doesn't open it again, and once the contact is unblocked the original request
+    // isn't sent again.
     let w = World::new();
     let mut shop = w
         .join(

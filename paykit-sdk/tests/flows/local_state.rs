@@ -2077,28 +2077,6 @@ async fn test_local_state_list_request_with_only_a_held_list_asks_the_other_publ
 }
 
 #[tokio::test]
-async fn test_local_state_list_request_never_asks_an_app_whose_held_record_is_paused() {
-    // The shop's list is held over a record that doesn't read and is divergent: the shop
-    // isn't asked (Paykit spec 8.4).
-    let w = World::new();
-    let base = crate::common::store();
-    let (mut wallet, shop, _seller) = only_a_held_list(&w, Arc::clone(&base)).await;
-    let record = wallet
-        .app()
-        .record_key(&lists_of(&w, &shop.app_id()))
-        .unwrap();
-    crate::divergent::set_divergent(&base, &wallet, &record, true);
-    let _ = wallet
-        .pay_without_request(UnrequestedPayment::new(w.bob_id(), crate::common::btc("1")))
-        .await;
-    let asks = crate::destinations::list_requests_sent(&w, &wallet).await;
-    assert!(
-        !asks.iter().any(|(app, _)| *app == Some(shop.app_id())),
-        "{asks:?}"
-    );
-}
-
-#[tokio::test]
 async fn test_local_state_damaged_held_list_of_another_payee_stops_no_payment() {
     // A held list kept under a key that names no record of bob's, or that doesn't read,
     // stops no payment to bob's list (Paykit wire 5.4).

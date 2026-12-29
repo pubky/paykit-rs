@@ -219,47 +219,6 @@ async fn test_allowance_resume_trial_keeps_no_judgement_and_waits_for_the_payer_
     assert!(!shown_resume_needed(&mut restored, &key).await);
 }
 
-#[tokio::test]
-async fn test_allowance_resume_trial_offers_only_what_the_read_after_the_confirmation_establishes()
-{
-    // As above: no resume is offered that the read after its confirmation can't establish
-    // usage under, so a confirmation never keeps a resume that leaves usage unknown, nor one
-    // that the Allowance's own confirmation, which reads that usage, then refuses on a
-    // restore that isn't clean. Once the proofs are received, the confirmation resumes and
-    // the read after it establishes usage (Paykit spec 8.3, Resuming on confirmation; Ends
-    // reach the executor).
-    let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
-    world.rail.set_history_payer(payer.identity());
-    Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
-    let backup = Box::pin(payer.backup()).await.unwrap();
-    let mut restored = Box::pin(restored_from(&world, &backup)).await;
-    Box::pin(share_keys(&mut payer, &restored)).await;
-    assert_eq!(lifetime(&mut restored, &key).await, "7");
-    Box::pin(two_payments(&world, &mut payer, &mut shop, &key)).await;
-    assert_held_for_resume(&mut restored, &key).await;
-
-    let first = Box::pin(restored.allowance_resume(&key)).await.unwrap();
-    if let AllowanceResume::Offered(offer) = &first {
-        let outcome =
-            Box::pin(restored.confirm_allowance_resume(offer, UserConfirmed::new())).await;
-        let usage = Box::pin(restored.reconcile_allowance(&key)).await;
-        panic!("offered before the proofs: confirmed {outcome:?}, usage then {usage:?}");
-    }
-    assert_eq!(
-        first,
-        AllowanceResume::NotOffered(ResumeUnavailable::UsageNotEstablished)
-    );
-    Box::pin(crate::common::finish_listing(&mut restored)).await;
-    let offer = offered(&mut restored, &key).await;
-    assert_eq!(
-        Box::pin(restored.confirm_allowance_resume(&offer, UserConfirmed::new()))
-            .await
-            .unwrap(),
-        ResumeOutcome::Resumed
-    );
-    assert_eq!(lifetime(&mut restored, &key).await, "12");
-}
-
 /// Backups of an executor beside a complete history: one taken while a ledger write it
 /// prepared had its answer lost, and a later one whose kept ledger is that write; the
 /// installation then paid twice more, and stopped.

@@ -569,7 +569,7 @@ fn test_swap_quote_refuses_a_request_it_cannot_make() {
             assert!(matches!(refused, Err(WalletError::InvalidInput { .. })));
         }
         let own = asker.clone().swap_quote(pubky_id(&owner), reverse()).await;
-        assert!(own.is_err());
+        assert!(matches!(own, Err(WalletError::InvalidInput { .. })));
         let (plain, _) = wallet(world, "plain", false).await?;
         assert!(plain.swap_quote(provider.id(), reverse()).await.is_err());
         assert_eq!(provider.times_asked(), 0);

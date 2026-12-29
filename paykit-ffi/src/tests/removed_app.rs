@@ -18,7 +18,7 @@ use crate::{
 use pubky_dispatch_client::{
     app::{AppError, HomeserverReader, Refusal},
     store::Fault,
-    transport::{BoxFuture, Request, Response, Transport, TransportError},
+    transport::{BoxFuture, FirstSend, Request, Response, Transport, TransportError},
 };
 use pubky_dispatch_core::enc::pubky_id;
 use pubky_dispatch_harness::{Backend, World};
@@ -268,6 +268,18 @@ impl Transport for Line {
             return Box::pin(async { Err(TransportError::Connect("cut".into())) });
         }
         self.inner.send(request)
+    }
+
+    fn send_before<'a>(
+        &'a self,
+        request: Request,
+        first: &'a FirstSend,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        self.sent.fetch_add(1, Ordering::SeqCst);
+        if self.cut.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(TransportError::Connect("cut".into())) });
+        }
+        self.inner.send_before(request, first)
     }
 }
 

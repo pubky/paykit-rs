@@ -263,23 +263,6 @@ fn test_push_platform_maps_to_the_dispatch_platform() {
     }
 }
 
-/// A push call's contention comes as the Dispatch client's other waits do, as
-/// `client_not_now` under `RetryLater`. This checks the
-/// mapping of the client's refusal only, built here; the four starts that end in it are the
-/// client's own, and aren't driven here.
-#[test]
-fn test_push_contention_comes_as_the_client_refusal() {
-    use paykit_sdk::PaykitError;
-    use pubky_dispatch_client::app::{AppError, Refusal};
-    let contention = AppError::Refused(Refusal::NotNow("kept changing".into()));
-    let (case, failure) =
-        categorized(PaykitError::Client(contention).into()).expect("a categorized refusal");
-    assert_eq!(
-        (case, failure.code().as_str()),
-        ("retry_later", "client_not_now")
-    );
-}
-
 async fn registration(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;

@@ -6314,6 +6314,8 @@ async fn end_goes_while_held(how: SendsHeld, role: AllowanceRole) {
             fail_list_read(&w);
             wallet.receive(None).await.unwrap();
             assert_eq!(wallet.allowance(&mine).await.unwrap().blocked, None);
+            // The lists don't read within the call either.
+            fail_list_read(&w);
         }
     }
     wallet.end_allowance(&mine).await.unwrap();
@@ -10677,6 +10679,22 @@ async fn test_allowances_end_goes_over_a_divergent_record() {
         AllowanceStatus::Ended
     );
     assert!(!Box::pin(value(&wallet, &mine)).await["end"].is_null());
+
+    // Bob has sent no end here.
+    let w = World::new();
+    let (mut shop, mut wallet, _, mine, base) = Box::pin(proposed_over_divergent(&w)).await;
+    Box::pin(accept_elsewhere(&w, &mut wallet, &mine)).await;
+    shop.receive(None).await.unwrap();
+    crate::divergent::set_divergent(&base, &wallet, &mine, true);
+    wallet.receive(None).await.unwrap();
+    assert!(crate::divergent::shown_paused(&wallet, &mine).await);
+    wallet.end_allowance(&mine).await.unwrap();
+    assert_eq!(
+        wallet.allowance(&mine).await.unwrap().status,
+        AllowanceStatus::Ended
+    );
+    assert!(!Box::pin(value(&wallet, &mine)).await["end"].is_null());
+    assert_eq!(Box::pin(taken(&mut shop, "paykit.allowance_end")).await, 1);
 }
 
 #[tokio::test]
@@ -13288,6 +13306,16 @@ async fn queued_allowance_after_renewal(
         delivered,
         "{kind:?}",
     );
+    if !delivered {
+        // Held back, not dropped: it still waits.
+        assert!(
+            matches!(
+                retried,
+                Some(pubky_dispatch_client::app::Delivery::Queued { .. })
+            ),
+            "{kind:?} {retried:?}",
+        );
+    }
     let summary = shop.receive(None).await.unwrap();
     assert_eq!(received(&summary, kind.as_str()), delivered, "{kind:?}");
     if kind == AllowanceRejection {
@@ -14424,6 +14452,12 @@ async fn held_pending_replies(by: PendingReplyCase) {
             usize::from(matches!(by, PendingReplyCase::LiveSuccessor))
         );
         assert!(w.rail.all_executions().is_empty());
+        // With no stop, both replies are still kept rather than dropped.
+        if matches!(by, PendingReplyCase::UnwitnessedBoundary) {
+            for reply in [SENT_FIRST, SENT_SECOND] {
+                assert!(Box::pin(keeps(&wallet, b"pr/", reply)).await, "{reply}");
+            }
+        }
         return;
     }
     if matches!(
@@ -15261,7 +15295,9 @@ async fn test_pending_proposal_received_again_after_its_signed_acceptance_stays_
             &[counter.app_id()],
         )
         .unwrap();
-    for _ in 0..3 {
+    let first = counter.receive(None).await.unwrap();
+    assert!(received(&first, "paykit.allowance_proposal"), "{first:?}");
+    for _ in 0..2 {
         counter.receive(None).await.unwrap();
     }
     let view = counter.allowance(&permanent).await.unwrap();

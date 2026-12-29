@@ -12,6 +12,59 @@ use pubky_dispatch_core::records::{
 use pubky_dispatch_core::scopes::Permission;
 use serde_json::{Map, Value};
 
+/// A source file's production code, for the tests that scan the sources: every item under a
+/// `#[cfg(test)]` is blanked, line by line, so line numbers stay. It reads code as rustfmt
+/// lays it out: an item with a body ends at the first `}` at the attribute's indentation.
+pub(crate) fn production_code(source: &str) -> String {
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let mut lines = source.lines();
+    let mut out = String::new();
+    while let Some(line) = lines.next() {
+        if line.trim() != "#[cfg(test)]" {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        out.push('\n');
+        let at = indent(line);
+        let mut in_body = false;
+        loop {
+            let line = lines.next().expect("the end of an item under #[cfg(test)]");
+            out.push('\n');
+            let code = line.trim();
+            if in_body {
+                if indent(line) == at && (code == "}" || code == "};") {
+                    break;
+                }
+                continue;
+            }
+            if code.is_empty() || code.starts_with("//") || code.starts_with("#[") {
+                continue;
+            }
+            assert!(indent(line) >= at, "an item under #[cfg(test)] with no end");
+            if code.ends_with(';') || code.ends_with("{}") {
+                break;
+            }
+            in_body = code.ends_with('{');
+        }
+    }
+    out
+}
+
+#[test]
+fn test_production_code_leaves_out_only_test_items() {
+    let source = "fn a() {}\n#[cfg(test)]\nmod t;\nimpl S {\n    #[cfg(test)]\n    \
+                  fn t(\n        &self,\n    ) {\n        if x {\n        }\n    }\n    \
+                  fn b() {}\n}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\nfn c() {}\n";
+    let code = production_code(source);
+    assert_eq!(code.lines().count(), source.lines().count());
+    let kept: Vec<&str> = code.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(
+        kept,
+        ["fn a() {}", "impl S {", "    fn b() {}", "}", "fn c() {}"]
+    );
+}
+
 /// 2026-01-01T00:00:00Z.
 pub(crate) const NOW: u64 = 1_767_225_600_000;
 

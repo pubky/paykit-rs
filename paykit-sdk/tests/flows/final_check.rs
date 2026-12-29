@@ -2565,43 +2565,6 @@ async fn queued_acceptances(store: &HookedStore, wallet: &Paykit) -> usize {
 }
 
 #[tokio::test]
-async fn test_acceptance_store_failure_backs_up_and_restores_the_made_payment() {
-    let w = World::new();
-    let (store, app_id, request) = with_a_request(&w).await;
-    let mut wallet = w
-        .load_on_clock(
-            &w.alice,
-            Arc::clone(&store) as Arc<dyn StateStore>,
-            app_id,
-            Arc::clone(&w.clock),
-        )
-        .await;
-    paid_while_acceptances_fail(&store, &mut wallet, &request).await;
-    assert_eq!(
-        wallet.payments().await.unwrap()[0].stage,
-        paykit_sdk::Stage::RailPaid
-    );
-    let backup = wallet
-        .backup()
-        .await
-        .expect("a backup with a payment the method made");
-    let backup = paykit_sdk::PaykitBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
-    let mut restored = Paykit::restore(
-        w.env(&w.alice, crate::common::store()),
-        PaykitConfig::default(),
-        &backup,
-        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
-        w.timer(),
-    )
-    .await
-    .expect("restore of a payment the method made");
-    let _ = restored.resume_payments().await;
-    // Restored and resumed, the payment the method made is still the one payment.
-    assert_eq!(restored.payments().await.unwrap().len(), 1);
-    assert_eq!(w.rail.all_executions().len(), 1);
-}
-
-#[tokio::test]
 async fn test_acceptance_owed_sent_with_a_users_done_on_a_pending_payment() {
     let w = World::new();
     let (store, app_id, request) = with_a_request(&w).await;
@@ -3100,7 +3063,15 @@ async fn test_acceptance_of_a_made_payment_restored_bare_is_placed_at_the_first_
     let (store, app_id, request) = with_a_request(&w).await;
     let mut wallet = reload(&w, &store, app_id).await;
     paid_while_acceptances_fail(&store, &mut wallet, &request).await;
-    let backup = wallet.backup().await.unwrap();
+    assert_eq!(
+        wallet.payments().await.unwrap()[0].stage,
+        paykit_sdk::Stage::RailPaid
+    );
+    let backup = wallet
+        .backup()
+        .await
+        .expect("a backup with a payment the method made");
+    let backup = paykit_sdk::PaykitBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
     drop(wallet);
     let mut app = Paykit::restore(
         w.env(&w.alice, crate::common::store()),
@@ -3110,8 +3081,10 @@ async fn test_acceptance_of_a_made_payment_restored_bare_is_placed_at_the_first_
         w.timer(),
     )
     .await
-    .unwrap();
+    .expect("restore of a payment the method made");
     app.resume_payments().await.unwrap();
+    assert_eq!(app.payments().await.unwrap().len(), 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
     assert_eq!(
         app.payments().await.unwrap()[0].stage,
         paykit_sdk::Stage::Finished
@@ -4030,9 +4003,11 @@ async fn test_resume_returns_a_service_answer_no_retry_passes_after_the_later_pa
 #[tokio::test]
 async fn test_pay_reports_paid_when_a_stop_follows_its_written_outcome() {
     // The store stops after some commit of the payment. Wherever that falls after the outcome
-    // batch committed, which finishes the entry, the payment is reported `Paid`: nothing
-    // later reports a finished entry, and the proof's delivery is the outbox's.
+    // batch committed, which finishes the entry, the payment is told as paid: as `Paid`, or
+    // as `PaidUnreported` where the stopped store can't be read for the outcome either.
+    // Nothing later reports a finished entry, and the proof's delivery is the outbox's.
     use pubky_dispatch_client::store::{Fault, FaultStore};
+    let mut told_paid = 0;
     for after in 1..64 {
         let w = World::new();
         let (store, app_id, request) = with_a_request(&w).await;
@@ -4052,18 +4027,33 @@ async fn test_pay_reports_paid_when_a_stop_follows_its_written_outcome() {
             .pay_request(&request, PayOptions::default())
             .await
             .outcome;
-        if faulty.stopped() && matches!(outcome, Ok(PayOutcome::Paid { .. })) {
-            let journal = reload(&w, &store, app_id).await.payments().await.unwrap();
-            assert_eq!(journal[0].stage, paykit_sdk::Stage::Finished);
-            assert!(journal[0].paid_by_method);
+        if !faulty.stopped() {
+            assert!(
+                matches!(outcome, Ok(PayOutcome::Paid { .. })),
+                "{outcome:?}"
+            );
+            assert!(told_paid > 0, "no stop fell after the written outcome");
             return;
         }
-        assert!(
-            faulty.stopped(),
-            "the payment finished within {after} commits without meeting the stop"
-        );
+        let journal = reload(&w, &store, app_id).await.payments().await.unwrap();
+        let written = journal.first().is_some_and(|payment| {
+            payment.stage == paykit_sdk::Stage::Finished && payment.paid_by_method
+        });
+        if matches!(outcome, Ok(PayOutcome::Paid { .. })) {
+            assert!(written, "after {after} commits: {journal:?}");
+        }
+        if written {
+            assert!(
+                matches!(
+                    outcome,
+                    Ok(PayOutcome::Paid { .. } | PayOutcome::PaidUnreported { .. })
+                ),
+                "after {after} commits: {outcome:?}"
+            );
+            told_paid += usize::from(matches!(outcome, Ok(PayOutcome::Paid { .. })));
+        }
     }
-    panic!("no stop fell after the written outcome");
+    panic!("the payment never finished without meeting the stop");
 }
 
 #[tokio::test]
