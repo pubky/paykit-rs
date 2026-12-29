@@ -588,6 +588,33 @@ async fn test_new_contact_ask_is_waited_for_by_nothing() {
     assert_eq!(asked(&w, from, &format!("POST {BOB_ORIGIN}")), 1);
 }
 
+/// While a message to a new contact whose servers don't answer is still being tried, the ask to
+/// another new contact goes. The one to the first waits for that message.
+#[tokio::test]
+async fn test_new_contact_ask_goes_beside_a_message_to_one_that_does_not_answer() {
+    let w = World::new();
+    let (mut shop, mut seller) = both(&w).await;
+    shop.send_apart(true);
+    let away = nobody(&w, "away");
+    shop.keep_peer(&away).await.unwrap();
+    let message = queue(&w, &mut shop, away, "1").await;
+    let work = due(&shop);
+    let unanswered = shop.peer_step(&work, None).await.unwrap();
+    assert!(unanswered.is_some());
+
+    shop.keep_peer(&w.alice_id()).await.unwrap();
+    let work = due(&shop);
+    assert_eq!(work.contact(), w.alice_id());
+    finish(&mut shop, &work, None).await;
+    let still: Vec<_> = shop.messages_to_send().into_iter().collect();
+    assert_eq!(still, [message]);
+    let read = seller.receive(None).await.unwrap().report;
+    let asked = read.events.iter().any(|event| {
+        matches!(event, AppEvent::MessageReceived { kind, .. } if kind == Kind::ResendRequest.as_str())
+    });
+    assert!(asked, "{:?}", read.events);
+}
+
 /// Contacts whose servers don't answer, more than are asked at once, leave a place for a
 /// message to somebody else, and all of them end.
 #[tokio::test]
