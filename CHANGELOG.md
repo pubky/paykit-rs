@@ -7,6 +7,33 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc15] - 2026-12-29
+
+Fifteenth published build of Paykit v0.2, for integration work. It is not the launch build.
+
+### Payments
+
+- `stopWaitingForDispatch` no longer ends a payment by hand, or a proposal of an
+  Allowance, that only waits for its turn behind one of the wallet's own reads,
+  such as `payments` or `requests`. With many past payments an app could stop a
+  payment there that no server kept waiting. While a server is asked, the stop
+  still ends the payment at once, also when it comes together with the answer.
+  The host does nothing for it, and goes on calling it about once a second.
+
+### Known limits
+
+- After a provider loss, two records of a seller can both show as paid by one
+  payment: when one of its apps sent a credit that got no answer before the loss,
+  and another app gave the same payment to a different record and hasn't brought
+  its records to the new service yet.
+- After a provider loss, a Billing Period paid in advance can be paid again when
+  the installation that paid it never brought its records to the new service.
+
+### Stores and Dispatch
+
+- Dispatch and `pubky-swap` stay at the revisions of rc14, and the stores keep
+  their versions. State written by rc14 is read as before.
+
 ## [0.2.0-rc14] - 2026-12-28
 
 Fourteenth published build of Paykit v0.2, for integration work. It is not the launch build.
