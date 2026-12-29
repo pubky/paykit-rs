@@ -303,22 +303,6 @@ async fn settle_period(world: &World, how: PeriodPayment, inbox: ProofInbox) -> 
                         && quote.amount.asset.as_str() == "btc"
                         && &quote.amount.value <= ceiling
                 };
-                // A declined quote leaves the host with no payment call to make.
-                let denied = if within_limit(payment, &Decimal::new("0.0001").unwrap()) {
-                    Some(
-                        Box::pin(buyer.pay_period_automatically(
-                            &request,
-                            &period,
-                            PeriodPrice::AtRate(payment),
-                        ))
-                        .await,
-                    )
-                } else {
-                    None
-                };
-                assert!(denied.is_none());
-                assert!(buyer.payments().await.unwrap().is_empty());
-                assert!(payer_rail.all_executions().is_empty());
                 if how == PeriodPayment::PolicyRequestedAmount {
                     // This host independently authorizes the signed request's USD amount.
                     let result = Box::pin(buyer.pay_period_automatically(

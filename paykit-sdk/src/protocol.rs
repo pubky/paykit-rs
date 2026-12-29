@@ -4401,6 +4401,10 @@ mod receive_tests {
         let mut message = received(&stored);
         message.message.body.remove("amount");
         assert!(p.check_body(&message).is_err());
+        let mut message = received(&stored);
+        message.message.kind = "paykit.unknown".into();
+        let error = p.check_body(&message).unwrap_err();
+        assert!(error.contains("a kind this app doesn't handle"), "{error}");
         // Refs the kind doesn't allow.
         let mut message = received(&stored);
         message.message.refs.push([1; 32]);
@@ -4837,7 +4841,7 @@ mod receive_tests {
         };
         let target = allowance_target(&bob.id(), &body.allowance_id);
         let key = key::allowance_end(&fake_key(&alice, &target), &proposal.message().msg_id);
-        let proposal = state::encode(&KeptMessage::of(&proposal)).unwrap();
+        let proposal = state::encode(&KeptMessage::taken(&proposal, 0)).unwrap();
         assert!(!restores::<KeptMessage>(&alice, key.as_bytes(), &proposal));
     }
 
@@ -5141,7 +5145,11 @@ mod receive_tests {
 
     #[test]
     fn test_protocol_restore_refuses_a_kept_reply_at_another_key() {
-        let alice = Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);
+        let alice = Party::new(
+            "alice",
+            "wallet",
+            &["paykit_pay", "paykit_allowance", "paykit_contacts"],
+        );
         let bob = Party::new(
             "bob",
             "shop",
@@ -5181,6 +5189,23 @@ mod receive_tests {
         ))
         .unwrap();
         let at = key::kept_reply(&carol.id(), &record, &receipt.message().msg_id);
+        assert!(!restores::<KeptMessage>(&bob, at.as_bytes(), &value));
+        // A kind pr/ doesn't take, naming the same request, at the reply's own record.
+        let end = alice.message(
+            &bob,
+            "paykit.allowance_end",
+            vec![[4; 32], [5; 32]],
+            object(json!({ "allowance_id": "d0efffb7-191b-4709-b6c7-e343af5500b4" })),
+        );
+        let value = state::encode(&KeptMessage::taken_at(
+            &end,
+            pubky_dispatch_client::app::FeedPosition {
+                generation: 1,
+                seq: 1,
+            },
+        ))
+        .unwrap();
+        let at = key::kept_reply(&alice.id(), &record, &end.message().msg_id);
         assert!(!restores::<KeptMessage>(&bob, at.as_bytes(), &value));
     }
 

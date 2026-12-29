@@ -16,7 +16,9 @@ use pubky_dispatch_harness::World;
 use serde_json::json;
 
 use super::periods::{at_start, hourly, hourly_periods, period_paid_and_receipted, Due, How};
-use super::{connect, finish_listing, finish_reconciling, on_both_backends, Owner, TestResult};
+use super::{
+    connect, finish_listing, finish_reconciling, journey_rail, on_both_backends, Owner, TestResult,
+};
 
 const DAY_MS: u64 = 86_400_000;
 
@@ -50,7 +52,7 @@ struct Parties {
 }
 
 async fn parties(world: &World) -> TestResult<Parties> {
-    let rail = Arc::new(FakeRail::with_clock(world.clock().clone()));
+    let rail = journey_rail(world);
     let mut payer = Box::pin(Owner::enroll(world, "payer")).await?;
     let mut seller = Box::pin(Owner::enroll(world, "seller")).await?;
     let mut wallet = Box::pin(

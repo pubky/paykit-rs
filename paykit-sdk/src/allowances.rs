@@ -4808,6 +4808,18 @@ mod tests {
         assert_eq!(pending.matches(".record_op(").count(), 6);
         assert_eq!(pending.matches("batch.queue(reply)").count(), 1);
         assert!(pending.contains("if is_fenced { batch } else { batch.queue(reply) }"));
+        // A stored reply read back writes the record twice, sending no message of its own.
+        let replies = include_str!("allowances/replies.rs");
+        assert!(!replies.contains(".put_record("));
+        assert_eq!(replies.matches(".record_op(").count(), 2);
+        for other in [
+            include_str!("allowances/application.rs"),
+            include_str!("allowances/delivery.rs"),
+            include_str!("allowances/evidence.rs"),
+            include_str!("allowances/original.rs"),
+        ] {
+            assert!(!other.contains(".put_record(") && !other.contains(".record_op("));
+        }
     }
 
     #[test]
