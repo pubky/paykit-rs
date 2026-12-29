@@ -45,7 +45,7 @@ fn assert_backup_error(bytes: &[u8], expected: &str) {
 }
 
 /// The members of the client's `AppBackup`, in the order its positional form lists them.
-const BACKUP_FIELDS: [&str; 48] = [
+const BACKUP_FIELDS: [&str; 49] = [
     "v",
     "meta",
     "keys",
@@ -62,6 +62,7 @@ const BACKUP_FIELDS: [&str; 48] = [
     "rotation",
     "device",
     "cursor",
+    "parts_to_take",
     "chain",
     "chain_at",
     "chain_batches",
@@ -113,6 +114,7 @@ fn backup_sequence(encoded: &serde_json::Value) -> serde_json::Value {
                 object.get(field).cloned().unwrap_or_else(|| match field {
                     "cert_evidence" | "accepted" | "beyond_cursor" => serde_json::Value::Null,
                     "record_changes" => serde_json::json!({ "accepts": null, "policies": {} }),
+                    "parts_to_take" => serde_json::Value::Bool(false),
                     _ => serde_json::json!([]),
                 })
             })
