@@ -109,6 +109,17 @@ impl DeviceStore {
             .unwrap();
     }
 
+    /// Fail each scan of the entries of payments, or answer them again. A read of one entry by
+    /// its key is answered all the while.
+    pub(super) fn hold_payment_scans(root: &Path, hold: bool) {
+        let held = root.join("hold-payment-scans");
+        if hold {
+            std::fs::write(held, []).unwrap();
+        } else {
+            std::fs::remove_file(held).unwrap();
+        }
+    }
+
     /// Refuse the signer's write that clears `alert`, or take it again.
     pub(super) fn keep_signer_alert(root: &Path, alert: &str, keep: bool) {
         let db = connect(&root.join("wallet.sqlite"));
@@ -214,6 +225,9 @@ impl WalletStore for DeviceStore {
         after: Option<Vec<u8>>,
         limit: u32,
     ) -> Result<Vec<StoreEntry>, StorageError> {
+        if prefix.starts_with(b"p/paykit/j/") && self.root.join("hold-payment-scans").exists() {
+            return Err(StorageError::Unavailable);
+        }
         let db = self.db();
         let end = next_prefix(&prefix);
         let after = after.filter(|after| *after >= prefix);

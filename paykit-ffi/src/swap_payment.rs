@@ -786,10 +786,8 @@ async fn link_of(app: &Paykit, attempt: &AttemptId) -> Result<Option<Link>, Wall
 }
 
 async fn payment(app: &Paykit, attempt: &AttemptId) -> Result<PaymentView, WalletError> {
-    app.payments()
+    app.payment(attempt)
         .await?
-        .into_iter()
-        .find(|payment| payment.attempt_id == *attempt)
         .ok_or_else(|| WalletError::invalid("attempt_id"))
 }
 

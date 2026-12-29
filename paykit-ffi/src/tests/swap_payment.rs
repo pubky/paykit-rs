@@ -15,9 +15,9 @@ use crate::swap_payment::settled;
 use crate::swap_requests::may_lack;
 use crate::{
     swap_payment_outcome, Amount, BillingPeriod, NativeWallet, PaymentDecision, PaymentEntry,
-    PaymentOptions, PaymentOutcome, PaymentRefusal, PaymentStage, SwapFacts, SwapFunding,
-    SwapHeldKind, SwapLockup, SwapOpening, SwapPayment, SwapPaymentOutcome, SwapRecordRead,
-    SwapSent, SwapSpend, SwapWrite, WalletError, WalletHost, WalletScopes,
+    PaymentOptions, PaymentOutcome, PaymentRefusal, PaymentStage, StorageError, SwapFacts,
+    SwapFunding, SwapHeldKind, SwapLockup, SwapOpening, SwapPayment, SwapPaymentOutcome,
+    SwapRecordRead, SwapSent, SwapSpend, SwapWrite, WalletError, WalletHost, WalletScopes,
 };
 use paykit_lib::bodies::ListEndpoint;
 use paykit_lib::{
@@ -547,11 +547,9 @@ fn test_swap_payment_holds_up_no_other_call_and_answers_its_outcome() {
     }
 }
 
-/// The method refuses to fund the swap once the call that funds it is gone: the wallet ends the
-/// attempt and records the swap unfunded by itself, and the next call of either kind (`funds`)
-/// says so.
-async fn refused_once_the_call_is_gone(world: &World, funds: bool) -> TestResult {
-    let buyer = buyer(world, Dir::Reverse).await?;
+/// The attempt of `buyer`'s swap whose funding the method holds, the call that funds it gone:
+/// the method refuses it once the account's `finish` is notified.
+async fn refusal_held(world: &World, buyer: &Buyer) -> Res<String> {
     let attempt = buyer.contracted(world).await?;
     let account = &buyer.account;
     account.park.store(true, Ordering::SeqCst);
@@ -566,11 +564,21 @@ async fn refused_once_the_call_is_gone(world: &World, funds: bool) -> TestResult
         });
         assert!(entered.await);
     }
-    // The wallet goes on, and records the refusal by itself.
+    // The wallet goes on.
     assert!(matches!(
         buyer.payment(&attempt).await?.stage,
         PaymentStage::Paying
     ));
+    Ok(attempt)
+}
+
+/// The method refuses to fund the swap once the call that funds it is gone: the wallet ends the
+/// attempt and records the swap unfunded by itself, and the next call of either kind (`funds`)
+/// says so.
+async fn refused_once_the_call_is_gone(world: &World, funds: bool) -> TestResult {
+    let buyer = buyer(world, Dir::Reverse).await?;
+    let attempt = refusal_held(world, &buyer).await?;
+    let account = &buyer.account;
     account.finish.notify_one();
     let over = async {
         while !matches!(buyer.payment(&attempt).await?.stage, PaymentStage::Finished) {
@@ -598,6 +606,44 @@ fn test_swap_payment_refused_once_its_call_is_gone_ends_by_itself() {
             refused_once_the_call_is_gone(world, funds).await
         });
     }
+}
+
+/// The same refusal while the store lists no payments, though it gives each by its key: the
+/// wallet records the swap unfunded all the same.
+async fn refused_while_no_payments_are_listed(world: &World) -> TestResult {
+    let buyer = buyer(world, Dir::Reverse).await?;
+    let attempt = refusal_held(world, &buyer).await?;
+    let unlisted = async || {
+        matches!(
+            buyer.wallet.payments().await,
+            Err(WalletError::Storage {
+                failure: StorageError::Unavailable
+            })
+        )
+    };
+    DeviceStore::hold_payment_scans(buyer.root.path(), true);
+    assert!(unlisted().await);
+    buyer.account.finish.notify_one();
+    let over = async {
+        while !buyer.read().await?.unfunded {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        TestResult::Ok(())
+    };
+    soon(over).await?;
+    assert!(unlisted().await);
+    DeviceStore::hold_payment_scans(buyer.root.path(), false);
+    assert!(matches!(
+        buyer.payment(&attempt).await?.stage,
+        PaymentStage::Finished
+    ));
+    assert_eq!(buyer.account.calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+fn test_swap_payment_refused_while_no_payments_are_listed_ends_by_itself() {
+    run(Backend::Scripted, refused_while_no_payments_are_listed);
 }
 
 #[test]
