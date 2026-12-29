@@ -163,6 +163,14 @@ async fn payer_notice(world: &World) -> TestResult {
         return Err("the request did not pay after the recovery notice cleared".into());
     };
     Box::pin(payer.resume_payments()).await?;
+    // The attempt that failed while the notice stood is written now; the other still runs.
+    let payments = payer.payments().await?;
+    assert!(
+        !payments
+            .iter()
+            .any(|view| view.attempt_id == first && view.stage == paykit_sdk::Stage::Paying),
+        "{payments:?}"
+    );
     assert_eq!(rail.pay_calls(&attempt_id), 1);
     assert_eq!(rail.all_executions().get(&attempt_id), Some(&1));
     Ok(())

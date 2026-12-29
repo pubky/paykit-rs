@@ -1610,9 +1610,16 @@ async fn test_floor_rewrite_recorded_loss_alone_holds_automatic_payments() {
         .outcome;
     assert!(held(&automatic), "{automatic:?}");
     let options = crate::common::over_hold(&wallet, &request).await;
-    let by_hand = wallet.pay_request(&request, options).await.outcome;
-    assert!(by_hand.is_err(), "{by_hand:?}");
+    let by_hand = wallet.pay_request(&request, options.clone()).await.outcome;
+    let doubt = doubt_of(&by_hand);
     assert_eq!(executions(&w), 0);
+    // The doubt is the user's to confirm: the payment then goes.
+    let paid = wallet
+        .pay_request(&request, options.with_may_be_paid_confirmed(doubt))
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
 }
 
 #[tokio::test]
