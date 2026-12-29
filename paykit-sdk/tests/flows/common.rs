@@ -1503,10 +1503,10 @@ pub async fn received_request(w: &World, value: &str) -> (Paykit, Paykit, Reques
 pub async fn pay_hanging(w: &World, app: &mut Paykit, request: &RequestRef) -> AttemptId {
     w.rail.next(Behaviour::Hang);
     let paid = app.pay_request(request, PayOptions::default()).await;
-    let PayOutcome::Pending { attempt_id, .. } = paid.outcome.unwrap() else {
-        panic!("the payment is in flight");
-    };
-    attempt_id
+    match paid.outcome.unwrap() {
+        PayOutcome::Pending { attempt_id, .. } => attempt_id,
+        outcome => panic!("the payment isn't in flight: {outcome:?}"),
+    }
 }
 
 impl World {
