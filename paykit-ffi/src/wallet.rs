@@ -1208,10 +1208,11 @@ impl NativeWallet {
     /// way. With neither it ends every payment by hand and every
     /// `proposeAllowance` that waits for the other side's servers or for its turn in the wallet:
     /// those end together and at once, with nothing paid or sent, also while something else, such as
-    /// a `receive`, holds the wallet. Only while a list read, such as `payments`, `requests`,
-    /// `recurringRequests` or `allowances`, is under way, one that waits for its turn isn't ended:
-    /// no server keeps it waiting, and it begins after that read. The stop is dropped then, so call
-    /// this again, such as once a second, while the payment or the proposal hasn't answered.
+    /// a `receive`, holds the wallet. The exception is a call under way that only reads or
+    /// updates what the wallet holds and asks no server, such as `payments`, `requests`,
+    /// `allowances` or `acknowledgeEvents`: behind it, one that waits for its turn may go on and
+    /// pay or send, as it begins right after. The stop can be dropped then, so call this again,
+    /// such as once a second, while the payment or the proposal hasn't answered.
     /// Otherwise it does nothing: it says nothing about a later call, nor about another Allowance
     /// call that still waits for its turn. No automatic payment ends. It doesn't end a
     /// `sendRequest` either, which has [`NativeWallet::stop_waiting_for_first_try`]. When to call
