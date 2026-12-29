@@ -44,6 +44,8 @@ use tokio::sync::oneshot;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
+mod reads;
+
 pub(super) fn draft() -> TestResult<RequestDraft> {
     let amount = PaymentAmount {
         asset: Asset::new("btc")?,

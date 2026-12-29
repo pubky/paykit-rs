@@ -4580,37 +4580,64 @@ impl Paykit {
         let journal = self.shown_journal().await?;
         self.make_room(journal.len());
         for payment in journal {
-            let state::ShownPayment {
-                mut view,
-                allowance,
-                natural_key,
-            } = payment;
-            if let Some(under) = allowance {
-                view.allowance = Some(self.allowance_key(&view.payee, &under)?);
-            }
-            let target = ActivityTarget::payer(natural_key);
-            let key = self.activity_key(&target)?;
-            let held = self.app.shared_record(&key).await?;
-            let its_own = |receipt: &crate::ReceivedReceipt| receipt.attempt_id == view.attempt_id;
-            let here = held
-                .as_ref()
-                .and_then(|held| self.bind_shown(held, target.side.side(), None));
-            let mut receipt = match here {
-                Some(record) => self.received_receipt_of(key, &record).await?,
-                None => None,
-            }
-            .filter(its_own);
-            // The history files are read only for one that the record here doesn't have.
-            if receipt.is_none() {
-                if let Some((record, _)) = self.shown_activity(&target, held.as_ref()).await? {
-                    let shown = self.received_receipt_of(key, &record).await?;
-                    receipt = shown.filter(its_own);
-                }
-            }
-            view.receipt = receipt;
-            out.push(view);
+            out.push(self.payment_view(payment).await?);
         }
         Ok(out)
+    }
+
+    /// The payment of `attempt`, as [`Paykit::payments`] shows it; `None` when the journal
+    /// doesn't hold it. No other payment is read.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub async fn payment(&self, attempt: &AttemptId) -> Result<Option<PaymentView>> {
+        let facts = self
+            .local_get::<state::StoredFacts>(&key::attempt_facts(attempt))
+            .await?;
+        let entry = self
+            .local_get::<state::ShownEntry>(&key::journal(attempt))
+            .await?;
+        match entry {
+            Some(entry) => {
+                let shown = entry.with_facts(facts.as_ref())?;
+                self.payment_view(shown).await.map(Some)
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// `payment` with the payee's receipt of it and the Allowance it was made under.
+    async fn payment_view(&self, payment: state::ShownPayment) -> Result<PaymentView> {
+        let state::ShownPayment {
+            mut view,
+            allowance,
+            natural_key,
+        } = payment;
+        if let Some(under) = allowance {
+            view.allowance = Some(self.allowance_key(&view.payee, &under)?);
+        }
+        let target = ActivityTarget::payer(natural_key);
+        let key = self.activity_key(&target)?;
+        let held = self.app.shared_record(&key).await?;
+        let its_own = |receipt: &crate::ReceivedReceipt| receipt.attempt_id == view.attempt_id;
+        let here = held
+            .as_ref()
+            .and_then(|held| self.bind_shown(held, target.side.side(), None));
+        let mut receipt = match here {
+            Some(record) => self.received_receipt_of(key, &record).await?,
+            None => None,
+        }
+        .filter(its_own);
+        // The history files are read only for one that the record here doesn't have.
+        if receipt.is_none() {
+            if let Some((record, _)) = self.shown_activity(&target, held.as_ref()).await? {
+                let shown = self.received_receipt_of(key, &record).await?;
+                receipt = shown.filter(its_own);
+            }
+        }
+        view.receipt = receipt;
+        Ok(view)
     }
 
     /// The payments in the journal, by their entries and what the payment method said of them.

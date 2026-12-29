@@ -2933,6 +2933,7 @@ mod tests {
         assert_send(&wallet.contact_destination_preview(&payment));
         assert_send(&wallet.pay_without_request(payment));
         assert_send(&wallet.payments());
+        assert_send(&wallet.payment(&attempt));
         assert_send(&wallet.repair_activity_record(&attempt));
         assert_send(&wallet.resume_payments());
         assert_send(&wallet.block(&key));

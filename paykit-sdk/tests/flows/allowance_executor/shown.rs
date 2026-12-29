@@ -3,10 +3,10 @@
 //! ledger states (Paykit wire 5.5).
 
 use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
-use paykit_lib::Collection;
+use paykit_lib::{AttemptId, Collection};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AllowanceRole, AppScopes, PayOptions, PayOutcome, Paykit, RequestStatus, ShownProof,
+    AllowanceRole, AppScopes, PayOptions, PayOutcome, Paykit, RequestStatus, ShownProof, Stage,
 };
 use pubky_dispatch_client::app::{OpBatch, RecordTarget};
 use pubky_dispatch_client::clock::Clock;
@@ -94,6 +94,46 @@ async fn test_payments_name_the_allowance_each_was_made_under() {
     }
     // The payment by hand and the failed one count in neither amount.
     assert_eq!(totals(&payer, &key).await, Some(("2".into(), "5".into())));
+}
+
+#[tokio::test]
+async fn test_payment_of_an_attempt_is_shown_as_in_the_list() {
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    let receipted = Box::pin(pays_under(&world, &mut shop, &mut payer, &key, "2")).await;
+    let receipted = receipted.outcome.unwrap().attempt_id();
+    Box::pin(shop.receive(None)).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    let mut sales = sales.iter();
+    let sale = sales.find(|sale| sale.attempt_id == Some(receipted));
+    let receipt = Box::pin(shop.confirm_payment(&sale.unwrap().record)).await;
+    assert!(receipt.unwrap().is_some());
+    for (value, behaviour) in [("3", Behaviour::Refuse), ("4", Behaviour::Hang)] {
+        let request = draft(value, world.clock.now_ms());
+        let request = Box::pin(request_from(&mut shop, payer.identity(), request)).await;
+        Box::pin(payer.receive(None)).await.unwrap();
+        world.rail.next(behaviour);
+        let by_hand = Box::pin(payer.pay_request(&request, PayOptions::default())).await;
+        by_hand.outcome.unwrap();
+    }
+
+    let listed = payer.payments().await.unwrap();
+    let mut cases = Vec::new();
+    for payment in &listed {
+        let found = payer.payment(&payment.attempt_id).await.unwrap();
+        assert_eq!(found.as_ref(), Some(payment));
+        let (allowance, receipt) = (payment.allowance, payment.receipt.is_some());
+        cases.push((allowance, receipt, payment.stage == Stage::Finished));
+    }
+    cases.sort();
+    let expected = [
+        (None, false, false),
+        (None, false, true),
+        (Some(key), true, true),
+    ];
+    assert_eq!(cases, expected);
+    let unknown = AttemptId::generate().unwrap();
+    assert_eq!(payer.payment(&unknown).await.unwrap(), None);
 }
 
 /// Payments settled since the backup a restore came from: the journal doesn't bring them
