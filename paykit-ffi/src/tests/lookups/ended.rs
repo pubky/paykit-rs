@@ -2,7 +2,10 @@
 //! ([`NativeWallet::stop_waiting_for_dispatch`]).
 
 use super::{payee::paying, *};
-use crate::{tests::refusal::categorized, AllowanceRole, AllowanceTerms, PaymentResult};
+use crate::{
+    tests::{ended_payments::LocalRead, refusal::categorized},
+    AllowanceRole, AllowanceTerms, PaymentResult,
+};
 
 fn terms() -> AllowanceTerms {
     AllowanceTerms {
@@ -355,6 +358,34 @@ async fn payments_between_turns_end_together(world: &World) -> TestResult {
 fn test_lookups_payments_that_wait_for_their_payee_end_together() {
     run(Backend::Scripted, payments_between_turns_end_together);
     run(Backend::Service, payments_between_turns_end_together);
+}
+
+/// A payment that waits for the payee's servers ends at once also while the wallet is held by a call
+/// that only reads what it holds.
+async fn payment_ends_beside_a_local_read(world: &World) -> TestResult {
+    let p = Box::pin(Paying::open(world, true)).await?;
+    let ended = paying(&p.wallet, p.request.clone());
+    p.homes.asked(1).await;
+    let read = LocalRead::hold(&p.wallet).await;
+    // The payment may still be on its way out of its turn, so the host goes on calling, as it does.
+    soon(async {
+        while !ended.is_finished() {
+            p.wallet.stop_waiting_for_dispatch();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    payment_was_ended(ended).await?;
+    read.end().await?;
+    p.homes.gate.close();
+    world.let_go();
+    p.pays_once().await
+}
+
+#[test]
+fn test_lookups_payment_that_waits_for_its_payee_ends_beside_a_local_read() {
+    run(Backend::Scripted, payment_ends_beside_a_local_read);
+    run(Backend::Service, payment_ends_beside_a_local_read);
 }
 
 /// A payment by hand ends at once while the payee's servers are asked: nothing is paid. Made

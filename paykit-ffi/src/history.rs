@@ -115,7 +115,7 @@ impl NativeWallet {
             });
             answer = tokio::select! {
                 read = read => read?,
-                () = told(stop.as_deref_mut()) => return Err(WalletError::wait_ended()),
+                () = self.told_outside(stop.as_deref_mut()) => return Err(WalletError::wait_ended()),
             };
             if answer.is_none() {
                 return Ok(());

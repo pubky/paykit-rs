@@ -1,6 +1,7 @@
 //! Records of finished payments at the user's Homeserver, read by the host's calls (Paykit spec
 //! 6.1).
 
+use super::ended_payments::LocalRead;
 use super::lookups::soon;
 use super::method::Account;
 use super::wallet::{configured_shop_seller, enrolled_payer, host_at, receive, run, Home};
@@ -314,8 +315,9 @@ async fn payment_by_hand_waits_no_longer(world: &World) -> TestResult {
 }
 
 /// The host ends a payment by hand also while the wallet reads the index for it: nothing is paid,
-/// and the wallet doesn't go on to pay without what it would have read.
-async fn payment_by_hand_ends_at_the_index(world: &World) -> TestResult {
+/// and the wallet doesn't go on to pay without what it would have read. With `held`, a call that
+/// only reads what the wallet holds runs meanwhile.
+async fn payment_ends_at_the_index(world: &World, held: bool) -> TestResult {
     let old = Box::pin(old_request(world)).await?;
     records_moved(&old.wallet, &old.request).await?;
     old.home.takes(Duration::MAX);
@@ -329,10 +331,18 @@ async fn payment_by_hand_ends_at_the_index(world: &World) -> TestResult {
         }
     })
     .await;
+    let read = if held {
+        Some(LocalRead::hold(&old.wallet).await)
+    } else {
+        None
+    };
     old.wallet.stop_waiting_for_dispatch();
     let PaymentDecision::Error { error } = soon(paying).await??.decision else {
         return Err("the payment wasn't ended".into());
     };
+    if let Some(read) = read {
+        read.end().await?;
+    }
     assert!(error.is_wait_ended());
     assert_eq!(old.account.count(), 0);
     old.home.takes(Duration::ZERO);
@@ -344,10 +354,20 @@ async fn payment_by_hand_ends_at_the_index(world: &World) -> TestResult {
     Ok(())
 }
 
+async fn payment_by_hand_ends_at_the_index(world: &World) -> TestResult {
+    Box::pin(payment_ends_at_the_index(world, false)).await
+}
+
+async fn ends_at_the_index_beside_a_local_read(world: &World) -> TestResult {
+    Box::pin(payment_ends_at_the_index(world, true)).await
+}
+
 #[test]
 fn test_history_payment_by_hand_ends_while_the_index_is_read() {
-    run(Backend::Scripted, payment_by_hand_ends_at_the_index);
-    run(Backend::Service, payment_by_hand_ends_at_the_index);
+    for backend in [Backend::Scripted, Backend::Service] {
+        run(backend, payment_by_hand_ends_at_the_index);
+        run(backend, ends_at_the_index_beside_a_local_read);
+    }
 }
 
 #[test]
