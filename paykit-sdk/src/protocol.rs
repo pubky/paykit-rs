@@ -5190,7 +5190,7 @@ mod receive_tests {
         .unwrap();
         let at = key::kept_reply(&carol.id(), &record, &receipt.message().msg_id);
         assert!(!restores::<KeptMessage>(&bob, at.as_bytes(), &value));
-        // A kind pr/ doesn't take, naming the same request, at the reply's own record.
+        // A kind pr/ doesn't take, at the record it names: only its kind is wrong there.
         let end = alice.message(
             &bob,
             "paykit.allowance_end",
@@ -5205,6 +5205,10 @@ mod receive_tests {
             },
         ))
         .unwrap();
+        let Body::AllowanceEnd(body) = end.body() else {
+            panic!("an end");
+        };
+        let record = fake_key(&bob, &allowance_target(&alice.id(), &body.allowance_id));
         let at = key::kept_reply(&alice.id(), &record, &end.message().msg_id);
         assert!(!restores::<KeptMessage>(&bob, at.as_bytes(), &value));
     }

@@ -163,8 +163,8 @@ async fn payer_notice(world: &World) -> TestResult {
         return Err("the request did not pay after the recovery notice cleared".into());
     };
     Box::pin(payer.resume_payments()).await?;
-    // What the method reported while the notice stood is written now: the first payment as
-    // failed, the later one as made.
+    // What the method reported is written now: the first payment, which failed before the
+    // notice, and the later one, made while it stood.
     let payments = payer.payments().await?;
     for (attempt, made) in [(first, false), (later, true)] {
         let view = payments
