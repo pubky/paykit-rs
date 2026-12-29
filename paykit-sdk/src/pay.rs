@@ -12404,6 +12404,11 @@ impl Paykit {
                 let own = ActivityTarget::payer(entry.natural_key.clone());
                 for (record, crossing) in [(parent, crossing_payee(entry, kind)), (own, None)] {
                     let held = self.period_ended_as_held(&record, crossing).await;
+                    // A wallet-wide stop is told at once, with nothing asked for, and before the
+                    // copy of the lists is marked as behind: nothing would read them then.
+                    if let Some(stop) = held.as_ref().err().filter(|error| stops_resume(error)) {
+                        return Err(stop.clone());
+                    }
                     if matches!(held, Ok(None)) {
                         targets.push(record.record_target());
                     }
@@ -12425,9 +12430,7 @@ impl Paykit {
             true => self.before_deny_list().await.err(),
             false => None,
         };
-        // A wallet-wide stop met by now is told at once, with nothing asked for.
-        let met = periods.iter().filter_map(|(_, held)| held.as_ref().err());
-        if let Some(stop) = met.chain(&lists_refused).find(|error| stops_resume(error)) {
+        if let Some(stop) = lists_refused.as_ref().filter(|error| stops_resume(error)) {
             return Err(stop.clone());
         }
 
