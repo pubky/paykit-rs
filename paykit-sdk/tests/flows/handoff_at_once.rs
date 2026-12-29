@@ -524,10 +524,10 @@ async fn test_handoff_at_once_store_failure_goes_before_a_failed_deny_list() {
             asked.is_empty() || asked == [0, 1, 2],
             "{case}: {asked:?} asked"
         );
-        assert!(passed > 0 || asked.is_empty(), "{case}: {asked:?} asked");
+        assert!(passed > 1 || asked.is_empty(), "{case}: {asked:?} asked");
         // Nor is the copy of the lists left as one to read again, which would hold stored requests.
         let behind = crate::local_state::held(&s.wallet, "lf").await;
-        assert!(passed > 0 || behind.is_none(), "{case}");
+        assert!(!asked.is_empty() || behind.is_none(), "{case}");
         s.assert_held(Stage::Attempted, &case).await;
     }
 }
