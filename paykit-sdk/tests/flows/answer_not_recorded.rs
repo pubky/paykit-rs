@@ -1244,6 +1244,9 @@ async fn test_answer_kept_outlasts_an_absent_record_after_a_provider_loss() {
     s.receive().await;
     assert!(s.wallet.app().shared_record(&key).await.unwrap().is_some());
     assert_eq!(s.kept_answers().await, 1);
+    // Right after the read that brought the record.
+    assert!(s.pay_automatically().await.is_err());
+    assert!(s.w.rail.all_pay_calls().is_empty());
     // With the restore finished, the kept answer alone leaves the request to the user.
     Box::pin(s.wallet.reconcile()).await.unwrap();
     s.wallet.finish_restore().await.unwrap();

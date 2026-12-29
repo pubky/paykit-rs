@@ -9,6 +9,7 @@ use paykit_sdk::{PayOutcome, Paykit};
 use pubky_dispatch_client::app::{OutgoingMessage, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::StateStore;
+use pubky_dispatch_client::testing::START_MS;
 use pubky_dispatch_core::records::{CLOCK_TOLERANCE_MS, DAY_MS};
 
 use super::{declare_loss, follow_loss, restored};
@@ -168,6 +169,25 @@ async fn test_list_request_waits_whatever_the_device_clock_says() {
     w.clock.set_ms(from_ms);
     receive_and_send(&mut wallet).await;
     assert_eq!(list_requests_taken(&mut shop).await, 1);
+}
+
+/// Bob's service, which dates the requests it accepts, is behind by all of the tolerance. A
+/// request that went after the loss's end is still one from after the loss.
+#[tokio::test]
+async fn test_list_request_after_a_loss_counts_though_the_payees_service_is_behind() {
+    let clock = Arc::new(TestClock::new(START_MS));
+    let bobs = Arc::new(TestClock::new(START_MS));
+    let w = World::on_clocks(clock, Arc::clone(&bobs));
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = shop_on(&w, store(), &wallet).await;
+    let from_ms = asks_from_after_a_loss(&w, &mut wallet).await;
+    w.clock.set_ms(from_ms);
+    bobs.set_ms(from_ms - CLOCK_TOLERANCE_MS);
+    for requests in [1, 0] {
+        assert!(!pays(&w, &mut wallet).await);
+        receive_and_send(&mut wallet).await;
+        assert_eq!(list_requests_taken(&mut shop).await, requests);
+    }
 }
 
 /// The answer to a request from before the loss may have been lost with the service, so it

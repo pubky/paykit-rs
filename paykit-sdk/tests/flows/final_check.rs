@@ -4039,6 +4039,9 @@ async fn test_pay_reports_paid_when_a_stop_follows_its_written_outcome() {
         let written = journal.first().is_some_and(|payment| {
             payment.stage == paykit_sdk::Stage::Finished && payment.paid_by_method
         });
+        if matches!(outcome, Ok(PayOutcome::Paid { .. })) {
+            assert!(written, "after {after} commits: {journal:?}");
+        }
         if written {
             assert!(
                 matches!(

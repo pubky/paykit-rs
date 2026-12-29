@@ -5716,6 +5716,97 @@ async fn test_restore_own_unread_record_and_a_blocked_counterparty_both_wait() {
     );
 }
 
+#[tokio::test]
+async fn test_restore_ended_scan_stays_closed_over_a_later_unreadable_record() {
+    // The restore's scan of the own records has ended. A record that turns up unreadable 25
+    // days later doesn't open it again, and once the contact is unblocked the original request
+    // isn't sent again.
+    let w = World::new();
+    let mut shop = w
+        .join(
+            &w.bob,
+            "shop",
+            AppScopes::new()
+                .request()
+                .manage_contacts()
+                .build()
+                .unwrap(),
+        )
+        .await;
+    let mut seller_wallet = w
+        .join(
+            &w.bob,
+            "seller-wallet",
+            AppScopes::new().request().build().unwrap(),
+        )
+        .await;
+    let mut carols = w
+        .join(&w.carol, "wallet", AppScopes::new().pay().build().unwrap())
+        .await;
+    carols.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut unexpiring = draft("1", w.clock.now_ms());
+    unexpiring.proposal_expires_at_ms = None;
+    let to_carol = shop.send_request(w.carol_id(), unexpiring).await.unwrap();
+    carols.receive(None).await.unwrap();
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let mut shop = restored_unreceived(&w, &w.bob, &backup).await;
+    shop.block(&w.carol_id()).await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert!(shop
+        .app()
+        .protocol_get("paykit", b"ro")
+        .await
+        .unwrap()
+        .is_none());
+    let before = w.carol.dispatch().entries_from(&w.bob_id());
+    w.clock
+        .advance_ms(25 * pubky_dispatch_core::records::DAY_MS);
+    seller_wallet.receive(None).await.unwrap();
+    let nowhere = paykit_sdk::RequestRef {
+        payee: w.bob_id(),
+        request_hash: [7; 32],
+    };
+    let unreadable = serde_json::to_vec(&serde_json::json!({ "v": 99 })).unwrap();
+    crate::periods::writes_value(
+        &mut seller_wallet,
+        &crate::periods::payee_request_at(&nowhere),
+        &unreadable,
+    )
+    .await;
+    shop.unblock(&w.carol_id()).await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert!(crate::common::possibly_delivered(&shop, &to_carol.msg_id).await);
+    // The restore's block mark of carol asks too, once, when its read shows her unblocked.
+    let asks = crate::common::asked(&shop, &w.carol_id()).await.len();
+    assert_eq!(w.carol.dispatch().entries_from(&w.bob_id()), before + asks);
+    assert!(shop
+        .app()
+        .protocol_get("paykit", b"ro")
+        .await
+        .unwrap()
+        .is_none());
+    w.clock.advance_ms(4 * pubky_dispatch_core::records::DAY_MS);
+    shop.receive(None).await.unwrap();
+    assert!(shop
+        .app()
+        .protocol_get("paykit", b"ro")
+        .await
+        .unwrap()
+        .is_none());
+    w.clock.advance_ms(2 * pubky_dispatch_core::records::DAY_MS);
+    shop.receive(None).await.unwrap();
+    assert!(shop
+        .app()
+        .protocol_get("paykit", b"ro")
+        .await
+        .unwrap()
+        .is_none());
+    // The block mark asks again at most once a day while it lives.
+    let asks = crate::common::asked(&shop, &w.carol_id()).await.len();
+    assert_eq!(w.carol.dispatch().entries_from(&w.bob_id()), before + asks);
+}
+
 /// `good` with its keys at `prefix` replaced by `count` others, the `i`th as `entry(i)` builds
 /// it: its key, and its value as Paykit keeps it.
 fn with_family(
