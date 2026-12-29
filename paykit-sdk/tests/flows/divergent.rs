@@ -1905,6 +1905,11 @@ async fn test_divergent_mismatched_mark_lets_the_payees_cancel_go() {
     shop.receive(None).await.unwrap();
     assert_eq!(sale(&shop, &request).await.status, PayeeStatus::Cancelled);
     wallet.receive(None).await.unwrap();
+    // Paid already, the payer's request shows as paid; its record holds the cancellation.
+    let value = crate::outcome_record::record_value(&mut wallet, &request)
+        .await
+        .unwrap();
+    assert!(!value["cancellation"].is_null(), "{value}");
 }
 
 #[tokio::test]
@@ -4947,6 +4952,11 @@ async fn test_divergent_unrequested_proof_kept_over_its_record_goes_if_its_sende
         if paid {
             confirm(&mut shop, &record).await.unwrap();
             shop.receive(None).await.unwrap();
+            let held = shop.app().shared_record(&record).await.unwrap().unwrap();
+            let value: serde_json::Value =
+                serde_json::from_slice(held.content.value().unwrap()).unwrap();
+            let ids = value["msg_ids"].as_array().unwrap();
+            assert!(ids.iter().any(|id| id == again), "{value}");
         } else {
             w.clock.advance_ms(31 * 24 * HOUR_MS);
             shop.receive(None).await.unwrap();

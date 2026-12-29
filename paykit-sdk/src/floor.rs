@@ -2819,6 +2819,7 @@ mod tests {
             kept.has_taken(&id(1, 4)),
             id(1, 4).cmp_same_store(&id(1, 5)) != Some(std::cmp::Ordering::Greater)
         );
+        assert!(!kept.has_taken(&id(1, 6)));
         assert!(!kept.has_taken(&id(2, 5)));
         assert!(!FloorKept::default().has_taken(&id(1, 5)));
         // Kept by both, the later of one store is kept.

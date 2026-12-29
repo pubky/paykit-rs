@@ -1452,10 +1452,7 @@ mod gate_tests {
                     walk(&path, needles, out);
                 } else if path.extension().is_some_and(|ext| ext == "rs") {
                     let text = std::fs::read_to_string(&path).unwrap();
-                    let code: String = text
-                        .split("\n#[cfg(test)]")
-                        .next()
-                        .unwrap_or_default()
+                    let code: String = crate::testkit::production_code(&text)
                         .lines()
                         .filter(|line| !line.trim_start().starts_with("//"))
                         .collect::<Vec<_>>()
@@ -1620,7 +1617,7 @@ mod gate_tests {
                     walk(&path, out);
                 } else if path.extension().is_some_and(|ext| ext == "rs") {
                     let text = std::fs::read_to_string(&path).unwrap();
-                    let code = text.split("\n#[cfg(test)]").next().unwrap_or_default();
+                    let code = crate::testkit::production_code(&text);
                     let name = path.file_name().unwrap().to_string_lossy().into_owned();
                     for needle in ["fn member_for(", "member_under("] {
                         for _ in code.match_indices(needle) {

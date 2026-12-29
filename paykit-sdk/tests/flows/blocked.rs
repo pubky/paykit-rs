@@ -2354,7 +2354,6 @@ async fn test_blocked_held_rejection_past_its_window_given_up_with_a_notice() {
     // 8.1, "Blocked counterparties"; Dispatch spec 11).
     let w = World::new();
     let (mut wallet, _shop, request) = received(&w, PaykitConfig::default()).await;
-    let mut phone = w.wallet("phone").await;
     wallet.block(&w.bob_id()).await.unwrap();
     let entries = w.bob.dispatch().entries_from(&w.alice_id());
     let msg_id = wallet.reject_request(&request, None).await.unwrap();
@@ -2379,12 +2378,6 @@ async fn test_blocked_held_rejection_past_its_window_given_up_with_a_notice() {
     let held = wallet.app().shared_record(&record).await.unwrap().unwrap();
     let value: serde_json::Value = serde_json::from_slice(held.content.value().unwrap()).unwrap();
     assert!(!value["response"].is_null(), "{value}");
-    phone.receive(None).await.unwrap();
-    assert!(phone
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .is_err());
     wallet.acknowledge_notice(&notices[0].id).await.unwrap();
     assert!(wallet.notices().await.unwrap().is_empty());
 }

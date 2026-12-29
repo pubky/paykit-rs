@@ -7026,6 +7026,8 @@ async fn test_blocked_return_divergence_ended_by_an_unopened_write_keeps_the_sto
         ),
         "{again:?}"
     );
+    let kept = wallet.app().protocol_get("paykit", b"fk").await.unwrap();
+    assert_eq!(kept, None, "the divergence ended, and nothing is left kept");
     wallet.backup().await.unwrap();
     let app_id = wallet.app().app_id();
     drop(wallet);

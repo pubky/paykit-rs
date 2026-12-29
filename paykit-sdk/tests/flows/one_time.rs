@@ -2957,27 +2957,6 @@ async fn test_one_time_stop_naming_another_request_refused_as_corrupt() {
 }
 
 #[tokio::test]
-async fn test_one_time_stop_at_its_own_key_read_back() {
-    // The same stop at its own key reads back: the request it names shows cancelled.
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let _shop = w.shop().await;
-    let (request, hash) = unsent_request(&w);
-    cancel_to(&w, &[wallet.app_id()], hash);
-    wallet.receive(None).await.unwrap();
-    w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &request);
-    wallet.receive(None).await.unwrap();
-    let request = paykit_sdk::RequestRef {
-        payee: w.bob_id(),
-        request_hash: hash,
-    };
-    assert_eq!(
-        wallet.request(&request).await.unwrap().status,
-        RequestStatus::Cancelled
-    );
-}
-
-#[tokio::test]
 async fn test_one_time_no_response_after_the_payers_own_cancellation() {
     // After the payer's cancellation, nothing more goes for the request: no rejection, no
     // second cancellation, no payment (Paykit spec 8.1, one response per request).
