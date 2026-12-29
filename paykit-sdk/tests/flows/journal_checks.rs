@@ -350,6 +350,37 @@ async fn test_journal_checks_payments_refuses_an_entry_damaged_before_it_was_sho
     }
 }
 
+#[tokio::test]
+async fn test_journal_checks_one_payment_reads_only_its_own_entry() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let mut attempts = Vec::new();
+    for request in requests(&w, &mut wallet, &mut shop, 2).await {
+        attempts.push(refused(&w, &mut wallet, &request).await);
+    }
+    let shown = wallet.payments().await.unwrap();
+    let shown_of = |attempt| shown.iter().find(|one| one.attempt_id == attempt).cloned();
+    let [damaged, other] = attempts[..] else {
+        panic!("two attempts");
+    };
+    let key = journal(&damaged);
+    let entry = held_json(&wallet, &key).await;
+    for at in SIGNATURES {
+        put(&mut wallet, &key, &forged(&entry, at)).await;
+        let error = wallet.payments().await.unwrap_err();
+        assert!(corrupt(&error), "{at}: {error:?}");
+        let error = wallet.payment(&damaged).await.unwrap_err();
+        assert!(corrupt(&error), "{at}: {error:?}");
+        let found = wallet.payment(&other).await.unwrap();
+        assert!(found.is_some(), "{at}");
+        assert_eq!(found, shown_of(other), "{at}");
+    }
+    put(&mut wallet, &key, &entry).await;
+    let found = wallet.payment(&damaged).await.unwrap();
+    assert_eq!(found, shown_of(damaged));
+}
+
 /// How many entries a payment checks in full whose request an earlier attempt failed to pay,
 /// the wallet's payments listed before it or not.
 async fn checked_by_a_second_attempt(listed: bool) -> u64 {

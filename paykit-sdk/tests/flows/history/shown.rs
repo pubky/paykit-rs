@@ -59,6 +59,12 @@ pub(crate) struct Shown {
 
 pub(crate) async fn all(app: &Paykit, requests: &[RequestRef]) -> Shown {
     let own = app.retained_payee_receipts().await.unwrap();
+    let payments = app.payments().await.unwrap();
+    // One payment on its own is shown as the list shows it.
+    for payment in &payments {
+        let found = app.payment(&payment.attempt_id).await.unwrap();
+        assert_eq!(found.as_ref(), Some(payment));
+    }
     let mut details = Vec::new();
     for request in requests {
         details.push(app.request(request).await.ok());
@@ -67,7 +73,7 @@ pub(crate) async fn all(app: &Paykit, requests: &[RequestRef]) -> Shown {
         requests: app.requests().await.unwrap(),
         payee_activity: app.payee_activity().await.unwrap(),
         receipts: app.receipts(ReceiptsOf::All).await.unwrap(),
-        payments: app.payments().await.unwrap(),
+        payments,
         own_receipts: own.iter().map(|r| (r.record, r.receipt.hash())).collect(),
         details,
     }

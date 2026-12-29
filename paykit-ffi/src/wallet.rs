@@ -880,11 +880,7 @@ pub(crate) async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> b
         return true;
     }
     let kept = flights.late_of(id);
-    let before = if kept.is_empty() {
-        Ok(Vec::new())
-    } else {
-        app.payments().await
-    };
+    let before = payments_of(app, &kept).await;
     if crate::swap_requests::ready_outbox(app).await.is_err()
         || app.resume_payments().await.is_err()
     {
@@ -894,31 +890,47 @@ pub(crate) async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> b
     if kept.is_empty() {
         return true;
     }
-    let (Ok(before), Ok(journal)) = (before, app.payments().await) else {
+    let (Ok(before), Ok(journal)) = (before, payments_of(app, &kept).await) else {
         return false;
     };
     let mut done = true;
-    for attempt in kept {
-        let of_attempt = |entry: &&PaymentView| entry.attempt_id.to_text() == attempt;
-        match journal.iter().find(of_attempt) {
-            Some(entry) => match flights.own_late(&attempt, id) {
-                Some(answer) if journaled(&answer, entry) => {
+    for ((attempt, before), entry) in kept.iter().zip(before).zip(journal) {
+        match entry {
+            Some(entry) => match flights.own_late(attempt, id) {
+                Some(answer) if journaled(&answer, &entry) => {
                     // The call that funded a swap may be gone. Where this fails, the swap's next
                     // call ends it.
                     if entry.never_started {
                         let _ = Box::pin(crate::swap_payment::end_unfunded(app, &entry.attempt_id))
                             .await;
                     }
-                    flights.recorded(&attempt);
+                    flights.recorded(attempt);
                 }
                 Some(_) => done = false,
                 None => {}
             },
-            None if before.iter().any(|entry| of_attempt(&entry)) => flights.recorded(&attempt),
+            None if before.is_some() => flights.recorded(attempt),
             None => {}
         }
     }
     done
+}
+
+/// The payment of each of `attempts`, in their order, `None` for one the journal doesn't hold.
+/// Only these are read, however many payments the journal holds.
+async fn payments_of(
+    app: &Paykit,
+    attempts: &[String],
+) -> Result<Vec<Option<PaymentView>>, PaykitError> {
+    let mut payments = Vec::with_capacity(attempts.len());
+    for attempt in attempts {
+        payments.push(match AttemptId::parse(attempt) {
+            Ok(attempt) => app.payment(&attempt).await?,
+            // The journal names every attempt by its ID.
+            Err(_) => None,
+        });
+    }
+    Ok(payments)
 }
 
 /// Whether no call on this handle records an answer any more: the app is removed, or paused for
