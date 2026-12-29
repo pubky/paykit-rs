@@ -2835,7 +2835,12 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * It means a payment that waits for its record, if there is one, and otherwise the call under
      * way. With neither it ends every payment by hand and every
      * `proposeAllowance` that waits for the other side's servers or for its turn in the wallet:
-     * those end together and at once, whatever holds the wallet, with nothing paid or sent.
+     * those end together and at once, with nothing paid or sent, also while something else, such as
+     * a `receive`, holds the wallet. The exception is a call under way that only reads or
+     * updates what the wallet holds and asks no server, such as `payments`, `requests`,
+     * `allowances` or `acknowledgeEvents`: behind it, one that waits for its turn may go on and
+     * pay or send, as it begins right after. The stop can be dropped then, so call this again,
+     * such as once a second, while the payment or the proposal hasn't answered.
      * Otherwise it does nothing: it says nothing about a later call, nor about another Allowance
      * call that still waits for its turn. No automatic payment ends. It doesn't end a
      * `sendRequest` either, which has [`NativeWallet::stop_waiting_for_first_try`]. When to call
@@ -6055,7 +6060,12 @@ open func spamCount(sender: Data)async throws  -> UInt64  {
      * It means a payment that waits for its record, if there is one, and otherwise the call under
      * way. With neither it ends every payment by hand and every
      * `proposeAllowance` that waits for the other side's servers or for its turn in the wallet:
-     * those end together and at once, whatever holds the wallet, with nothing paid or sent.
+     * those end together and at once, with nothing paid or sent, also while something else, such as
+     * a `receive`, holds the wallet. The exception is a call under way that only reads or
+     * updates what the wallet holds and asks no server, such as `payments`, `requests`,
+     * `allowances` or `acknowledgeEvents`: behind it, one that waits for its turn may go on and
+     * pay or send, as it begins right after. The stop can be dropped then, so call this again,
+     * such as once a second, while the payment or the proposal hasn't answered.
      * Otherwise it does nothing: it says nothing about a later call, nor about another Allowance
      * call that still waits for its turn. No automatic payment ends. It doesn't end a
      * `sendRequest` either, which has [`NativeWallet::stop_waiting_for_first_try`]. When to call
@@ -43245,7 +43255,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_spam_count() != 17952) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_stop_waiting_for_dispatch() != 9728) {
+    if (uniffi_paykit_checksum_method_nativewallet_stop_waiting_for_dispatch() != 50632) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_stop_waiting_for_first_try() != 43983) {
