@@ -122,9 +122,11 @@ async fn counting(w: &mut Wallets) -> TestResult<Arc<CountingStore>> {
                 scans: AtomicUsize::new(0),
                 entries: AtomicUsize::new(0),
             });
-            *slot.lock().unwrap() = Some(Arc::clone(&store));
-            env.store = StoreHandle::new(store);
-            Ok(load_app(&host, env, id).await?)
+            env.store = StoreHandle::new(store.clone());
+            let app = load_app(&host, env, id).await?;
+            // Not before the app is loaded: a failed opening waits until nothing holds the store.
+            *slot.lock().unwrap() = Some(store);
+            Ok(app)
         })
         .await?;
     let store = slot.lock().unwrap().take().ok_or("no store was opened")?;

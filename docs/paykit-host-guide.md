@@ -196,7 +196,7 @@ the same entry, and for a one-time request without reading the wallet's other
 request records. In the wallet bindings, `request` reads a one-time request and
 `recurring_request` a recurring one, and each fails with `not_found` for the
 other kind. A bindings wallet that wants both lists calls `request_lists`,
-which reads them once, at the cost of one of the two calls. Nor does it need to
+which reads the records once instead of twice. Nor does it need to
 read all payments again for one of them, such as the one an outcome names:
 `payment` reads it by its attempt ID. Call `pay_request` with
 that request's opaque reference only after the user chooses to pay it.
