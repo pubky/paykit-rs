@@ -2511,7 +2511,7 @@ async fn test_handoff_window_resume_asks_the_method_once_about_an_earlier_failur
         .unwrap();
     let before = w.rail.lookups_asked(&first);
     wallet.resume_payments().await.unwrap();
-    assert!(w.rail.lookups_asked(&first) - before <= 1);
+    assert_eq!(w.rail.lookups_asked(&first) - before, 1);
 }
 
 #[tokio::test]

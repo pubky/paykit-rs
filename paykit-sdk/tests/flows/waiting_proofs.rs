@@ -1019,8 +1019,9 @@ async fn test_waiting_proofs_kept_update_of_an_open_record_counts_in_the_bounds(
     }
     keep_batches(&w, 20);
     shop.receive(None).await.unwrap();
-    assert!(
-        crate::stored::kept(&shop, "pr/").await.len() <= paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER
+    assert_eq!(
+        crate::stored::kept(&shop, "pr/").await.len(),
+        paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER
     );
 }
 
@@ -1174,6 +1175,11 @@ async fn back_to_64(w: &World, shop: &mut Paykit, alice: &paykit_sdk::WaitingPro
         .unwrap()
         .iter()
         .all(|a| a.payer != w.alice_id() && a.record != alice.record));
+    let waiting = shop.waiting_proofs().await.unwrap();
+    assert!(
+        waiting.iter().all(|p| p.msg_id != alice.msg_id),
+        "{waiting:?}"
+    );
 }
 
 #[tokio::test]
@@ -2700,11 +2706,6 @@ async fn test_waiting_proofs_opening_refused_for_good_counts_its_proof_in_the_bo
     restored.receive(None).await.unwrap();
     assert!(crate::stored::kept(&restored, "hw/").await.is_empty());
     back_to_64(&w, &mut restored, &alice).await;
-    let waiting = restored.waiting_proofs().await.unwrap();
-    assert!(
-        waiting.iter().all(|p| p.msg_id != alice.msg_id),
-        "{waiting:?}"
-    );
 }
 
 #[tokio::test]
@@ -2739,11 +2740,6 @@ async fn test_waiting_proofs_stored_receipt_refused_for_good_counts_its_proof_in
     }
     shop.receive(None).await.unwrap();
     back_to_64(&w, &mut shop, &alice).await;
-    let waiting = shop.waiting_proofs().await.unwrap();
-    assert!(
-        waiting.iter().all(|p| p.msg_id != alice.msg_id),
-        "{waiting:?}"
-    );
 }
 
 #[tokio::test]
@@ -2797,43 +2793,7 @@ fn made_up_on(
     signer: &pubky_dispatch_client::testing::TestSigner,
     tx: &str,
 ) {
-    made_up_at(w, shop, signer, tx, UNNAMED_ON);
-}
-
-/// [`made_up_on`], on the endpoint `on`.
-fn made_up_at(
-    w: &World,
-    shop: &Paykit,
-    signer: &pubky_dispatch_client::testing::TestSigner,
-    tx: &str,
-    on: &str,
-) {
-    let body = paykit_lib::bodies::PaymentProof {
-        attempt_id: paykit_lib::AttemptId::generate().unwrap(),
-        billing_period: None,
-        payment_endpoint_identifier: endpoint(on),
-        payment_app_id: shop.app_id(),
-        list_version: None,
-        amount: Some(btc("0.0015")),
-        allowance_id: None,
-        label: None,
-        payment_reference: None,
-        proof: serde_json::json!({ "rail": "fake", "tx": tx })
-            .as_object()
-            .cloned()
-            .unwrap(),
-    }
-    .to_body(0)
-    .unwrap();
-    w.inject(
-        signer,
-        "wallet",
-        &w.bob,
-        &[shop.app_id()],
-        "paykit.payment_proof",
-        Vec::new(),
-        body,
-    );
+    unconfirmed_proof_on(w, shop, signer, tx, UNNAMED_ON);
 }
 
 /// A world with alice's and carol's wallets and bob's shop, where carol's proof of a made-up
@@ -4769,6 +4729,11 @@ async fn test_waiting_proofs_proof_kept_over_a_divergent_record_waits_as_any_onc
         if again {
             assert!(kept_copies(&shop, later).await.is_empty());
             assert_eq!((sales.len(), waiting.len()), (1, 0));
+            let held = shop.app().shared_record(&record).await.unwrap().unwrap();
+            let value: serde_json::Value =
+                serde_json::from_slice(held.content.value().unwrap()).unwrap();
+            let ids = value["msg_ids"].as_array().unwrap();
+            assert!(ids.iter().any(|id| id == later), "{value}");
         } else {
             assert_eq!(kept_copies(&shop, later).await, ["pr/"]);
             assert_eq!(kept_rows(&shop, "pr/").await[0].1["d"], message);
