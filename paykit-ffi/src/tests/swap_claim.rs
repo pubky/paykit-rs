@@ -3,6 +3,7 @@
 use super::{
     method::Account,
     reconcile::finish_with_swap,
+    refusal::categorized,
     swap::{
         commit_body, funded, laptop_of, lose_provider, lost_wallet, put_past_rules, record, upload,
         wallet_with, Res, QID,
@@ -373,7 +374,12 @@ fn test_swap_claim_waits_until_the_app_followed_a_move() {
             Res::Ok(confirmed)
         };
         confirm().await??;
+        assert_eq!(wallet.take(900, false, false).await?, SwapClaimTaken::Held);
         lose_provider(world, &mut signer).await?;
+        // The lost service answers again, so only the identity's move stands in the way.
+        let owner = world.identity("buyer")?;
+        let lost = "https://buyer.payments.test";
+        Box::pin(world.set_account_missing(lost, &owner, false)).await?;
         world.advance_ms(61_000);
         // Asked again, the copy already read names the new generation: it is refused as well.
         for _ in 0..2 {
@@ -382,6 +388,21 @@ fn test_swap_claim_waits_until_the_app_followed_a_move() {
                 matches!(error.refusal(), Some(paykit_sdk::Refusal::NotCurrent(_))),
                 "{error:?}"
             );
+        }
+        // A claim held already is not acted on either.
+        for confirmed in [false, true] {
+            let taken = wallet
+                .wallet
+                .swap_take_claim(
+                    pubky_id(&wallet.provider),
+                    QID.into(),
+                    900,
+                    false,
+                    confirmed,
+                )
+                .await;
+            let code = taken.err().and_then(categorized).map(|(_, f)| f.code());
+            assert_eq!(code.as_deref(), Some("not_current"));
         }
         Ok(())
     });

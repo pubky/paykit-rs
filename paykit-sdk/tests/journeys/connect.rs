@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 
-use paykit_sdk::rail::FakeRail;
 use paykit_sdk::{
     AppScopes, MessageDelivery, PayOptions, PayeeStatus, Paykit, PaykitConfig, RequestStatus,
 };
@@ -15,7 +14,8 @@ use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_harness::World;
 
 use super::{
-    btc, endpoint, invoice, on_both_backends, paid_and_receipted, Expected, Owner, TestResult,
+    btc, endpoint, invoice, journey_rail, on_both_backends, paid_and_receipted, Expected, Owner,
+    TestResult,
 };
 
 #[tokio::test]
@@ -34,7 +34,7 @@ async fn admits(wallet: &mut Paykit, peer: &[u8; 32]) -> TestResult<bool> {
 }
 
 async fn admits_the_seller_and_its_waiting_request_is_paid(world: &World) -> TestResult {
-    let rail = Arc::new(FakeRail::with_clock(world.clock().clone()));
+    let rail = journey_rail(world);
     let mut payer = Box::pin(Owner::enroll(world, "payer")).await?;
     let mut seller = Box::pin(Owner::enroll(world, "seller")).await?;
     let mut wallet = Box::pin(payer.join(

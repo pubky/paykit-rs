@@ -318,8 +318,12 @@ mod tests {
         assert!(RecoveryCommitments::from_evidence(&anchors, &items, &decisions[..1]).is_err());
         decisions[1].subject = decisions[0].subject;
         assert!(RecoveryCommitments::from_evidence(&anchors, &items, &decisions).is_err());
+        // Two items of one subject, with one decision for it.
         items[1].subject = items[0].subject;
-        assert!(RecoveryCommitments::from_evidence(&anchors, &items, &decisions).is_err());
+        let error = RecoveryCommitments::from_evidence(&anchors, &items, &decisions[..1])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("duplicate inventory subject"), "{error}");
     }
 
     #[test]

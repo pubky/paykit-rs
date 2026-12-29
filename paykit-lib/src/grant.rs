@@ -512,6 +512,29 @@ mod tests {
 
     #[test]
     fn test_grant_from_json_requires_members() {
-        assert!(ExecutorGrant::from_json(&serde_json::json!({ "app_id": "x" })).is_err());
+        let grant = serde_json::json!({
+            "app_id": zbase32_encode(&[1; 16]),
+            "cert": { "body": "b", "sig": "s" },
+            "confirmed_generation": 1,
+            "sig": b64(&[2; 64]),
+            "terms_hash": b64(&[3; 32]),
+        });
+        assert!(ExecutorGrant::from_json(&grant).is_ok());
+        for member in [
+            "app_id",
+            "cert",
+            "confirmed_generation",
+            "sig",
+            "terms_hash",
+        ] {
+            let mut without = grant.clone();
+            without.as_object_mut().unwrap().remove(member);
+            assert!(ExecutorGrant::from_json(&without).is_err(), "{member}");
+        }
+        for member in ["body", "sig"] {
+            let mut without = grant.clone();
+            without["cert"].as_object_mut().unwrap().remove(member);
+            assert!(ExecutorGrant::from_json(&without).is_err(), "cert.{member}");
+        }
     }
 }

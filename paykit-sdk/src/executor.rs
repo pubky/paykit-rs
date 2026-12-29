@@ -1320,6 +1320,8 @@ mod tests {
             )
             .unwrap();
             assert_eq!(accounting.counted.lifetime().as_str(), "70");
+            let counted = &accounting.counted;
+            assert_eq!((counted.spent(), counted.reserved()), (1, 0));
         }
     }
 

@@ -2002,6 +2002,13 @@ async fn dated_before_the_request(world: &World) -> TestResult {
             paid_at_ms: created - 1
         })
     );
-    assert_eq!(sale.status, PayeeStatus::ProofReceived);
+    assert!(seller_wallet.confirm_payment(&sale.record).await.is_err());
+    let after = seller_wallet
+        .payee_activity()
+        .await?
+        .into_iter()
+        .find(|a| a.record == sale.record)
+        .ok_or("sale missing")?;
+    assert_eq!(after.status, PayeeStatus::ProofReceived);
     Ok(())
 }
