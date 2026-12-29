@@ -6731,6 +6731,7 @@ async fn test_restore_rail_paid_backup_keeps_entry_only_send_record() {
     let store_b = store();
     let mut installed = restored_in_place(&w, Arc::clone(&store_b), &rail_paid).await;
     let outcomes = installed.resume_payments().await.unwrap();
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
     assert!(
         outcomes.iter().all(|outcome| matches!(
             outcome,
