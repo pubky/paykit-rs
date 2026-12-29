@@ -102,8 +102,8 @@ impl Paykit {
     /// [`App::remove_kept_peer`]: after the first read a restore owes
     /// ([`Paykit::read_first_after_restore`]), which may renew the certificate, and only under
     /// `paykit_manage_contacts`, the scope that allows it (Paykit spec 3.1).
-    /// [`Paykit::keep_peer`], [`Paykit::block`] and [`Paykit::unblock`] ask for the scope
-    /// themselves.
+    /// [`Paykit::keep_peer`], [`Paykit::peers_turn`], [`Paykit::block`] and [`Paykit::unblock`]
+    /// ask for the scope themselves.
     ///
     /// # Errors
     ///

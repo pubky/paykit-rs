@@ -4,10 +4,11 @@
 use std::sync::{Arc, Mutex};
 
 use crate::common::{draft, request_from, store, World, ALICE_ORIGIN};
+use crate::sends::{asked, nobody};
 use paykit_sdk::rail::{Behaviour, Rail};
 use paykit_sdk::{
-    AppScopes, MessageDelivery, PayOptions, Paykit, PaykitConfig, PaykitError, Refusal, RequestRef,
-    RequestStatus,
+    AppScopes, MessageDelivery, PayOptions, Paykit, PaykitConfig, PaykitError, PeersCall, Refusal,
+    RequestRef, RequestStatus,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
@@ -853,4 +854,27 @@ async fn test_removed_app_is_told_by_the_receive_the_removal_falls_into() {
         assert_removed(wallet.receive(None).await);
     }
     assert!(told > 1, "{told}");
+}
+
+/// The Dispatch refuses the app during a call for many contacts. What was done keeps its answer,
+/// the Dispatch is asked nothing more, and every other contact is told the removal, as a call for
+/// one is.
+#[tokio::test]
+async fn test_removed_app_is_told_for_each_of_many_contacts() {
+    let w = World::new();
+    let scopes = AppScopes::new().pay().manage_contacts().build().unwrap();
+    let mut wallet = w.join(&w.alice, "wallet", scopes).await;
+    let contacts: Vec<_> = (0..20).map(|n| nobody(&w, &format!("{n}"))).collect();
+    let from = w.router.log().len();
+    let mut call = PeersCall::keep(&contacts);
+    let added = wallet.peers_turn(&mut call).await.unwrap();
+    assert!(added.iter().all(|one| one.answer.is_ok()));
+    remove(&w, wallet.app_id());
+    let refused = wallet.peers_turn(&mut call).await.unwrap();
+    assert_eq!((added.len(), refused.len(), call.is_done()), (8, 12, true));
+    for one in refused {
+        assert_removed(one.answer);
+    }
+    assert_eq!(asked(&w, from, "/ops"), 2);
+    assert!(wallet.app_removed());
 }

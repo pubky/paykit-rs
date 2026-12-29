@@ -1533,10 +1533,15 @@ mod own_message_tests {
         };
         // A proposal, the user's end of an Allowance, the two writes with a flag, a request,
         // and the outcome of a payment by hand, for which nothing may be kept ahead.
+        // Also the batches of a call for many contacts, once an earlier batch of the same call
+        // is kept. The same call again saves nothing while that one goes first and gets no
+        // answer. Once the Dispatch answers, it saves its batches behind those left, as a call
+        // for each contact does with a batch for each.
         assert_eq!(
             places(".may_wait()"),
             named(&[
                 ("allowances.rs", 2),
+                ("contacts.rs", 1),
                 ("outbound.rs", 1),
                 ("records.rs", 2),
                 ("requests.rs", 1)

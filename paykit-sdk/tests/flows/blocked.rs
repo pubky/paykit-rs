@@ -6072,6 +6072,10 @@ async fn test_blocked_changes_need_the_manage_contacts_scope() {
         wallet.block(&w.bob_id()).await,
         wallet.unblock(&w.bob_id()).await,
         wallet.keep_peer(&w.bob_id()).await,
+        wallet
+            .peers_turn(&mut paykit_sdk::PeersCall::remove(&[w.bob_id()]))
+            .await
+            .map(drop),
     ] {
         assert!(
             matches!(
