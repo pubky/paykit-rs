@@ -18,6 +18,17 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   of 400. Every other call, such as a payment or a `receive`, goes between two of them,
   and a Dispatch that doesn't answer is waited for once.
 
+### Push notifications
+
+- `registerPush`, `reregisterPush` and `rotatePushKey` no longer hold up the wallet
+  while the push relay answers, up to its time limit when it doesn't: a payment made
+  meanwhile goes on at once. While one of them waits for Dispatch, another call waits
+  for that one request, and no longer for the whole registration.
+- `unregisterPush`, or a registration made while an earlier one waits for the relay,
+  stands. The earlier call is then refused with `client_not_now`: the host guide says
+  when not to repeat it.
+- Closing the wallet or signing out ends a push call that waits.
+
 ### Wallet bindings
 
 - `request_lists` (`requestLists` in Kotlin and Swift) answers both lists,

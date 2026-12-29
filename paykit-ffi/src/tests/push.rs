@@ -6,7 +6,10 @@ use super::{
     refusal::categorized,
     wallet::{enrolled_payer, run},
 };
-use crate::{ApnsEnv, DeliveryEvent, NativeWallet, PushPlatform, WalletEventData, WalletPushRelay};
+use crate::{
+    ApnsEnv, DeliveryEvent, NativeWallet, PushPlatform, WalletEventData, WalletHost,
+    WalletPushRelay,
+};
 use pubky_dispatch_client::app::MAX_DEVICE_TOKEN_BYTES;
 use pubky_dispatch_client::transport::{
     BoxFuture, FirstSend, Header, Request, Response, Transport, TransportError,
@@ -20,6 +23,9 @@ use std::{
         Arc, Mutex,
     },
 };
+use tokio::sync::watch;
+
+mod waiting;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -55,6 +61,10 @@ struct ScriptedRelay {
     feed_down: AtomicBool,
     /// The same app on another device, which replaces the push key during each registration.
     rival: Mutex<Option<Arc<NativeWallet>>>,
+    /// While set, the relay takes registrations and answers none.
+    silent: watch::Sender<bool>,
+    /// The handles of each `PUT /push`, in the order they were sent.
+    handles: Mutex<Vec<Vec<Value>>>,
 }
 
 impl ScriptedRelay {
@@ -67,7 +77,17 @@ impl ScriptedRelay {
             sent: Mutex::default(),
             feed_down: AtomicBool::new(false),
             rival: Mutex::default(),
+            silent: watch::Sender::new(false),
+            handles: Mutex::default(),
         })
+    }
+
+    /// [`Self::over`] the transport of `host`, with that host sending through it.
+    fn on(host: &WalletHost) -> (WalletHost, Arc<Self>) {
+        let scripted = Self::over(host.transport.clone());
+        let mut relayed = host.clone();
+        relayed.transport = scripted.clone();
+        (relayed, scripted)
     }
 
     /// Note `request`; `false` when it is a feed read the transport fails.
@@ -77,6 +97,11 @@ impl ScriptedRelay {
             .lock()
             .unwrap()
             .push(format!("{} {path}", request.method));
+        if request.method == "PUT" && path.ends_with("/push") {
+            let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+            let handles = body["handles"].as_array().cloned().unwrap_or_default();
+            self.handles.lock().unwrap().push(handles);
+        }
         !(request.method == "GET"
             && path.ends_with("/feed")
             && self.feed_down.load(Ordering::SeqCst))
@@ -142,12 +167,15 @@ impl Transport for ScriptedRelay {
         if request.method == "POST" && request.url() == format!("{RELAY_ORIGIN}/v1/register") {
             let response = self.register(&request);
             let rival = self.rival.lock().unwrap().clone();
+            let mut silent = self.silent.subscribe();
             return Box::pin(async move {
+                let _ = silent.wait_for(|silent| !silent).await;
                 if let Some(rival) = rival {
                     // The first rotation names the key it knows, and may only learn the
                     // newest one: the second then replaces that one.
                     for _ in 0..2 {
                         rival
+                            .clone()
                             .rotate_push_key(relay())
                             .await
                             .expect("the rival's rotation");
@@ -188,11 +216,8 @@ async fn pushing_wallet(
     let account = Arc::new(Account::open(root, world.clock().clone()));
     let (host, wallet, app_id, _) = Box::pin(enrolled_payer(world, root, account)).await?;
     wallet.shutdown().await?;
-    let scripted = ScriptedRelay::over(host.transport.clone());
-    let mut relayed = (*host).clone();
-    relayed.transport = scripted.clone();
-    let wallet = relayed.load(app_id).await?;
-    Ok((wallet, scripted))
+    let (host, scripted) = ScriptedRelay::on(&host);
+    Ok((host.load(app_id).await?, scripted))
 }
 
 /// An enrolled payer backed up on `root` and restored on `fresh`, on a host whose transport is
@@ -207,11 +232,8 @@ async fn restored_pushing_wallet(
     let (_, wallet, app_id, _) = Box::pin(enrolled_payer(world, root, account.clone())).await?;
     let backup = wallet.backup().await?;
     wallet.shutdown().await?;
-    let host = super::wallet::host(world, fresh, account);
-    let scripted = ScriptedRelay::over(host.transport.clone());
-    let mut relayed = (*host).clone();
-    relayed.transport = scripted.clone();
-    let restored = relayed.restore(app_id, backup).await?;
+    let (host, scripted) = ScriptedRelay::on(&super::wallet::host(world, fresh, account));
+    let restored = host.restore(app_id, backup).await?;
     assert!(restored.restore_state().await?.cursor.is_none());
     Ok((restored, scripted))
 }
@@ -268,6 +290,7 @@ async fn registration(world: &World) -> TestResult {
     let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
     scripted.forget_sent();
     let registered = wallet
+        .clone()
         .register_push(relay(), RELAY_URL.into(), "device-token".into())
         .await?;
     assert_eq!(registered.relay_url, RELAY_URL);
@@ -306,20 +329,22 @@ async fn rotation(world: &World) -> TestResult {
     let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
     // Without a registration at the current service there is no push key to replace.
     refused(
-        wallet.rotate_push_key(relay()).await,
+        wallet.clone().rotate_push_key(relay()).await,
         "not_sent",
         "push_not_registered",
     )?;
     assert_eq!(scripted.calls(), 0);
 
     wallet
+        .clone()
         .register_push(relay(), RELAY_URL.into(), "first-token".into())
         .await?;
     let again = wallet
+        .clone()
         .register_push(relay(), RELAY_URL.into(), "second-token".into())
         .await?;
     assert_eq!(again.handles, 1);
-    let rotated = wallet.rotate_push_key(relay()).await?;
+    let rotated = wallet.clone().rotate_push_key(relay()).await?;
     assert_eq!(rotated.relay_url, RELAY_URL);
     assert_eq!(rotated.handles, 1);
     // The same relay URL keeps the push key; the rotation binds the token to a new one.
@@ -349,12 +374,13 @@ async fn rotation_without_a_key(world: &World) -> TestResult {
     // A registration whose start never reached the service keeps a setting with no push key.
     world.unreachable("PUT", "/push");
     assert!(wallet
+        .clone()
         .register_push(relay(), RELAY_URL.into(), "device-token".into())
         .await
         .is_err());
     scripted.forget_sent();
     refused(
-        wallet.rotate_push_key(relay()).await,
+        wallet.clone().rotate_push_key(relay()).await,
         "not_sent",
         "push_not_registered",
     )?;
@@ -362,6 +388,7 @@ async fn rotation_without_a_key(world: &World) -> TestResult {
     assert_eq!(scripted.calls(), 0);
     // `register_push` finishes it.
     let registered = wallet
+        .clone()
         .register_push(relay(), RELAY_URL.into(), "device-token".into())
         .await?;
     assert_eq!(registered.handles, 1);
@@ -387,12 +414,13 @@ async fn rotation_during_a_display_read(world: &World) -> TestResult {
     scripted.forget_sent();
     // No registration either, but `register_push` waits for the same read.
     refused(
-        wallet.rotate_push_key(relay()).await,
+        wallet.clone().rotate_push_key(relay()).await,
         "retry_later",
         "client_not_now",
     )?;
     refused(
         wallet
+            .clone()
             .register_push(relay(), RELAY_URL.into(), "device-token".into())
             .await,
         "retry_later",
@@ -415,15 +443,9 @@ async fn contended_rotation(world: &World, shared: bool) -> TestResult {
         Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
     let backup = wallet.backup().await?;
     wallet.shutdown().await?;
-    let on = |host: &crate::WalletHost| {
-        let scripted = ScriptedRelay::over(host.transport.clone());
-        let mut relayed = host.clone();
-        relayed.transport = scripted.clone();
-        (relayed, scripted)
-    };
-    let (host, scripted) = on(&host);
+    let (host, scripted) = ScriptedRelay::on(&host);
     let wallet = host.load(app_id.clone()).await?;
-    let (rival_host, _) = on(&super::wallet::host(world, other.path(), account));
+    let (rival_host, _) = ScriptedRelay::on(&super::wallet::host(world, other.path(), account));
     let rival = rival_host.restore(app_id, backup).await?;
     // Only copies sharing the app should contend. A restore on its own takes over.
     if shared {
@@ -440,6 +462,7 @@ async fn contended_rotation(world: &World, shared: bool) -> TestResult {
     scripted.answer(Answer::QuotaExceeded);
     refused(
         wallet
+            .clone()
             .register_push(relay(), RELAY_URL.into(), "device-token".into())
             .await,
         "needs_user",
@@ -447,12 +470,17 @@ async fn contended_rotation(world: &World, shared: bool) -> TestResult {
     )?;
     scripted.answer(Answer::Accept);
     rival
+        .clone()
         .register_push(relay(), RELAY_URL.into(), "rival-token".into())
         .await?;
 
     if !shared {
         let calls = scripted.calls();
-        refused(wallet.rotate_push_key(relay()).await, "recovery", "paused")?;
+        refused(
+            wallet.clone().rotate_push_key(relay()).await,
+            "recovery",
+            "paused",
+        )?;
         assert!(wallet.paused().await?.is_some());
         assert_eq!(scripted.calls(), calls);
         rival.shutdown().await?;
@@ -466,7 +494,7 @@ async fn contended_rotation(world: &World, shared: bool) -> TestResult {
     scripted.forget_sent();
     let calls = scripted.calls();
     refused(
-        wallet.rotate_push_key(relay()).await,
+        wallet.clone().rotate_push_key(relay()).await,
         "retry_later",
         "client_not_now",
     )?;
@@ -511,6 +539,7 @@ async fn relay_refusal_keeps_setting(world: &World) -> TestResult {
     scripted.answer(Answer::Refuse);
     refused(
         wallet
+            .clone()
             .register_push(relay(), RELAY_URL.into(), "device-token".into())
             .await,
         "needs_user",
@@ -521,6 +550,7 @@ async fn relay_refusal_keeps_setting(world: &World) -> TestResult {
     // with no call naming the token. Here the relay takes them the second time.
     scripted.answer(Answer::Accept);
     let again = wallet
+        .clone()
         .reregister_push(relay())
         .await?
         .ok_or("the setting the refused registration left")?;
@@ -531,6 +561,7 @@ async fn relay_refusal_keeps_setting(world: &World) -> TestResult {
     assert_eq!(keys[0], keys[1]);
     // Once set, it answers the registration as it stands, without the relay.
     let set = wallet
+        .clone()
         .reregister_push(relay())
         .await?
         .ok_or("the set one")?;
@@ -562,6 +593,7 @@ async fn registration_after_restore(world: &World) -> TestResult {
     scripted.feed_down.store(true, Ordering::SeqCst);
     scripted.forget_sent();
     let error = restored
+        .clone()
         .register_push(relay(), RELAY_URL.into(), "device-token".into())
         .await
         .err()
@@ -580,6 +612,7 @@ async fn registration_after_restore(world: &World) -> TestResult {
     scripted.feed_down.store(false, Ordering::SeqCst);
     scripted.forget_sent();
     let registered = restored
+        .clone()
         .register_push(relay(), RELAY_URL.into(), "device-token".into())
         .await?;
     assert_eq!(registered.handles, 1);
@@ -602,15 +635,15 @@ enum PushCall {
 }
 
 impl PushCall {
-    async fn make(self, wallet: &NativeWallet) -> Result<(), crate::WalletError> {
+    async fn make(self, wallet: &Arc<NativeWallet>) -> Result<(), crate::WalletError> {
         match self {
             Self::Reregister => {
-                let registration = wallet.reregister_push(relay()).await?;
+                let registration = wallet.clone().reregister_push(relay()).await?;
                 assert!(registration.is_none(), "a push setting after a restore");
                 Ok(())
             }
-            Self::Rotate => wallet.rotate_push_key(relay()).await.map(drop),
-            Self::Unregister => wallet.unregister_push().await,
+            Self::Rotate => wallet.clone().rotate_push_key(relay()).await.map(drop),
+            Self::Unregister => wallet.clone().unregister_push().await,
         }
     }
 }
@@ -721,6 +754,7 @@ async fn relay_unavailable(world: &World) -> TestResult {
     let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
     scripted.answer(Answer::Unavailable);
     let error = wallet
+        .clone()
         .register_push(relay(), RELAY_URL.into(), "device-token".into())
         .await
         .err()
@@ -736,6 +770,7 @@ async fn relay_unavailable(world: &World) -> TestResult {
     );
     scripted.answer(Answer::Accept);
     let resumed = wallet
+        .clone()
         .reregister_push(relay())
         .await?
         .ok_or("the setting the failed registration left")?;
@@ -757,11 +792,13 @@ async fn relay_quota(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
     wallet
+        .clone()
         .register_push(relay(), RELAY_URL.into(), "first-token".into())
         .await?;
     scripted.answer(Answer::QuotaExceeded);
     refused(
         wallet
+            .clone()
             .register_push(relay(), RELAY_URL.into(), "second-token".into())
             .await,
         "needs_user",
@@ -769,7 +806,7 @@ async fn relay_quota(world: &World) -> TestResult {
     )?;
     // A rotation binds the token to a new push key, which the quota doesn't hold.
     scripted.answer(Answer::Accept);
-    let rotated = wallet.rotate_push_key(relay()).await?;
+    let rotated = wallet.clone().rotate_push_key(relay()).await?;
     assert_eq!(rotated.relay_url, RELAY_URL);
     assert_eq!(rotated.handles, 1);
     let keys = scripted.push_keys();
@@ -793,16 +830,17 @@ async fn unregistration(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
     // Without a setting there is nothing to remove, and nothing is reported.
-    wallet.unregister_push().await?;
+    wallet.clone().unregister_push().await?;
     assert!(!delivery_events(&wallet)
         .await?
         .iter()
         .any(|e| matches!(e, DeliveryEvent::PushRemoved)));
 
     wallet
+        .clone()
         .register_push(relay(), RELAY_URL.into(), "device-token".into())
         .await?;
-    wallet.unregister_push().await?;
+    wallet.clone().unregister_push().await?;
     assert!(
         delivery_events(&wallet)
             .await?
@@ -810,7 +848,7 @@ async fn unregistration(world: &World) -> TestResult {
             .any(|e| matches!(e, DeliveryEvent::PushRemoved)),
         "the next receive reports the removal"
     );
-    assert!(wallet.reregister_push(relay()).await?.is_none());
+    assert!(wallet.clone().reregister_push(relay()).await?.is_none());
     assert_eq!(scripted.calls(), 1);
     wallet.shutdown().await?;
     Ok(())
@@ -833,6 +871,7 @@ async fn invalid_inputs(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
     let registered = wallet
+        .clone()
         .register_push(relay(), RELAY_URL.into(), "device-token".into())
         .await?;
     assert_eq!(
@@ -845,6 +884,7 @@ async fn invalid_inputs(world: &World) -> TestResult {
     scripted.forget_sent();
     invalid(
         wallet
+            .clone()
             .register_push(
                 relay(),
                 "https://other.example/v1/hook".into(),
@@ -855,6 +895,7 @@ async fn invalid_inputs(world: &World) -> TestResult {
     );
     invalid(
         wallet
+            .clone()
             .register_push(
                 relay(),
                 "http://push.example/v1/hook".into(),
@@ -869,6 +910,7 @@ async fn invalid_inputs(world: &World) -> TestResult {
     for token in ["", too_long.as_str(), "device token", "a\u{0080}b"] {
         invalid(
             wallet
+                .clone()
                 .register_push(relay(), RELAY_URL.into(), token.into())
                 .await,
             "device_token",
@@ -878,12 +920,16 @@ async fn invalid_inputs(world: &World) -> TestResult {
         origin: "https://other.example".into(),
         platform: PushPlatform::Fcm,
     };
-    invalid(wallet.rotate_push_key(elsewhere).await, "push relay origin");
+    invalid(
+        wallet.clone().rotate_push_key(elsewhere).await,
+        "push relay origin",
+    );
     // Nothing reached the service or the relay: the registration and its push key stand.
     assert_eq!(scripted.first_sent("PUT", "/push"), None);
     assert_eq!(scripted.calls(), 1);
     assert_eq!(scripted.push_keys(), keys);
     let kept = wallet
+        .clone()
         .reregister_push(relay())
         .await?
         .ok_or("the registration is gone")?;
@@ -893,6 +939,7 @@ async fn invalid_inputs(world: &World) -> TestResult {
     // A token of exactly the limit passes, and reaches the relay.
     let longest = "a".repeat(MAX_DEVICE_TOKEN_BYTES);
     let registered = wallet
+        .clone()
         .register_push(relay(), RELAY_URL.into(), longest)
         .await?;
     assert_eq!(registered.handles, 1);
@@ -927,6 +974,7 @@ async fn relay_of_two_wallets(world: &World) -> TestResult {
     let second_scripted = ScriptedRelay::over(host.transport.clone());
     let first = open(&first_scripted).await?;
     let registered = first
+        .clone()
         .register_push(relay(), RELAY_URL.into(), "device-token".into())
         .await?;
     assert_eq!(registered.handles, 1);
@@ -934,10 +982,11 @@ async fn relay_of_two_wallets(world: &World) -> TestResult {
     first.shutdown().await?;
     let second = open(&second_scripted).await?;
     let registered = second
+        .clone()
         .register_push(relay(), RELAY_URL.into(), "device-token".into())
         .await?;
     assert_eq!(registered.handles, 1);
-    let rotated = second.rotate_push_key(relay()).await?;
+    let rotated = second.clone().rotate_push_key(relay()).await?;
     assert_eq!(rotated.relay_url, RELAY_URL);
     // Each call reached the relay through the calling wallet's transport only.
     assert_eq!(second_scripted.calls(), 2);
@@ -970,12 +1019,19 @@ async fn relay_origin(world: &World) -> TestResult {
         };
         invalid(
             restored
+                .clone()
                 .register_push(relay(), RELAY_URL.into(), "device-token".into())
                 .await,
             "push relay origin",
         );
-        invalid(restored.reregister_push(relay()).await, "push relay origin");
-        invalid(restored.rotate_push_key(relay()).await, "push relay origin");
+        invalid(
+            restored.clone().reregister_push(relay()).await,
+            "push relay origin",
+        );
+        invalid(
+            restored.clone().rotate_push_key(relay()).await,
+            "push relay origin",
+        );
     }
     assert_eq!(scripted.calls(), 0);
     assert!(scripted.sent.lock().unwrap().is_empty());
@@ -995,6 +1051,7 @@ async fn token_redaction(world: &World) -> TestResult {
     let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
     scripted.answer(Answer::Refuse);
     let error = wallet
+        .clone()
         .register_push(relay(), RELAY_URL.into(), SENTINEL.into())
         .await
         .err()

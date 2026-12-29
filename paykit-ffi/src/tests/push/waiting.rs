@@ -1,0 +1,444 @@
+//! A push call that waits for the relay or for the service: the wallet's other calls go on, and
+//! what the wallet is told meanwhile decides what becomes of it (Dispatch spec 9).
+
+use super::{
+    delivery_events, pushing_wallet, refused, relay, run, Account, ScriptedRelay, TestResult,
+    RELAY_URL,
+};
+use crate::{
+    tests::{
+        lookups::soon,
+        periods::{paid, Wallets},
+        wallet::enrolled_payer,
+    },
+    DeliveryEvent, LeaveOutcome, NativeWallet, PaymentOptions, WalletError, WalletPushRegistration,
+};
+use pubky_dispatch_harness::{Backend, World};
+use serde_json::Value;
+use std::{
+    future::Future,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
+use tokio::{
+    sync::{oneshot, Notify},
+    task::JoinHandle,
+};
+
+type Call<T> = JoinHandle<Result<T, WalletError>>;
+
+/// What a registration waits for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wait {
+    /// The service, to show the app's own entry before anything is saved.
+    Look,
+    /// The service, to start the registration.
+    Start,
+    Relay,
+    /// The wallet, which another call holds, with the relay's answer.
+    Turn,
+    /// The service, to set the handles.
+    Set,
+}
+
+const WAITS: [Wait; 5] = [Wait::Look, Wait::Start, Wait::Relay, Wait::Turn, Wait::Set];
+
+/// Wait until `met`.
+#[track_caller]
+fn until(met: impl Fn() -> bool) -> impl Future<Output = ()> {
+    soon(async move {
+        while !met() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+}
+
+fn register(wallet: &Arc<NativeWallet>, token: &str) -> Call<WalletPushRegistration> {
+    let call = wallet
+        .clone()
+        .register_push(relay(), RELAY_URL.into(), token.into());
+    tokio::spawn(call)
+}
+
+/// Whom the registrations of a wallet wait for.
+struct Others<'a> {
+    world: &'a World,
+    scripted: Arc<ScriptedRelay>,
+    /// Ends the other call that holds the wallet ([`Wait::Turn`]).
+    busy: Arc<Notify>,
+}
+
+impl<'a> Others<'a> {
+    fn new(world: &'a World, scripted: &Arc<ScriptedRelay>) -> Self {
+        Self {
+            world,
+            scripted: scripted.clone(),
+            busy: Arc::default(),
+        }
+    }
+
+    /// Hold the next request of this kind.
+    fn hold(&self, method: &str, path: &str) {
+        self.world.hold_back_next(method, path);
+    }
+
+    async fn is_held(&self) {
+        until(|| self.world.held_back_now() > 0).await;
+    }
+
+    /// A registration of `wallet` that has come as far as `wait`, which lasts until
+    /// [`Self::go_on`].
+    async fn registering(
+        &self,
+        wallet: &Arc<NativeWallet>,
+        wait: Wait,
+    ) -> Call<WalletPushRegistration> {
+        if matches!(wait, Wait::Look | Wait::Start) {
+            match wait {
+                Wait::Look => self.hold("GET", "/directory"),
+                _ => self.hold("PUT", "/push"),
+            }
+            let call = register(wallet, "device-token");
+            self.is_held().await;
+            return call;
+        }
+        let asked = self.scripted.calls();
+        self.scripted.silent.send_replace(true);
+        let call = register(wallet, "device-token");
+        until(|| self.scripted.calls() > asked).await;
+        if wait == Wait::Turn {
+            let (wallet, busy) = (wallet.clone(), self.busy.clone());
+            let (holds, held) = oneshot::channel();
+            tokio::task::spawn_local({
+                let wallet = wallet.clone();
+                async move {
+                    let other = wallet.lend(async |_| {
+                        let _ = holds.send(());
+                        busy.notified().await;
+                    });
+                    other.await.unwrap();
+                }
+            });
+            soon(held).await.unwrap();
+            self.scripted.silent.send_replace(false);
+            until(|| wallet.call_waits()).await;
+        }
+        if wait == Wait::Set {
+            self.hold("PUT", "/push");
+            self.scripted.silent.send_replace(false);
+            self.is_held().await;
+        }
+        call
+    }
+
+    /// Let the relay and the service answer, and the other call end.
+    fn go_on(&self) {
+        self.scripted.silent.send_replace(false);
+        self.world.let_go();
+        self.busy.notify_one();
+    }
+}
+
+/// Payments, by hand and under an Allowance, are made while the relay doesn't answer.
+async fn payments_beside_a_silent_relay(world: &World) -> TestResult {
+    let mut wallets = Box::pin(Wallets::open(world, true)).await?;
+    let once = wallets.send_request("btc", false).await?;
+    let hourly = wallets.send_request("btc", true).await?;
+    let (period, allowance) = (wallets.first()?, wallets.allowance().await?);
+    let accepted = wallets
+        .payer
+        .accept_subscription_under_allowance(hourly.clone(), allowance.into());
+    accepted.await?;
+    wallets.payer.shutdown().await?;
+    let (host, scripted) = ScriptedRelay::on(&wallets.host);
+    wallets.payer = host.load(wallets.app_id.clone()).await?;
+    let wallet = &wallets.payer;
+    // An automatic payment waits for the messages that came meanwhile.
+    delivery_events(wallet).await?;
+
+    let others = Others::new(world, &scripted);
+    let registering = others.registering(wallet, Wait::Relay).await;
+    let options = PaymentOptions::default();
+    paid(soon(wallet.pay_request(once, options)).await?)?;
+    paid(soon(wallet.pay_period_under_allowance(hourly, period, None)).await?)?;
+    assert!(!registering.is_finished());
+    assert_eq!(wallets.account.calls.load(Ordering::SeqCst), 2);
+
+    others.go_on();
+    assert_eq!(soon(registering).await??.handles, 1);
+    wallets.close().await
+}
+
+#[test]
+fn test_push_waiting_for_the_relay_holds_up_no_payment_on_scripted() {
+    run(Backend::Scripted, payments_beside_a_silent_relay);
+}
+#[test]
+fn test_push_waiting_for_the_relay_holds_up_no_payment_on_postgresql() {
+    run(Backend::Service, payments_beside_a_silent_relay);
+}
+
+/// A payment waits for the one request of a registration that is under way at the service, and
+/// goes before the next one.
+async fn payment_between_two_requests(world: &World) -> TestResult {
+    let mut wallets = Box::pin(Wallets::open(world, false)).await?;
+    let request = wallets.send_request("btc", false).await?;
+    wallets.payer.shutdown().await?;
+    let (host, scripted) = ScriptedRelay::on(&wallets.host);
+    wallets.payer = host.load(wallets.app_id.clone()).await?;
+    let wallet = &wallets.payer;
+
+    let others = Others::new(world, &scripted);
+    let registering = others.registering(wallet, Wait::Start).await;
+    scripted.forget_sent();
+    let paying = tokio::spawn({
+        let wallet = wallet.clone();
+        async move { wallet.pay_request(request, PaymentOptions::default()).await }
+    });
+    until(|| wallet.call_waits()).await;
+    others.go_on();
+    paid(soon(paying).await??)?;
+    assert_eq!(soon(registering).await??.handles, 1);
+    let claimed = scripted.first_sent("POST", "/ops");
+    let set = scripted.first_sent("PUT", "/push");
+    assert!(claimed.is_some() && claimed < set, "{claimed:?} {set:?}");
+    wallets.close().await
+}
+
+#[test]
+fn test_push_waiting_for_the_service_holds_up_a_payment_for_one_request() {
+    run(Backend::Scripted, payment_between_two_requests);
+}
+
+/// Pushes the user turns off while a registration waits stay off, whatever is answered later.
+async fn removed_while_it_waits(world: &World, wait: Wait) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
+    let others = Others::new(world, &scripted);
+    let registering = others.registering(&wallet, wait).await;
+    let removing = tokio::spawn(wallet.clone().unregister_push());
+    if wait == Wait::Relay {
+        soon(removing).await??;
+        assert!(!registering.is_finished());
+        others.go_on();
+        refused(soon(registering).await?, "retry_later", "client_not_now")?;
+        assert!(!delivery_events(&wallet)
+            .await?
+            .iter()
+            .any(|e| matches!(e, DeliveryEvent::PushRegistered { .. })));
+    } else {
+        others.go_on();
+        soon(removing).await??;
+        // It may have been done before the removal.
+        let _ = soon(registering).await?;
+    }
+    let handles = scripted.handles.lock().unwrap().clone();
+    assert_eq!(handles.last(), Some(&vec![]), "{wait:?}");
+    let calls = scripted.calls();
+    assert!(wallet.clone().reregister_push(relay()).await?.is_none());
+    assert_eq!(scripted.handles.lock().unwrap().len(), handles.len());
+    assert_eq!(scripted.calls(), calls);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_removed_while_a_registration_waits_stays_removed_on_scripted() {
+    for wait in WAITS {
+        run(Backend::Scripted, async move |world| {
+            removed_while_it_waits(world, wait).await
+        });
+    }
+}
+#[test]
+fn test_push_removed_while_a_registration_waits_stays_removed_on_postgresql() {
+    for wait in WAITS {
+        run(Backend::Service, async move |world| {
+            removed_while_it_waits(world, wait).await
+        });
+    }
+}
+
+/// How the host ends a call that waits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    Shutdown,
+    SignOut,
+    /// The host stops waiting for the call.
+    Drop,
+}
+
+/// A registration that waits ends with the wallet or its host's wait, and makes no request
+/// after the one under way. Nor does the next start or a receive: only the host goes on with it.
+async fn ended_while_it_waits(world: &World, wait: Wait, end: End) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (host, wallet, app_id, _) = Box::pin(enrolled_payer(world, root.path(), account)).await?;
+    wallet.shutdown().await?;
+    let (host, scripted) = ScriptedRelay::on(&host);
+    let wallet = host.load(app_id.clone()).await?;
+    let others = Others::new(world, &scripted);
+    let registering = others.registering(&wallet, wait).await;
+    let asked = scripted.calls();
+    let made_no_other_request = || {
+        assert_eq!(scripted.first_sent("PUT", "/push"), None);
+        assert_eq!(scripted.calls(), asked);
+    };
+    scripted.forget_sent();
+
+    let closing = tokio::spawn({
+        let wallet = wallet.clone();
+        async move {
+            match end {
+                End::Shutdown => wallet.shutdown().await.map(|()| None),
+                End::SignOut => wallet.leave_dispatch(5_000).await.map(Some),
+                End::Drop => Ok(None),
+            }
+        }
+    });
+    if end == End::Drop {
+        registering.abort();
+        assert!(soon(registering).await.is_err());
+    } else {
+        let ended = soon(registering).await?;
+        assert!(matches!(ended, Err(WalletError::Closed)));
+    }
+    others.go_on();
+    let left = soon(closing).await??;
+    if end == End::SignOut {
+        made_no_other_request();
+        assert_eq!(left, Some(LeaveOutcome::Left));
+        return Ok(());
+    }
+    if end == End::Drop {
+        // It takes its turn after any that was under way.
+        soon(wallet.payments()).await?;
+    }
+    assert_eq!(scripted.first_sent("GET", "/directory"), None);
+
+    wallet.shutdown().await?;
+    drop(wallet);
+    let wallet = host.load(app_id).await?;
+    delivery_events(&wallet).await?;
+    made_no_other_request();
+    let resumed = wallet.clone().reregister_push(relay()).await?;
+    let handles = resumed.map(|registration| registration.handles);
+    if wait == Wait::Look {
+        // It had saved nothing.
+        assert_eq!(handles, None);
+        made_no_other_request();
+        wallet.shutdown().await?;
+        return Ok(());
+    }
+    assert_eq!(handles, Some(1));
+    let handles = scripted.handles.lock().unwrap().clone();
+    assert_eq!(handles.last().map(Vec::len), Some(1));
+    // What the service had set by the end isn't registered again.
+    let again = usize::from(wait != Wait::Set);
+    assert_eq!(scripted.calls(), asked + again);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_ends_with_the_wallet_while_it_waits() {
+    for wait in WAITS {
+        for end in [End::Shutdown, End::SignOut] {
+            run(Backend::Scripted, async move |world| {
+                ended_while_it_waits(world, wait, end).await
+            });
+        }
+    }
+}
+
+#[test]
+fn test_push_ends_with_the_hosts_wait_while_it_waits() {
+    for wait in WAITS {
+        run(Backend::Scripted, async move |world| {
+            ended_while_it_waits(world, wait, End::Drop).await
+        });
+    }
+}
+
+/// A removal goes on to its end when the host stops waiting for it.
+async fn removal_without_its_host(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
+    soon(register(&wallet, "device-token")).await??;
+    let others = Others::new(world, &scripted);
+    others.hold("GET", "/directory");
+    let removing = tokio::spawn(wallet.clone().unregister_push());
+    others.is_held().await;
+    removing.abort();
+    assert!(soon(removing).await.is_err());
+    others.go_on();
+    assert!(soon(wallet.clone().reregister_push(relay()))
+        .await?
+        .is_none());
+    assert_eq!(scripted.handles.lock().unwrap().last(), Some(&vec![]));
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_removal_goes_on_without_its_host() {
+    run(Backend::Scripted, removal_without_its_host);
+}
+
+/// Pushes the user turns on again while a removal waits for the service stay on.
+async fn registered_while_a_removal_waits(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
+    soon(register(&wallet, "device-token")).await??;
+    let others = Others::new(world, &scripted);
+    others.hold("GET", "/directory");
+    let removing = tokio::spawn(wallet.clone().unregister_push());
+    others.is_held().await;
+    let registering = register(&wallet, "device-token");
+    // It comes to its turn after the removal, which waits for the service.
+    let early = tokio::time::timeout(Duration::from_millis(50), until(|| wallet.call_waits()));
+    let _ = early.await;
+    others.go_on();
+    soon(removing).await??;
+    assert_eq!(soon(registering).await??.handles, 1);
+    let handles = scripted.handles.lock().unwrap().clone();
+    assert_eq!(handles.last().map(Vec::len), Some(1));
+    let kept = wallet.clone().reregister_push(relay()).await?;
+    assert_eq!(kept.map(|registration| registration.handles), Some(1));
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_registered_while_a_removal_waits_stays_registered() {
+    run(Backend::Scripted, registered_while_a_removal_waits);
+}
+
+/// Of two registrations with different device tokens, the later one stands.
+async fn registered_twice_at_once(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
+    let others = Others::new(world, &scripted);
+    let first = others.registering(&wallet, Wait::Relay).await;
+    let second = register(&wallet, "later-token");
+    until(|| scripted.calls() == 2).await;
+    others.go_on();
+    refused(soon(first).await?, "retry_later", "client_not_now")?;
+    assert_eq!(soon(second).await??.handles, 1);
+    let handles = scripted.handles.lock().unwrap().clone();
+    assert_eq!(handles.last(), Some(&vec![Value::from("handle-2")]));
+    let kept = wallet.clone().reregister_push(relay()).await?;
+    assert_eq!(kept.map(|registration| registration.handles), Some(1));
+    assert_eq!(scripted.calls(), 2);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_registered_twice_at_once_keeps_the_later_one_on_scripted() {
+    run(Backend::Scripted, registered_twice_at_once);
+}
+#[test]
+fn test_push_registered_twice_at_once_keeps_the_later_one_on_postgresql() {
+    run(Backend::Service, registered_twice_at_once);
+}

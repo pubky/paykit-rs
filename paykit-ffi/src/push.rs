@@ -10,10 +10,16 @@
 //! to itself. These bindings register through the reference relay's `POST /v1/register` only;
 //! they bind no host-implemented relay, no read of the registration, and no sharing of
 //! handles between the app's devices.
+//!
+//! Each call goes in turns of at most one request to the service, and the relay is asked in
+//! none of them: the wallet takes its other calls in between, and a payment waits for no relay.
 
-use crate::{NativeWallet, WalletError};
-use pubky_dispatch_client::app::{self, HttpPushRelay, PushRegistration, MAX_DEVICE_TOKEN_BYTES};
+use crate::{runtime, NativeWallet, WalletError};
+use pubky_dispatch_client::app::{
+    self, HttpPushRelay, PushCall, PushRegistration, PushTurn, MAX_DEVICE_TOKEN_BYTES,
+};
 use pubky_dispatch_core::net::{check_url, UrlUse};
+use std::sync::Arc;
 
 /// The APNs gateway an iOS device token belongs to.
 #[derive(uniffi::Enum)]
@@ -92,6 +98,73 @@ impl NativeWallet {
             relay: http,
             host: origin.host,
         })
+    }
+
+    /// Make the next turn of a push call, after the first read if one is owed. None begins once
+    /// the wallet closes. `rotates_at` is the relay host that a rotation is for.
+    async fn push_turn(
+        &self,
+        call: PushCall,
+        rotates_at: Option<String>,
+    ) -> Result<PushTurn, WalletError> {
+        let closing = self.closing.subscribe();
+        self.turn(move |app| {
+            Box::pin(async move {
+                if *closing.borrow() {
+                    return Err(WalletError::Closed);
+                }
+                app.read_first_after_restore().await?;
+                // The rotation sends the saved relay URL to this relay: one on another host
+                // would be refused only after the new key replaced the working one.
+                if let Some(host) = rotates_at {
+                    if let Some(current) = app.app().push_registration().await? {
+                        check_relay_url(&host, &current.relay_url, "push relay origin")?;
+                    }
+                }
+                app.app_mut().push_turn(call).await.map_err(|error| {
+                    if no_push_key(&error) {
+                        crate::error::not_now_as(error.into(), crate::error::PUSH_NOT_REGISTERED)
+                    } else {
+                        error.into()
+                    }
+                })
+            })
+        })
+        .await
+    }
+
+    /// Make the turns of `call`, a registration at `relay`, until it is done or the wallet
+    /// closes. A host that stops waiting ends it after the turn under way.
+    ///
+    /// One push call at a time makes turns, so that the service gets their requests in the order
+    /// of the calls. The relay's request changes nothing at the service: another push call goes
+    /// ahead of it, and what the wallet keeps afterwards decides whether this one goes on
+    /// ([`app::App::push_turn`]).
+    async fn register_in_turns(
+        self: Arc<Self>,
+        relay: HttpPushRelay,
+        mut call: PushCall,
+        mut rotates_at: Option<String>,
+    ) -> Result<Option<PushRegistration>, WalletError> {
+        runtime::run_while_waited(move || async move {
+            let turns = async {
+                let mut turns = self.push_turns.lock().await;
+                loop {
+                    call = match self.push_turn(call, rotates_at.take()).await? {
+                        PushTurn::Next(call) => call,
+                        PushTurn::Relay(ask) => {
+                            drop(turns);
+                            let call = ask.ask(&relay).await?;
+                            turns = self.push_turns.lock().await;
+                            call
+                        }
+                        PushTurn::Done(registration) => return Ok(registration),
+                    };
+                }
+            };
+            self.until_closed(turns).await
+        })
+        .await
     }
 }
 
@@ -180,6 +253,13 @@ impl NativeWallet {
     /// of the same App ID registers or a rotation runs at the same time. The same push call
     /// made again may pass.
     ///
+    /// The wallet's other calls go on while the call waits for the relay, and between its
+    /// requests to the service. `unregister_push`, or a registration made in that time, stands:
+    /// this call then changes nothing and is refused with `client_not_now`, unless the other one
+    /// registered the same relay URL and device token already. Don't make it again by itself:
+    /// the user may have turned pushes off. It ends with `Closed` when the wallet does, and a
+    /// host that stops waiting ends it after the request under way.
+    ///
     /// The relay's requests go through this wallet's own transport. Fails, before any call
     /// and with the registration in place left as it is, with `InvalidInput` naming
     /// `push relay origin` for an origin that isn't a valid one, `relay_url` for a relay URL
@@ -189,7 +269,7 @@ impl NativeWallet {
     /// may refuse other tokens, such as by platform, and that refusal still comes as
     /// `push_relay_refused` after the start.
     pub async fn register_push(
-        &self,
+        self: Arc<Self>,
         relay: WalletPushRelay,
         relay_url: String,
         device_token: String,
@@ -197,18 +277,9 @@ impl NativeWallet {
         let checked = self.http_push_relay(relay)?;
         check_relay_url(&checked.host, &relay_url, "relay_url")?;
         check_device_token(&device_token)?;
-        let relay = checked.relay;
-        self.with_wallet(move |app| {
-            Box::pin(async move {
-                app.read_first_after_restore().await?;
-                Ok(app
-                    .app_mut()
-                    .register_push(&relay, &relay_url, &device_token)
-                    .await?
-                    .into())
-            })
-        })
-        .await
+        let call = PushCall::register(&relay_url, &device_token);
+        let registration = self.register_in_turns(checked.relay, call, None).await?;
+        registration.map(Into::into).ok_or(WalletError::Closed)
     }
 
     /// Register again with the relay URL and device token the app keeps, when its
@@ -216,24 +287,20 @@ impl NativeWallet {
     /// registration a failure left half done. The registration as it stands when it is set
     /// already; `None` when the app keeps no push setting. When a first read is owed, the
     /// call makes it first, as `register_push` does. Refused as `client_not_now`
-    /// when the registration kept changing, as for `register_push`. Fails with
+    /// when the registration kept changing, or another push call came ahead of it, as for
+    /// `register_push`. Fails with
     /// `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
     /// valid one, as for `register_push`. The saved relay URL and device token it repeats
     /// aren't checked here, since the Dispatch client keeps them to itself: a relay origin on
     /// another host than the saved relay URL is refused only after the start, as
     /// `push_relay_refused`.
     pub async fn reregister_push(
-        &self,
+        self: Arc<Self>,
         relay: WalletPushRelay,
     ) -> Result<Option<WalletPushRegistration>, WalletError> {
         let relay = self.http_push_relay(relay)?.relay;
-        self.with_wallet(move |app| {
-            Box::pin(async move {
-                app.read_first_after_restore().await?;
-                Ok(app.app_mut().reregister_push(&relay).await?.map(Into::into))
-            })
-        })
-        .await
+        let registration = self.register_in_turns(relay, PushCall::reregister(), None);
+        Ok(registration.await?.map(Into::into))
     }
 
     /// Rotate the push key: the service mints a new one in place of the current, and the
@@ -241,40 +308,25 @@ impl NativeWallet {
     /// `push_not_registered`, with nothing sent, when the app keeps no push key at the current
     /// service: call `register_push`, which also finishes a registration interrupted before it
     /// got one. One interrupted later, such as by `push_relay_quota_exceeded`, is rotated.
-    /// Refused as `client_not_now` when the registration kept changing, as for
-    /// `register_push`. After a
-    /// `push_relay_refused` the old push key may no longer be active and the saved setting holds
-    /// the refused inputs: call `register_push` again with correct ones. When a first read is
-    /// owed, the call makes it first, as `register_push` does. Fails with `InvalidInput` (`push
-    /// relay origin`), before any call, for an origin that isn't a valid one, as for
-    /// `register_push`, and, with the registration left as it is, for an origin on another host
-    /// than the relay URL of a registration that is set. One that isn't set yet, after an
-    /// interrupted registration, isn't checked: the Dispatch client keeps its relay URL to
-    /// itself until then.
+    /// Refused as `client_not_now` when the registration kept changing, or another push call
+    /// came ahead of it, as for `register_push`. After a `push_relay_refused` the old push key
+    /// may no longer be active and the saved setting holds the refused inputs: call
+    /// `register_push` again with correct ones. When a first read is owed, the call makes it
+    /// first, as `register_push` does. Fails with `InvalidInput` (`push relay origin`), before
+    /// any call, for an origin that isn't a valid one, as for `register_push`, and, with the
+    /// registration left as it is, for an origin on another host than the relay URL of a
+    /// registration that is set. One that isn't set yet, after an interrupted registration,
+    /// isn't checked: the Dispatch client keeps its relay URL to itself until then.
     pub async fn rotate_push_key(
-        &self,
+        self: Arc<Self>,
         relay: WalletPushRelay,
     ) -> Result<WalletPushRegistration, WalletError> {
         let CheckedRelay { relay, host } = self.http_push_relay(relay)?;
-        self.with_wallet(move |app| {
-            Box::pin(async move {
-                app.read_first_after_restore().await?;
-                // The rotation sends the saved relay URL to this relay: one on another host
-                // would be refused only after the new key replaced the working one.
-                if let Some(current) = app.app().push_registration().await? {
-                    check_relay_url(&host, &current.relay_url, "push relay origin")?;
-                }
-                match app.app_mut().rotate_push_key(&relay).await {
-                    Ok(rotated) => Ok(rotated.into()),
-                    Err(error) if no_push_key(&error) => Err(crate::error::not_now_as(
-                        error.into(),
-                        crate::error::PUSH_NOT_REGISTERED,
-                    )),
-                    Err(error) => Err(error.into()),
-                }
-            })
-        })
-        .await
+        let registration = self.register_in_turns(relay, PushCall::rotate(), Some(host));
+        registration
+            .await?
+            .map(Into::into)
+            .ok_or(WalletError::Closed)
     }
 
     /// Remove this device's push registration at the app's current service and the push
@@ -283,12 +335,22 @@ impl NativeWallet {
     /// `reregister_push` then answers `None`. When a first read is owed, the call makes it
     /// first, as `register_push` does. Refused as `paused` when another copy of the app took
     /// over: the registration is that copy's, and stays (Dispatch spec 3.6, 9).
-    pub async fn unregister_push(&self) -> Result<(), WalletError> {
-        self.with_wallet(|app| {
-            Box::pin(async move {
-                app.read_first_after_restore().await?;
-                Ok(app.app_mut().unregister_push().await?)
-            })
+    ///
+    /// It doesn't wait for the relay's answer to a registration under way, which then changes
+    /// nothing any more. It goes on when the host stops waiting, and ends with `Closed` when the
+    /// wallet does: call it again after the next start then.
+    pub async fn unregister_push(self: Arc<Self>) -> Result<(), WalletError> {
+        // It goes on when the host stops waiting: nothing would finish it.
+        runtime::run(move || async move {
+            let turns = async {
+                let _turns = self.push_turns.lock().await;
+                let mut call = PushCall::unregister();
+                while let PushTurn::Next(next) = self.push_turn(call, None).await? {
+                    call = next;
+                }
+                Ok(())
+            };
+            self.until_closed(turns).await
         })
         .await
     }

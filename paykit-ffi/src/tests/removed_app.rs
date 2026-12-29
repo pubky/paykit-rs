@@ -351,7 +351,7 @@ fn code<T>(result: Result<T, WalletError>) -> Option<String> {
 }
 
 /// Every call here needs the approval, and a removed app is refused it as removed.
-async fn refuses_acting(wallet: &NativeWallet, peer: [u8; 32]) {
+async fn refuses_acting(wallet: &Arc<NativeWallet>, peer: [u8; 32]) {
     let provider = pubky_id(&peer);
     let relay = || WalletPushRelay {
         origin: "https://relay.example".into(),
@@ -359,7 +359,7 @@ async fn refuses_acting(wallet: &NativeWallet, peer: [u8; 32]) {
     };
     macro_rules! refused {
         ($($call:ident($($given:expr),*),)+) => {$(
-            let answer = code(Box::pin(wallet.$call($($given),*)).await);
+            let answer = code(Box::pin(Arc::clone(wallet).$call($($given),*)).await);
             assert_eq!(answer.as_deref(), Some("app_removed"), stringify!($call));
         )+};
     }
