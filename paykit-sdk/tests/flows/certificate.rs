@@ -785,8 +785,15 @@ async fn test_certificate_acknowledged_held_payment_notice_raises_none_again_aft
     )
     .await
     .unwrap();
-    let _ = restored.receive(None).await;
-    let _ = restored.resume_payments().await;
+    restored.receive(None).await.unwrap();
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [paykit_sdk::PayOutcome::Pending { .. }]
+        ),
+        "{outcomes:?}"
+    );
     assert!(restored.notices().await.unwrap().is_empty());
 }
 
@@ -1265,7 +1272,9 @@ async fn test_certificate_reduced_scope_restored_open_attempt_uses_pending_histo
 ) {
     let (w, mut restored, attempt_id) =
         reduced_scope_restored_open_attempt_with_history(false).await;
+    let asked = w.rail.lookups_asked(&attempt_id);
     let outcomes = restored.resume_payments().await.unwrap();
+    assert!(w.rail.lookups_asked(&attempt_id) > asked);
     assert!(
         matches!(
             outcomes.as_slice(),
@@ -4359,7 +4368,7 @@ async fn test_certificate_keys_awaited_after_a_restore_raise_no_floor_alarm() {
         .unwrap()
         .is_none());
     // A backup keeps what the app holds of the floor first, as a receive's end does.
-    let _ = restored.backup().await;
+    restored.backup().await.unwrap();
     assert!(restored.app().alarm().is_none());
 }
 

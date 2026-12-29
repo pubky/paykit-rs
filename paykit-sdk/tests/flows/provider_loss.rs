@@ -292,9 +292,8 @@ async fn recover_activity_with_phone_write(
     wallet: &mut Paykit,
     phone: &mut Paykit,
     target: &pubky_dispatch_client::app::RecordTarget,
-    delete_held: bool,
 ) -> Arc<ScriptedDispatch> {
-    recover_activity_writes(w, wallet, phone, &[(target, delete_held)]).await
+    recover_activity_writes(w, wallet, phone, &[(target, false)]).await
 }
 
 pub(crate) async fn recover_activity_writes(
@@ -524,7 +523,7 @@ async fn test_provider_loss_activity_with_another_write_at_its_version_survives_
     let owed_floor = wallet.app().protocol_scan("paykit", b"fo/").await.unwrap();
     assert_eq!(owed_floor.len(), 1);
     let target = request_target(&request);
-    let next = recover_activity_with_phone_write(&w, &mut wallet, &mut phone, &target, false).await;
+    let next = recover_activity_with_phone_write(&w, &mut wallet, &mut phone, &target).await;
     let key = wallet.app().record_key(&target).unwrap();
     let id = wallet.app_id();
     drop(wallet);
@@ -578,15 +577,15 @@ async fn test_provider_loss_activity_with_another_write_at_its_version_survives_
 
 #[tokio::test]
 async fn test_provider_loss_receipt_waits_for_an_accepted_activity_successor() {
-    disputed_receipt(false, false).await;
+    disputed_receipt(false).await;
 }
 
 #[tokio::test]
 async fn test_provider_loss_disputed_receipt_expires_with_its_notice() {
-    disputed_receipt(true, false).await;
+    disputed_receipt(true).await;
 }
 
-async fn disputed_receipt(expires: bool, delete: bool) {
+async fn disputed_receipt(expires: bool) {
     let w = World::new();
     let disk = store();
     let mut wallet = w.wallet_on("wallet", disk.clone()).await;
@@ -610,27 +609,10 @@ async fn disputed_receipt(expires: bool, delete: bool) {
         .unwrap()
         .record;
     let target = request_target(&request);
-    let next =
-        recover_activity_with_phone_write(&w, &mut wallet, &mut phone, &target, delete).await;
+    let next = recover_activity_with_phone_write(&w, &mut wallet, &mut phone, &target).await;
     let key = wallet.app().record_key(&target).unwrap();
     follow_loss(&mut wallet).await;
-    // A divergent value waits for the user's confirmation, which this user doesn't give. A
-    // divergent delete shows nothing to confirm: confirmed or not, it holds the receipt as
-    // another write at its version does (Paykit spec 6).
-    if delete {
-        if let Some(shown) = wallet
-            .divergent_records()
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|r| r.record == key)
-        {
-            wallet
-                .confirm_divergent(&shown, UserConfirmed::new())
-                .await
-                .unwrap();
-        }
-    }
+    // A divergent value waits for the user's confirmation, which this user doesn't give.
     assert!(
         wallet
             .app()
@@ -770,7 +752,7 @@ async fn test_provider_loss_completed_rail_waits_for_an_accepted_activity_succes
         panic!("pending: {paid:?}")
     };
     let target = request_target(&request);
-    let next = recover_activity_with_phone_write(&w, &mut wallet, &mut phone, &target, false).await;
+    let next = recover_activity_with_phone_write(&w, &mut wallet, &mut phone, &target).await;
     let key = wallet.app().record_key(&target).unwrap();
     follow_loss(&mut wallet).await;
     let before = next.record(&key).unwrap().revision;
@@ -823,7 +805,7 @@ async fn test_provider_loss_restore_first_reads_the_current_activity() {
     let backup = wallet.backup().await.unwrap();
     let target = request_target(&request);
     let key = wallet.app().record_key(&target).unwrap();
-    recover_activity_with_phone_write(&w, &mut wallet, &mut phone, &target, false).await;
+    recover_activity_with_phone_write(&w, &mut wallet, &mut phone, &target).await;
     drop(wallet);
     let mut wallet = restored(&w, &backup).await;
     assert!(wallet.app().shared_record(&key).await.unwrap().is_none());
@@ -922,7 +904,7 @@ async fn test_provider_loss_disputed_request_keeps_its_known_payers_proof() {
     )
     .unwrap();
     let target = activity_target(&request, paykit_lib::collections::Collection::PayeeActivity);
-    let next = recover_activity_with_phone_write(&w, &mut shop, &mut phone, &target, false).await;
+    let next = recover_activity_with_phone_write(&w, &mut shop, &mut phone, &target).await;
     follow_loss(&mut shop).await;
     lists.flag(&w.bob_id());
     next.send_plaintext(
@@ -1108,104 +1090,102 @@ async fn test_provider_loss_disputed_subscription_classifies_replies_by_its_sign
     use paykit_sdk::AppScopes;
     use pubky_dispatch_client::app::AppEvent;
 
-    for delete_parent in [false] {
-        let w = World::new();
-        let lists = Arc::new(crate::common::ListsStore::default());
-        let scopes = AppScopes::new()
-            .request()
-            .manage_contacts()
-            .build()
-            .unwrap();
-        let mut shop = w
-            .join_with(
-                &w.alice,
-                "shop",
-                scopes.clone(),
-                PaykitConfig::default(),
-                lists.clone(),
-            )
-            .await;
-        let mut phone = w.join(&w.alice, "phone", scopes).await;
-        let pay = AppScopes::new().pay().build().unwrap();
-        let mut buyer = w.join(&w.bob, "buyer", pay.clone()).await;
-        let guest = w.join(&w.carol, "guest", pay).await;
-        buyer.app_mut().invite(&w.alice_id()).await.unwrap();
-        let request = request_from(&mut shop, w.bob_id(), monthly(w.clock.now_ms(), None)).await;
-        let target = activity_target(&request, Collection::PayeeActivity);
-        let next =
-            recover_activity_with_phone_write(&w, &mut shop, &mut phone, &target, delete_parent)
-                .await;
-        follow_loss(&mut shop).await;
+    let w = World::new();
+    let lists = Arc::new(crate::common::ListsStore::default());
+    let scopes = AppScopes::new()
+        .request()
+        .manage_contacts()
+        .build()
+        .unwrap();
+    let mut shop = w
+        .join_with(
+            &w.alice,
+            "shop",
+            scopes.clone(),
+            PaykitConfig::default(),
+            lists.clone(),
+        )
+        .await;
+    let mut phone = w.join(&w.alice, "phone", scopes).await;
+    let pay = AppScopes::new().pay().build().unwrap();
+    let mut buyer = w.join(&w.bob, "buyer", pay.clone()).await;
+    let guest = w.join(&w.carol, "guest", pay).await;
+    buyer.app_mut().invite(&w.alice_id()).await.unwrap();
+    let request = request_from(&mut shop, w.bob_id(), monthly(w.clock.now_ms(), None)).await;
+    let target = activity_target(&request, Collection::PayeeActivity);
+    let next = recover_activity_with_phone_write(&w, &mut shop, &mut phone, &target).await;
+    follow_loss(&mut shop).await;
 
-        // Carol's certificate and replies are valid, but the signed request names Bob.
-        for kind in [
-            "paykit.payment_request_acceptance",
-            "paykit.payment_request_rejection",
-            "paykit.payment_request_cancellation",
-        ] {
-            let reply = w.sign_as(
-                &w.carol,
-                "guest",
-                &w.alice,
-                kind,
-                vec![request.request_hash],
-                Default::default(),
-            );
-            let id = pubky_dispatch_core::message::Message::parse(reply.json(), &[])
-                .unwrap()
-                .msg_id;
-            next.send_plaintext(w.carol_id(), guest.app().cert(), &reply, &[shop.app_id()])
-                .unwrap();
-            let read = shop.app_mut().receive_and_look_up(None).await.unwrap();
-            let kept = shop.app().protocol_scan("paykit", b"pr/").await.unwrap();
-            assert_eq!(
-                kept.iter().any(|(key, _)| key.ends_with(id.as_bytes())),
-                delete_parent,
-                "{kind}: {read:?}"
-            );
-            if !delete_parent {
-                assert!(read.events.iter().any(|e| matches!(e, AppEvent::MessageDropped { reason, .. } if reason.contains("payer"))), "{kind}: {read:?}");
-            }
-        }
-
-        let period = january_details(w.clock.now_ms() + crate::common::HOUR_MS).billing_period;
-        let body = period_proof(&w, shop.app_id(), period).await;
-        for flagged in [false, true] {
-            if flagged {
-                lists.flag(&w.carol_id());
-            }
-            let proof = w.sign_as(
-                &w.carol,
-                "guest",
-                &w.alice,
-                "paykit.payment_proof",
-                vec![request.request_hash],
-                body.clone(),
-            );
-            let id = pubky_dispatch_core::message::Message::parse(proof.json(), &[])
-                .unwrap()
-                .msg_id;
-            next.send_plaintext(w.carol_id(), guest.app().cert(), &proof, &[shop.app_id()])
-                .unwrap();
-            shop.receive(None).await.unwrap();
-            let kept = shop.app().protocol_scan("paykit", b"pr/").await.unwrap();
-            assert_eq!(
-                kept.iter().any(|(key, _)| key.ends_with(id.as_bytes())),
-                !flagged
-            );
-        }
-        assert_eq!(shop.spam_count(&w.carol_id()).await.unwrap(), 1);
-        accept_activity_successor(&w, &mut shop, &mut phone, &target).await;
-        shop.receive(None).await.unwrap();
-        let sale = shop
-            .payee_activity()
-            .await
+    // Carol's certificate and replies are valid, but the signed request names Bob.
+    for kind in [
+        "paykit.payment_request_acceptance",
+        "paykit.payment_request_rejection",
+        "paykit.payment_request_cancellation",
+    ] {
+        let reply = w.sign_as(
+            &w.carol,
+            "guest",
+            &w.alice,
+            kind,
+            vec![request.request_hash],
+            Default::default(),
+        );
+        let id = pubky_dispatch_core::message::Message::parse(reply.json(), &[])
             .unwrap()
-            .into_iter()
-            .find(|s| s.request_hash == Some(request.request_hash))
+            .msg_id;
+        next.send_plaintext(w.carol_id(), guest.app().cert(), &reply, &[shop.app_id()])
             .unwrap();
-        assert!(sale.periods.is_empty());
+        let read = shop.app_mut().receive_and_look_up(None).await.unwrap();
+        let kept = shop.app().protocol_scan("paykit", b"pr/").await.unwrap();
+        assert!(
+            !kept.iter().any(|(key, _)| key.ends_with(id.as_bytes())),
+            "{kind}: {read:?}"
+        );
+        assert!(
+            read.events.iter().any(
+                |e| matches!(e, AppEvent::MessageDropped { reason, .. } if reason.contains("payer"))
+            ),
+            "{kind}: {read:?}"
+        );
     }
+
+    let period = january_details(w.clock.now_ms() + crate::common::HOUR_MS).billing_period;
+    let body = period_proof(&w, shop.app_id(), period).await;
+    for flagged in [false, true] {
+        if flagged {
+            lists.flag(&w.carol_id());
+        }
+        let proof = w.sign_as(
+            &w.carol,
+            "guest",
+            &w.alice,
+            "paykit.payment_proof",
+            vec![request.request_hash],
+            body.clone(),
+        );
+        let id = pubky_dispatch_core::message::Message::parse(proof.json(), &[])
+            .unwrap()
+            .msg_id;
+        next.send_plaintext(w.carol_id(), guest.app().cert(), &proof, &[shop.app_id()])
+            .unwrap();
+        shop.receive(None).await.unwrap();
+        let kept = shop.app().protocol_scan("paykit", b"pr/").await.unwrap();
+        assert_eq!(
+            kept.iter().any(|(key, _)| key.ends_with(id.as_bytes())),
+            !flagged
+        );
+    }
+    assert_eq!(shop.spam_count(&w.carol_id()).await.unwrap(), 1);
+    accept_activity_successor(&w, &mut shop, &mut phone, &target).await;
+    shop.receive(None).await.unwrap();
+    let sale = shop
+        .payee_activity()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.request_hash == Some(request.request_hash))
+        .unwrap();
+    assert!(sale.periods.is_empty());
 }
 
 #[tokio::test]
@@ -1214,7 +1194,7 @@ async fn test_provider_loss_credit_uses_the_signed_payer_of_a_disputed_period() 
     use paykit_lib::collections::Collection;
     use paykit_sdk::AppScopes;
 
-    for (same_payer, delete_parent, dispute_period) in [(false, false, true), (true, false, true)] {
+    for same_payer in [false, true] {
         let w = World::new();
         let scopes = AppScopes::new().request().build().unwrap();
         let mut shop = w.join(&w.alice, "shop", scopes.clone()).await;
@@ -1254,17 +1234,13 @@ async fn test_provider_loss_credit_uses_the_signed_payer_of_a_disputed_period() 
         shop.send_period_details(&sale, details.clone())
             .await
             .unwrap();
-        let mut targets = vec![(&parent, delete_parent)];
-        if dispute_period {
-            targets.push((&period, false));
-        }
+        let targets = [(&parent, false), (&period, false)];
         recover_activity_writes(&w, &mut shop, &mut phone, &targets).await;
         follow_loss(&mut shop).await;
         let verified = shop.verify_payment(&credit).await;
-        if same_payer || delete_parent {
-            // The same payer's divergent sale, or a divergent delete whose payer can't be
-            // told, holds the credit for the user, also with the consent that the payment may
-            // be credited already (Paykit spec 8.1 step 4).
+        if same_payer {
+            // The same payer's divergent sale holds the credit for the user, also with the
+            // consent that the payment may be credited already (Paykit spec 8.1 step 4).
             assert!(matches!(
                 verified.unwrap_err().refusal(),
                 Some(Refusal::MaybeCredited)
@@ -1294,31 +1270,24 @@ async fn test_provider_loss_credit_uses_the_signed_payer_of_a_disputed_period() 
                 .unwrap()
                 .is_some());
         }
-        for (target, deleted) in targets {
+        for (target, _) in targets {
             let refused = shop
                 .send_period_details(&sale, details.clone())
                 .await
                 .unwrap_err();
             let key = shop.app().record_key(target).unwrap();
-            // Nothing is sent: over a divergent delete the sale is gone as the copy holds it;
-            // over a divergent value the record is paused for the user (Paykit spec 6).
-            if deleted {
-                assert!(
-                    matches!(refused.refusal(), Some(Refusal::NotFound)),
-                    "{refused:?}"
-                );
-            } else {
-                assert!(
-                    matches!(refused.refusal(), Some(Refusal::Divergent { records }) if records.iter().any(|r| r.record == key)),
-                    "{refused:?}"
-                );
-            }
+            // Nothing is sent: over a divergent value the record is paused for the user
+            // (Paykit spec 6).
+            assert!(
+                matches!(refused.refusal(), Some(Refusal::Divergent { records }) if records.iter().any(|r| r.record == key)),
+                "{refused:?}"
+            );
             accept_activity_successor(&w, &mut shop, &mut phone, target).await;
         }
         confirm_reported_pauses(&mut shop).await;
         // The same period can take another signed set of details after both successors.
         shop.send_period_details(&sale, details).await.unwrap();
-        if same_payer || delete_parent {
+        if same_payer {
             // The held credit's way forward. Once successors clear the view and the user
             // confirmed what the list showed, the sale isn't listed at all. The credit goes
             // through the refusals the host shows and the user confirms, once (Paykit spec 6,
@@ -1410,7 +1379,7 @@ async fn test_provider_loss_restore_waits_for_the_parent_before_noting_period_de
         drop(shop);
         let mut shop = restored(&w, &backup).await;
         shop.app_mut().read_record(&period).await.unwrap().unwrap();
-        recover_activity_with_phone_write(&w, &mut shop, &mut phone, &target, false).await;
+        recover_activity_with_phone_write(&w, &mut shop, &mut phone, &target).await;
         follow_loss(&mut shop).await;
         assert!(shop
             .app()
@@ -1468,7 +1437,7 @@ async fn test_provider_loss_restore_reconciles_history_after_an_activity_success
         .unwrap()
         .unwrap();
     assert!(wallet.payments().await.unwrap().is_empty());
-    recover_activity_with_phone_write(&w, &mut wallet, &mut phone, &target, false).await;
+    recover_activity_with_phone_write(&w, &mut wallet, &mut phone, &target).await;
     follow_loss(&mut wallet).await;
     let report = wallet.reconcile().await.unwrap();
     assert!(
@@ -1548,8 +1517,7 @@ async fn test_provider_loss_kept_and_stored_details_wait_for_each_disputed_recor
         wallet.receive(None).await.unwrap();
         assert!(!wallet.app_mut().parked_entries().await.unwrap().is_empty());
         let target = if dispute_parent { &parent } else { &period };
-        let next =
-            recover_activity_with_phone_write(&w, &mut wallet, &mut phone, target, false).await;
+        let next = recover_activity_with_phone_write(&w, &mut wallet, &mut phone, target).await;
         follow_loss(&mut wallet).await;
         // A later arrival is admitted directly into the ordinary kept-reply pool.
         let message = w.sign_as(
@@ -4273,6 +4241,10 @@ async fn test_provider_loss_unblock_leaves_an_owed_deny_entry_out_of_the_upload(
     // remove at the new service.
     let w = World::new();
     let (mut wallet, _phone, _request) = loss_with_an_owed_deny_entry(&w).await;
+    // A read an hour later: the unblock's raise, to the latest service time read, is then
+    // above the floor held since the loss.
+    w.clock.advance_ms(3_600_000);
+    let _ = wallet.receive(None).await;
     let before = block_floor(&wallet).await;
     wallet.unblock(&w.bob_id()).await.unwrap();
     let owed = wallet.app().recovery_deny_entries().await.unwrap();
@@ -4280,7 +4252,7 @@ async fn test_provider_loss_unblock_leaves_an_owed_deny_entry_out_of_the_upload(
         owed.iter().all(|entry| entry.pubky != w.bob_id()),
         "{owed:?}"
     );
-    assert!(block_floor(&wallet).await >= before && before.is_some());
+    assert!(block_floor(&wallet).await > before && before.is_some());
 }
 
 #[tokio::test]
@@ -4295,6 +4267,10 @@ async fn test_provider_loss_unblock_with_lists_read_alone_raises_the_floor_first
         .cert()
         .has_permission(pubky_dispatch_core::scopes::Permission::ListsManage));
     assert_lists_step_owes_bob(&w, &phone).await;
+    // A read an hour later: the unblock's raise, to the latest service time read, is then
+    // above the floor held since the loss.
+    w.clock.advance_ms(3_600_000);
+    let _ = phone.receive(None).await;
     let before = block_floor(&phone).await;
     phone.unblock(&w.bob_id()).await.unwrap();
     let owed = phone.app().recovery_deny_entries().await.unwrap();
@@ -4302,7 +4278,7 @@ async fn test_provider_loss_unblock_with_lists_read_alone_raises_the_floor_first
         owed.iter().all(|entry| entry.pubky != w.bob_id()),
         "{owed:?}"
     );
-    assert!(block_floor(&phone).await >= before && before.is_some());
+    assert!(block_floor(&phone).await > before && before.is_some());
 }
 
 #[tokio::test]
@@ -4526,9 +4502,19 @@ async fn test_provider_loss_send_to_a_blocked_peer_waits_after_a_read_at_the_upl
         loss_interrupted_at_upload(&w, AppScopes::new().request().manage_contacts(), false).await;
     assert!(recovery_step(&shop).await > pubky_dispatch_client::app::RecoveryStep::Lists);
     let entries = w.bob.dispatch().entries_from(&w.alice_id());
-    let _ = shop
+    let refused = shop
         .send_request(w.bob_id(), draft("2", w.clock.now_ms()))
-        .await;
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused.refusal(),
+            Some(Refusal::HeldForUser(
+                paykit_sdk::HeldForUserReason::CounterpartyBlocked(_)
+            ))
+        ),
+        "{refused:?}"
+    );
     let _ = shop.flush().await;
     assert_eq!(w.bob.dispatch().entries_from(&w.alice_id()), entries);
 }
@@ -4688,10 +4674,13 @@ async fn test_provider_loss_read_before_the_loss_isnt_fresh_at_the_list_step() {
         pubky_dispatch_client::app::RecoveryStep::Lists
     );
     let entries = w.carol.dispatch().entries_from(&w.alice_id());
-    let _ = shop
+    let sent = shop
         .send_request(carol_id, draft("1", w.clock.now_ms()))
-        .await;
-    let _ = shop.flush().await;
+        .await
+        .unwrap();
+    shop.flush().await.unwrap();
+    // The request waits for a read of the lists, neither refused nor sent.
+    assert!(crate::periods::queued(&shop, &sent.msg_id).await);
     assert_eq!(w.carol.dispatch().entries_from(&w.alice_id()), entries);
 }
 

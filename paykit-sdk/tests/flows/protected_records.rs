@@ -2573,7 +2573,7 @@ async fn test_protected_disappeared_activity_not_rebuilt_on_incoming_reply_or_re
         &natural_key::request_record(&w.bob_id(), &req2.request_hash),
     );
     let payee_key2 = shop.app().record_key(&payee_target2).unwrap();
-    shop.confirm_payment(&payee_key2).await.unwrap();
+    assert!(shop.confirm_payment(&payee_key2).await.unwrap().is_some());
     wallet.receive(None).await.unwrap();
     assert!(
         w.alice.dispatch().record(&payer_key).is_none(),

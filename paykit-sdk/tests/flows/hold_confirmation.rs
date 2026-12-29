@@ -886,16 +886,14 @@ async fn test_hold_confirmation_late_write_keeps_the_newer_holds_confirmation() 
     let (mut wallet, request) = Box::pin(kept_confirmation_lands(&w, true)).await;
     let view = wallet.request(&request).await.unwrap();
     assert!(view.held.is_none(), "{view:?}");
-    if let Err(error) = wallet
+    // The confirmed attempt, never handed off, ends as it is resumed.
+    wallet.resume_payments().await.unwrap();
+    let paid = wallet
         .pay_request(&request, PayOptions::default())
         .await
         .outcome
-    {
-        assert!(
-            !matches!(error.refusal(), Some(Refusal::HeldAfterRestore { .. })),
-            "{error:?}"
-        );
-    }
+        .unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
 }
 
 #[tokio::test]
