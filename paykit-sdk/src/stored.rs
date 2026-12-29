@@ -3198,10 +3198,8 @@ pub(crate) mod tests {
                 .to_string_lossy()
                 .replace('\\', "/");
             let source = std::fs::read_to_string(&path).unwrap();
-            let lines: Vec<&str> = source
-                .lines()
-                .take_while(|line| !line.starts_with("#[cfg(test)]"))
-                .collect();
+            let code = crate::testkit::production_code(&source);
+            let lines: Vec<&str> = code.lines().collect();
             let mut function = String::new();
             for (at, line) in lines.iter().enumerate() {
                 let code = line.trim_start();
