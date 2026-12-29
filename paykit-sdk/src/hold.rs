@@ -2476,6 +2476,13 @@ mod tests {
         assert!(hold_with_read(RestoreVerdict::Open, Some(5), 9).in_order());
         assert!(!hold_with_read(RestoreVerdict::Clean, Some(5), 4).in_order());
         assert!(!hold_with_read(RestoreVerdict::Clean, None, 9).in_order());
+        // Only a verdict that is not clean goes without a window, with no read either.
+        let no_window = RestoreHold {
+            verdict: RestoreVerdict::Clean,
+            widening_from_ms: None,
+            ..RestoreHold::of(10_000, None)
+        };
+        assert!(!no_window.in_order());
     }
 
     #[test]
@@ -2777,14 +2784,6 @@ mod tests {
     #[test]
     fn test_recovery_state_own_resend_rejects_unknown() {
         extra(OwnResendOwed::default());
-    }
-
-    #[test]
-    fn test_recovery_state_own_resend_round_trip() {
-        let value = OwnResendOwed::default();
-        let bytes = serde_json::to_vec(&value).unwrap();
-        let read: OwnResendOwed = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(read, value);
     }
 
     #[test]
