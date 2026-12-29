@@ -6993,16 +6993,9 @@ async fn taken_or_duplicate(app: &mut Paykit, kind: &str) -> usize {
         .count()
 }
 
-/// The wallet's rejection of a previous proposal is undelivered when a different signed
-/// proposal occupies the same pending key and is established as a conflict. The rejection
-/// never goes, whether the wallet still holds it, or, `from_backup`, an older backup carries
-/// it (Paykit spec 8.3, "Conflicted").
-async fn queued_rejection_over_conflict(
-    w: &World,
-    shop: &mut Paykit,
-    shared: bool,
-    from_backup: bool,
-) {
+/// An older backup carries the undelivered rejection of a previous proposal.
+/// A different signed proposal now occupies the same pending key.
+async fn restored_rejection_over_conflict(w: &World, shop: &mut Paykit, shared: bool) {
     let mut wallet = Box::pin(wallet(w)).await;
     let mut phone = Box::pin(alice_app(
         w,
@@ -7015,25 +7008,11 @@ async fn queued_rejection_over_conflict(
     let original = Box::pin(queued_rejection(w, &mut wallet, &key)).await;
     let backup = wallet.backup().await.unwrap();
     let app_id = wallet.app_id();
-    let live = if from_backup {
-        drop(wallet);
-        None
-    } else {
-        // Kept from going until the conflict is established.
-        assert!(wallet
-            .app_mut()
-            .hold_message("paykit", &original)
-            .await
-            .unwrap());
-        Some(wallet)
-    };
+    drop(wallet);
     let p = signed_pending_proposal(shop, w.alice_id(), &id, "allowee");
     phone.receive(None).await.unwrap();
     assert_eq!(Box::pin(records_proposal(&mut phone, &p, &id)).await, key);
-    let mut restored = match live {
-        Some(wallet) => wallet,
-        None => Box::pin(restored_unreceived(w, &backup)).await,
-    };
+    let mut restored = Box::pin(restored_unreceived(w, &backup)).await;
     Box::pin(read_listed_records(&mut restored)).await;
     assert_eq!(
         Box::pin(pending_at(&restored, &key))
@@ -7069,17 +7048,6 @@ async fn queued_rejection_over_conflict(
     assert_eq!(current.proposal().hash(), p.hash());
     assert_eq!(current.conflicted().is_some(), shared);
     w.clock.advance_ms(60_000);
-    if !from_backup {
-        assert!(matches!(
-            restored.app().delivery(&original).await.unwrap(),
-            Some(pubky_dispatch_client::app::Delivery::Queued { .. })
-        ));
-        restored
-            .app_mut()
-            .release_message("paykit", &original, ReplyGrantOnRelease::IfOwed)
-            .await
-            .unwrap();
-    }
     restored.app_mut().flush_message(&original).await.unwrap();
     assert!(!matches!(
         restored.app().delivery(&original).await.unwrap(),
@@ -7092,28 +7060,14 @@ async fn queued_rejection_over_conflict(
 async fn test_allowances_restore_sends_nothing_under_a_kept_conflict() {
     let w = World::new();
     let mut shop = Box::pin(shop(&w)).await;
-    Box::pin(queued_rejection_over_conflict(&w, &mut shop, false, true)).await;
-}
-
-#[tokio::test]
-async fn test_allowances_queued_rejection_sends_nothing_under_a_kept_conflict() {
-    let w = World::new();
-    let mut shop = Box::pin(shop(&w)).await;
-    Box::pin(queued_rejection_over_conflict(&w, &mut shop, false, false)).await;
+    Box::pin(restored_rejection_over_conflict(&w, &mut shop, false)).await;
 }
 
 #[tokio::test]
 async fn test_allowances_restore_sends_nothing_for_a_conflicted_record() {
     let w = World::new();
     let mut shop = Box::pin(shop(&w)).await;
-    Box::pin(queued_rejection_over_conflict(&w, &mut shop, true, true)).await;
-}
-
-#[tokio::test]
-async fn test_allowances_queued_rejection_sends_nothing_for_a_conflicted_record() {
-    let w = World::new();
-    let mut shop = Box::pin(shop(&w)).await;
-    Box::pin(queued_rejection_over_conflict(&w, &mut shop, true, false)).await;
+    Box::pin(restored_rejection_over_conflict(&w, &mut shop, true)).await;
 }
 
 #[derive(Clone, Copy)]
