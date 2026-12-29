@@ -408,6 +408,8 @@ async fn reads_what_it_holds(wallet: &NativeWallet, peer: [u8; 32]) {
         payment_outcomes(),
         requests(),
         recurring_requests(),
+        request_lists(),
+        payment(paykit_lib::AttemptId::from_bytes([7; 16]).to_text()),
         payee_activity(),
         message_delivery("unknown".into()),
         message_delivery_after_try("unknown".into()),

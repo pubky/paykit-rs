@@ -195,7 +195,10 @@ listed, call `request` with its reference instead of listing them all: it answer
 the same entry, and for a one-time request without reading the wallet's other
 request records. In the wallet bindings, `request` reads a one-time request and
 `recurring_request` a recurring one, and each fails with `not_found` for the
-other kind. Call `pay_request` with
+other kind. A bindings wallet that wants both lists calls `request_lists`,
+which reads the records once instead of twice. Nor does it need to
+read all payments again for one of them, such as the one an outcome names:
+`payment` reads it by its attempt ID. Call `pay_request` with
 that request's opaque reference only after the user chooses to pay it.
 A cancellation that arrives during `pay_request` doesn't stop a payment already
 under way, so finish any slow work first and call `receive` just before paying

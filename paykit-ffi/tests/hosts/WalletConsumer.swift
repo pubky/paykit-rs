@@ -288,6 +288,12 @@ private func recoverReceipt(_ issuer: String) async throws -> RequestId {
     let journal = try await reopened.payments()
     precondition(journal.count == 1 && journal[0].receipt?.messageId == receipts.first?.messageId)
     let entry = journal[0]
+    let one = try await reopened.payment(attemptId: entry.attemptId)
+    precondition(one?.attemptId == entry.attemptId)
+    let lists = try await reopened.requestLists()
+    let oneTime = try await reopened.requests().entries
+    let recurring = try await reopened.recurringRequests().entries
+    precondition(lists.oneTime.entries.count == oneTime.count && lists.recurring.entries.count == recurring.count)
     let periodUsage = AllowancePeriodUsage(amount: entry.amount.value, count: 1)
     let selection = try method.selectEndpoints(candidates: [
         EndpointCandidate(id: 6, identifier: "btc-onchain", payload: "address", source: .privatePaymentList, paidFor: .request),

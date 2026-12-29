@@ -18,6 +18,14 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   of 400. Every other call, such as a payment or a `receive`, goes between two of them,
   and a Dispatch that doesn't answer is waited for once.
 
+### Wallet bindings
+
+- `request_lists` (`requestLists` in Kotlin and Swift) answers both lists,
+  `requests` and `recurring_requests`, from one read. A wallet that asked for one
+  after the other read every request record twice.
+- `payment` reads one payment by its attempt, as `payments` shows it, without
+  reading the others.
+
 ## [0.2.0-rc16] - 2026-12-29
 
 Sixteenth published build of Paykit v0.2, for integration work. It is not the launch build.
