@@ -7,6 +7,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+### Payments
+
+- The last checks before a payment are read from Dispatch at the same time, no
+  longer one after the other. An automatic payment under an Allowance waits for
+  up to four round trips less, a Billing Period paid by hand for one less.
+
+### Stores and Dispatch
+
+- Dispatch is pinned to `94dbb698b533f19361ba771d9d11f34f6df4b794`, and
+  `pubky-swap` moves with it. The stores keep their versions, and the service
+  needs no update.
+
 ### Wallet bindings
 
 - `request_lists` (`requestLists` in Kotlin and Swift) answers both lists,
