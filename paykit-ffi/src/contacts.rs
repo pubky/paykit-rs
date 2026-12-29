@@ -54,9 +54,9 @@ pub struct PeerAnswer {
     ///
     /// `OutcomeUnknown`, `Storage`, `Recovery` and `Closed` can mean that it was applied: its
     /// answer is missing, or the wallet stopped before it could tell. With any other error it
-    /// wasn't. Whether the user keeps the contact is certain after the next `receive`
-    /// ([`NativeWallet::kept_peer`]), since a batch kept without an answer can still be refused.
-    /// Calling again for the same contacts is always safe.
+    /// wasn't. After a whole `receive` (neither `more` nor `stopped`) that reports no
+    /// `KeptBatchesWaiting`, ask [`NativeWallet::kept_peer`] what to show, and again after the next
+    /// one while it says `Unknown`. Call again for the contacts whose change the user still wants.
     pub error: Option<WalletError>,
 }
 
@@ -315,11 +315,14 @@ impl NativeWallet {
     /// whole call, as `scope_missing` does, fails it. When the wallet can't go on after some are
     /// done, as when it is closed, each of the others has that error. An addition the Dispatch
     /// didn't answer is an error too: it may have been applied, and otherwise goes again by itself.
+    /// One that may have reached the Dispatch is dropped about 30 days after its first send
+    /// (`KeptBatchDropped`).
     ///
-    /// Each request is a turn of its own, so every other call, such as a payment or a `receive`,
-    /// waits for the one under way and goes before the rest. A cancelled Kotlin coroutine leaves
-    /// undone what the request under way doesn't hold. A cancelled Swift task doesn't stop the
-    /// call: the rest goes on, until the wallet is closed.
+    /// Each request is a turn of its own: another call, such as a payment or a `receive`, waits
+    /// behind at most one turn each time it queues for the wallet. The first turn may send one
+    /// earlier batch again before its own. A cancelled Kotlin coroutine leaves undone what the turn
+    /// under way doesn't hold. A cancelled Swift task doesn't stop the call: the rest goes on,
+    /// until the wallet is closed.
     pub async fn keep_peers(&self, peers: Vec<Vec<u8>>) -> Result<Vec<PeerAnswer>, WalletError> {
         self.for_peers(peers, PeersCall::keep).await
     }

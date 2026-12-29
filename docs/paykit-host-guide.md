@@ -1649,16 +1649,11 @@ When the user adds a contact, call `keepPeer` (`Paykit::keep_peer`). If the cont
 
 To add several contacts, such as after an import, call `keepPeers` once with all of them. The wallet writes up to eight in one request, so 200 contacts take 25 requests. `removePeers` takes contacts back in the same way, four in a request: it does what `removeKeptPeer` and `removeReply` do together, and a blocked contact stays blocked. Both return an answer for each contact, in the order given. A Rust host makes one `PeersCall` and calls `Paykit::peers_turn` until it is done.
 
-A contact without an `error` is done. One with an `error` keeps no other from it, and its error tells whether it may be done all the same:
+A contact without an `error` is done. One with an `error` keeps no other from it, and its error tells whether it may be done all the same. With `OutcomeUnknown`, `Storage`, `Recovery` or `Closed` it may have been added or removed: the answer is missing, or the wallet stopped before it could tell. With any other error it wasn't.
 
-| Error of a contact | Was it added or removed? |
-|---|---|
-| `OutcomeUnknown`, `Storage`, `Recovery`, `Closed` | It may have been: the answer is missing, or the wallet stopped before it could tell. |
-| Any other | No. |
+After either, call again with those contacts whose change the user still wants. After a whole `receive` (neither `more` nor `stopped`) that reports no `KeptBatchesWaiting`, ask `keptPeer` what to show, and again after the next one while it says `Unknown`. `Blocked` doesn't tell whether the contact is kept as well. If the error names a `keptBatch`, the wallet sends the change again by itself. If the Dispatch applied it already, it isn't applied a second time. One that may have reached the Dispatch is dropped about 30 days after its first send, which the wallet reports as `KeptBatchDropped`. The Dispatch can still refuse it then, such as for a full limit of contacts. The host hears that as `BatchRefused` with that `batch_id`, and it holds for all the contacts of that request, also for those there was room for: call again with the ones whose error named it.
 
-After either, call again with the same contacts: nothing is repeated wrongly. The next `receive` settles what the wallet shows for them. If the error names a `keptBatch`, the change goes by itself, unless the Dispatch applied it already. The Dispatch can still refuse it then, such as for a full limit of contacts. The host hears that as `BatchRefused` with that `batch_id`, and it holds for all the contacts of that request, also for those there was room for: call again with the ones whose error named it.
-
-The wallet's other calls, such as a payment or a `receive`, go between two of the requests, so they wait for one of them at most. If the wallet is closed meanwhile, those already added or removed keep their answers, and each of the others has the error `Closed`. Cancelling the call stops it only in Kotlin, after the request under way; a cancelled Swift task doesn't, and the rest goes on until the wallet is closed.
+Each request is a turn of its own in the wallet. Another call, such as a payment or a `receive`, waits behind at most one turn each time it queues for the wallet. The first turn may send one earlier batch again before its own. If the wallet is closed meanwhile, those already added or removed keep their answers, and each of the others has the error `Closed`. Cancelling the call stops it only in Kotlin, after the turn under way; a cancelled Swift task doesn't, and the rest goes on until the wallet is closed.
 
 To learn whether the user still keeps somebody as a contact, ask `keptPeer` (`Paykit::kept_peer`). It reads this device's copy of the lists and asks no service, so a contact that another of the user's devices removed counts as removed from the `receive` that reads it. `admits` doesn't tell this: it can stay `true` after `removeKeptPeer`, since a message to the contact lets it answer.
 

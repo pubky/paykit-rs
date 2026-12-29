@@ -33,7 +33,7 @@ pub struct PeerAnswer {
     /// What the same call for this contact alone would answer: `Ok` once it is done, else why it
     /// isn't known to be. An error that names a kept batch ([`crate::PaykitError::kept_batch`]),
     /// a failure of the store and an alarm can mean that it was applied. With any other it wasn't.
-    /// Calling again for the same contacts is always safe.
+    /// Call again for the contacts whose change the user still wants.
     pub answer: Result<()>,
 }
 
@@ -143,7 +143,8 @@ impl Paykit {
     /// Make the next turn of `call`: one batch, in one request, with up to eight contacts to add
     /// or up to four to remove (Dispatch wire 6.4), so 200 contacts take 25 requests or 50. Call
     /// it again until `call` is done, and let whatever else waits for the app go first each
-    /// time: so a payment and a read wait for one request, and not for a whole import.
+    /// time: so a payment and a read wait for one turn, and not for a whole import. A turn may
+    /// send one earlier batch again before its own.
     ///
     /// ```
     /// # use paykit_sdk::{Paykit, PeerAnswer, PeersCall};

@@ -247,7 +247,7 @@ type SeenRecords = HashMap<([u8; 32], [u8; 16]), (u64, [u8; 32])>;
 /// A host that stops waiting (a cancelled coroutine, a dropped future) stops only its wait:
 /// the call runs to its end, and its effect is in the store for the next read. Only a call
 /// that still waits for a payee's servers, before it wrote anything, ends there, and one for
-/// many contacts ([`NativeWallet::keep_peers`]) ends after the request under way.
+/// many contacts ([`NativeWallet::keep_peers`]) ends after the turn under way.
 ///
 /// A payment doesn't hold up the other calls while the host's `pay` runs: once one waits, the
 /// wallet goes on, and the payment's own call waits for `pay` beside it.
