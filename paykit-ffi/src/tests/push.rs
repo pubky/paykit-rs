@@ -7,7 +7,7 @@ use super::{
     wallet::{enrolled_payer, run},
 };
 use crate::{
-    ApnsEnv, DeliveryEvent, NativeWallet, PushPlatform, WalletEventData, WalletHost,
+    ApnsEnv, DeliveryEvent, NativeWallet, PushPlatform, WalletError, WalletEventData, WalletHost,
     WalletPushRelay,
 };
 use pubky_dispatch_client::app::MAX_DEVICE_TOKEN_BYTES;
@@ -580,173 +580,97 @@ fn test_push_relay_refusal_keeps_the_refused_setting_on_postgresql() {
     run(Backend::Service, relay_refusal_keeps_setting);
 }
 
-/// After a restore, a push registration makes the restore's first read before it writes
-/// (Dispatch spec 12.4), and is refused while that read can't be made.
-async fn registration_after_restore(world: &World) -> TestResult {
-    let root = tempfile::tempdir()?;
-    let fresh = tempfile::tempdir()?;
-    let (restored, scripted) =
-        Box::pin(restored_pushing_wallet(world, root.path(), fresh.path())).await?;
-
-    // While the first read can't be made, the call fails as that read does, and nothing is
-    // registered.
-    scripted.feed_down.store(true, Ordering::SeqCst);
-    scripted.forget_sent();
-    let error = restored
-        .clone()
-        .register_push(relay(), RELAY_URL.into(), "device-token".into())
-        .await
-        .err()
-        .ok_or("a registration before the first read")?;
-    let (case, failure) = categorized(error).ok_or("expected a categorized failure")?;
-    // The read's own failure, which may pass.
-    assert_eq!(
-        (case, failure.code().as_str()),
-        ("retry_later", "transport")
-    );
-    assert!(scripted.first_sent("GET", "/feed").is_some());
-    assert_eq!(scripted.first_sent("PUT", "/push"), None);
-    assert_eq!(scripted.calls(), 0);
-
-    // Once it can, the first read comes before the service starts the registration.
-    scripted.feed_down.store(false, Ordering::SeqCst);
-    scripted.forget_sent();
-    let registered = restored
-        .clone()
-        .register_push(relay(), RELAY_URL.into(), "device-token".into())
-        .await?;
-    assert_eq!(registered.handles, 1);
-    let read = scripted.first_sent("GET", "/feed").ok_or("no first read")?;
-    let start = scripted
-        .first_sent("PUT", "/push")
-        .ok_or("no registration")?;
-    assert!(read < start, "the first read comes first");
-    assert!(restored.restore_state().await?.cursor.is_some());
-    restored.shutdown().await?;
-    Ok(())
-}
-
-/// A push call other than registering.
+/// Each push call.
 #[derive(Clone, Copy, Debug)]
-enum PushCall {
+enum Call {
+    Register,
     Reregister,
     Rotate,
     Unregister,
 }
 
-impl PushCall {
-    async fn make(self, wallet: &Arc<NativeWallet>) -> Result<(), crate::WalletError> {
-        match self {
-            Self::Reregister => {
-                let registration = wallet.clone().reregister_push(relay()).await?;
-                assert!(registration.is_none(), "a push setting after a restore");
-                Ok(())
+impl Call {
+    const ALL: [Self; 4] = [
+        Self::Register,
+        Self::Reregister,
+        Self::Rotate,
+        Self::Unregister,
+    ];
+
+    /// Make the call. How many handles the registration it answers has.
+    async fn make(self, wallet: &Arc<NativeWallet>) -> Result<Option<u64>, WalletError> {
+        let wallet = wallet.clone();
+        let registration = match self {
+            Self::Register => {
+                let made = wallet.register_push(relay(), RELAY_URL.into(), "device-token".into());
+                Some(made.await?)
             }
-            Self::Rotate => wallet.clone().rotate_push_key(relay()).await.map(drop),
-            Self::Unregister => wallet.clone().unregister_push().await,
-        }
+            Self::Reregister => wallet.reregister_push(relay()).await?,
+            Self::Rotate => Some(wallet.rotate_push_key(relay()).await?),
+            Self::Unregister => {
+                wallet.unregister_push().await?;
+                None
+            }
+        };
+        Ok(registration.map(|registration| registration.handles))
     }
 }
 
-/// After a restore, `call` makes the restore's first read before anything else, as
-/// registering does (Dispatch spec 12.4): while the read can't be made, it fails as the read
-/// does and sends nothing for push. A restore keeps no push setting, on a new device or in
-/// place, so once the read is made the call answers as for an app with no push setting and
-/// sends nothing for push either: the order of the read and a push request is observed by
-/// `registration_after_restore`.
-async fn push_call_after_restore(world: &World, call: PushCall) -> TestResult {
+/// After a restore, `call` makes the restore's first read before it writes to the service
+/// (Dispatch spec 12.4). While that read can't be made, it fails as the read does and changes
+/// nothing at the relay or the service.
+async fn push_call_after_restore(world: &World, call: Call) -> TestResult {
     let root = tempfile::tempdir()?;
     let fresh = tempfile::tempdir()?;
     let (restored, scripted) =
         Box::pin(restored_pushing_wallet(world, root.path(), fresh.path())).await?;
 
-    // While the first read can't be made, the call fails as that read does.
     scripted.feed_down.store(true, Ordering::SeqCst);
     scripted.forget_sent();
-    let error = call
-        .make(&restored)
-        .await
-        .err()
-        .ok_or(format!("{call:?} before the first read"))?;
-    let (case, failure) = categorized(error).ok_or("expected a categorized failure")?;
-    assert_eq!(
-        (case, failure.code().as_str()),
-        ("retry_later", "transport"),
-        "{call:?}"
-    );
+    refused(call.make(&restored).await, "retry_later", "transport")?;
     assert!(scripted.first_sent("GET", "/feed").is_some(), "{call:?}");
     assert_eq!(scripted.first_sent("PUT", "/push"), None, "{call:?}");
     assert_eq!(scripted.calls(), 0, "{call:?}");
     assert!(restored.restore_state().await?.cursor.is_none(), "{call:?}");
 
-    // Once it can, the call makes it, then answers as for an app with no push setting.
     scripted.feed_down.store(false, Ordering::SeqCst);
     scripted.forget_sent();
     let answer = call.make(&restored).await;
-    match call {
-        // Without a registration at the current service, as `rotate_push_key` says.
-        PushCall::Rotate => {
-            let error = answer.err().ok_or("a rotation with no registration")?;
-            let (case, failure) = categorized(error).ok_or("expected a categorized failure")?;
-            assert_eq!(
-                (case, failure.code().as_str()),
-                ("not_sent", "push_not_registered")
-            );
-        }
-        PushCall::Reregister | PushCall::Unregister => answer?,
-    }
-    assert!(scripted.first_sent("GET", "/feed").is_some(), "{call:?}");
+    let read = scripted.first_sent("GET", "/feed");
+    assert!(read.is_some(), "{call:?}");
     assert!(restored.restore_state().await?.cursor.is_some(), "{call:?}");
-    assert_eq!(scripted.first_sent("PUT", "/push"), None, "{call:?}");
-    assert_eq!(scripted.calls(), 0, "{call:?}");
+    let written = scripted.first_sent("PUT", "/push");
+    if let Call::Register = call {
+        assert_eq!(answer?, Some(1));
+        assert!(read < written, "the first read comes first");
+    } else {
+        // A restore keeps no push setting: the call answers as for an app without one.
+        match call {
+            Call::Rotate => refused(answer, "not_sent", "push_not_registered")?,
+            _ => assert_eq!(answer?, None, "{call:?}"),
+        }
+        assert_eq!(written, None, "{call:?}");
+        assert_eq!(scripted.calls(), 0, "{call:?}");
+    }
     restored.shutdown().await?;
     Ok(())
 }
 
 #[test]
-fn test_push_reregister_reads_first_after_a_restore_on_scripted() {
-    run(Backend::Scripted, async |world| {
-        push_call_after_restore(world, PushCall::Reregister).await
-    });
+fn test_push_calls_read_first_after_a_restore_on_scripted() {
+    for call in Call::ALL {
+        run(Backend::Scripted, async move |world| {
+            push_call_after_restore(world, call).await
+        });
+    }
 }
 #[test]
-fn test_push_reregister_reads_first_after_a_restore_on_postgresql() {
-    run(Backend::Service, async |world| {
-        push_call_after_restore(world, PushCall::Reregister).await
-    });
-}
-#[test]
-fn test_push_rotate_reads_first_after_a_restore_on_scripted() {
-    run(Backend::Scripted, async |world| {
-        push_call_after_restore(world, PushCall::Rotate).await
-    });
-}
-#[test]
-fn test_push_rotate_reads_first_after_a_restore_on_postgresql() {
-    run(Backend::Service, async |world| {
-        push_call_after_restore(world, PushCall::Rotate).await
-    });
-}
-#[test]
-fn test_push_unregister_reads_first_after_a_restore_on_scripted() {
-    run(Backend::Scripted, async |world| {
-        push_call_after_restore(world, PushCall::Unregister).await
-    });
-}
-#[test]
-fn test_push_unregister_reads_first_after_a_restore_on_postgresql() {
-    run(Backend::Service, async |world| {
-        push_call_after_restore(world, PushCall::Unregister).await
-    });
-}
-
-#[test]
-fn test_push_register_reads_first_after_a_restore_on_scripted() {
-    run(Backend::Scripted, registration_after_restore);
-}
-#[test]
-fn test_push_register_reads_first_after_a_restore_on_postgresql() {
-    run(Backend::Service, registration_after_restore);
+fn test_push_calls_read_first_after_a_restore_on_postgresql() {
+    for call in Call::ALL {
+        run(Backend::Service, async move |world| {
+            push_call_after_restore(world, call).await
+        });
+    }
 }
 
 async fn relay_unavailable(world: &World) -> TestResult {
