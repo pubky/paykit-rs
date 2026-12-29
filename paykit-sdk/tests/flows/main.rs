@@ -53,6 +53,7 @@ mod lists_waiting;
 mod local_state;
 mod local_version;
 mod many_contacts;
+mod many_lists;
 mod message_size;
 mod method_facts;
 mod mixed_protocols;

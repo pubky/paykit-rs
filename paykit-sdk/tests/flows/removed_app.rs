@@ -7,8 +7,8 @@ use crate::common::{draft, request_from, store, World, ALICE_ORIGIN};
 use crate::sends::{asked, nobody};
 use paykit_sdk::rail::{Behaviour, Rail};
 use paykit_sdk::{
-    AppScopes, MessageDelivery, PayOptions, Paykit, PaykitConfig, PaykitError, PeersCall, Refusal,
-    RequestRef, RequestStatus,
+    AppScopes, ListsCall, MessageDelivery, PayOptions, Paykit, PaykitConfig, PaykitError,
+    PeersCall, Refusal, RequestRef, RequestStatus,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
@@ -876,5 +876,23 @@ async fn test_removed_app_is_told_for_each_of_many_contacts() {
         assert_removed(one.answer);
     }
     assert_eq!(asked(&w, from, "/ops"), 2);
+    assert!(wallet.app_removed());
+}
+
+/// The same for the lists of many counterparties.
+#[tokio::test]
+async fn test_removed_app_is_told_for_each_of_many_lists() {
+    let w = World::new();
+    let mut wallet = wallet_on(&w, "wallet", store()).await;
+    let share = |n| crate::list_delivery::share(nobody(&w, &format!("{n}")), &format!("lno1{n}"));
+    let mut call = ListsCall::new((0..12).map(share));
+    let made = wallet.lists_turn(&mut call).await.unwrap();
+    assert!(made.iter().all(|one| one.answer.is_ok()));
+    remove(&w, wallet.app_id());
+    let refused = wallet.lists_turn(&mut call).await.unwrap();
+    assert_eq!((made.len(), refused.len(), call.is_done()), (8, 4, true));
+    for one in refused {
+        assert_removed(one.answer);
+    }
     assert!(wallet.app_removed());
 }
