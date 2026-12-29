@@ -16,7 +16,7 @@ use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::Fault;
 
 use crate::certificate::{list, renew};
-use crate::common::{draft, request_from, store, World, ALICE_ORIGIN};
+use crate::common::{draft, received_request, request_from, store, World, ALICE_ORIGIN};
 use crate::restore_hold::{backed_up_with_requests, restore_verdict};
 
 /// `backup` restored for alice over `storage`, with no read yet.
@@ -460,10 +460,7 @@ async fn test_finish_reconcile_lists_an_open_payment_as_doubtful_until_it_ends()
 async fn lists_an_open_payment(journaled: bool, lookup: Lookup) {
     let case = format!("journaled {journaled}, {lookup:?}");
     let w = LeftOpen::of(journaled, true).world();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let before = wallet.backup().await.unwrap();
     w.rail.next(Behaviour::Hang);
     let open = wallet.pay_request(&request, PayOptions::default()).await;
@@ -654,11 +651,7 @@ async fn test_finish_reconcile_running_payment_after_the_backup_ends_at_a_later_
     // its request (Paykit spec 7.2, 7.3).
     for paid in [true, false] {
         let w = LeftOpen::of(false, true).world();
-        let mut wallet = w.wallet("wallet").await;
-        let mut shop = w.shop().await;
-        let now = w.clock.now_ms();
-        let request = request_from(&mut shop, w.alice_id(), draft("1", now)).await;
-        wallet.receive(None).await.unwrap();
+        let (mut wallet, mut shop, request) = received_request(&w, "1").await;
         let backup = wallet.backup().await.unwrap();
         w.rail.next(Behaviour::Hang);
         let open = wallet.pay_request(&request, PayOptions::default()).await;
@@ -861,10 +854,7 @@ async fn test_finish_reconcile_payment_with_no_answer_and_no_destination_stays_i
 
 async fn unresolved_payment_stays_held(case: LeftOpen, resolution: Resolution) {
     let w = case.world();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let before = wallet.backup().await.unwrap();
     w.rail.next(Behaviour::Hang);
     let paid = wallet.pay_request(&request, PayOptions::default()).await;
@@ -964,10 +954,7 @@ async fn test_finish_reconcile_restored_attempt_no_claim_lists_ends_and_stays_he
     // reads "may be paid", and a payment by hand goes only over that doubt (Paykit spec 7.2,
     // 8.4).
     let w = LeftOpen::of(true, false).world();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     w.alice.dispatch().fail_next(Fault::Unanswered {
         path: "/ops".into(),
         after: 0,

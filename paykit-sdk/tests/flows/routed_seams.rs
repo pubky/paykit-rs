@@ -24,7 +24,8 @@ use pubky_dispatch_client::clock::Clock;
 use serde_json::{json, Map, Value};
 
 use crate::common::{
-    btc, draft, endpoint, list_version, request_from, single_use_payload, World, HOUR_MS,
+    btc, draft, endpoint, list_version, received_request, request_from, single_use_payload, World,
+    HOUR_MS,
 };
 use crate::request_destination::list_with;
 
@@ -85,10 +86,7 @@ async fn setup_allowance(
 #[tokio::test]
 async fn test_orphan_after_override_writes_custom_horizon_on_claim() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("0.01", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "0.01").await;
 
     // Multi-day horizon (7 days, e.g. reverse swap / VHTLC) above the rail's default floor.
     let custom_orphan_s = 7 * 86_400;
@@ -125,10 +123,7 @@ async fn test_orphan_after_override_writes_custom_horizon_on_claim() {
 #[tokio::test]
 async fn test_orphan_after_override_below_rail_floor_is_refused() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("0.01", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "0.01").await;
 
     let floor = orphan_floor_s(&w.rail.declaration());
     let err = wallet
@@ -150,10 +145,7 @@ async fn test_orphan_after_override_below_rail_floor_is_refused() {
 #[tokio::test]
 async fn test_staged_commit_proceed_verifies_attempt_before_commit_and_funds() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("0.02", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "0.02").await;
 
     let custom_orphan_s = 3 * 86_400;
     let seen: Arc<Mutex<Option<StagedAttempt>>> = Arc::new(Mutex::new(None));
@@ -199,10 +191,7 @@ async fn test_staged_commit_proceed_verifies_attempt_before_commit_and_funds() {
 #[tokio::test]
 async fn test_staged_commit_refused_fails_attempt_without_releasing_acceptance() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("0.03", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "0.03").await;
 
     let outcome = wallet
         .pay_request_staged(&request, PayOptions::default(), |_staged| async {
@@ -244,10 +233,7 @@ async fn test_staged_commit_refused_fails_attempt_without_releasing_acceptance()
 #[tokio::test]
 async fn test_staged_commit_pending_holds_open_across_resume_then_fails_cleanly() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("0.04", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "0.04").await;
 
     let outcome = wallet
         .pay_request_staged(&request, PayOptions::default(), |_staged| async {
@@ -340,10 +326,7 @@ async fn test_staged_commit_pending_holds_open_across_resume_then_fails_cleanly(
 #[tokio::test]
 async fn test_staged_commit_pending_then_fund_staged_attempt_completes_payment() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("0.05", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "0.05").await;
 
     let outcome = wallet
         .pay_request_staged(
@@ -622,10 +605,7 @@ async fn test_repeat_of_a_payment_to_a_list_withdrawn_since_not_made() {
 #[tokio::test]
 async fn test_fund_staged_attempt_past_orphan_window_fails_without_paying() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("0.05", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "0.05").await;
 
     let floor = orphan_floor_s(&w.rail.declaration());
     let outcome = wallet
@@ -1936,10 +1916,7 @@ async fn test_handoff_window_agreement_after_the_allowance_renews_the_view() {
     // The agreement comes after the allowance since the `attempt`: the wait ends on a view
     // renewed after it, so the handoff goes.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("0.14", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "0.14").await;
     let clock = Arc::clone(&w.clock);
     let outcome = wallet
         .pay_request_staged(
@@ -1998,10 +1975,7 @@ async fn test_handoff_window_unknown_waiting_attempt_written_failed_on_its_claim
     // Another own app resolved the orphaned waiting attempt `unknown`: its owner, which
     // never handed it off, reports it `failed` on the claim.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("0.16", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "0.16").await;
     let floor = orphan_floor_s(&w.rail.declaration());
     let PayOutcome::Pending { attempt_id, .. } = wallet
         .pay_request_staged(
@@ -2127,10 +2101,7 @@ async fn test_handoff_window_earlier_attempt_found_paid_ends_the_waiting_retry()
     // the obligation is paid, and the retry is written `failed` without a call (Paykit spec
     // 7.1, No new attempt once paid).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("0.17", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "0.17").await;
     w.rail.next(paykit_sdk::rail::Behaviour::Fail);
     let PayOutcome::Failed {
         attempt_id: first, ..
@@ -2521,10 +2492,7 @@ async fn test_handoff_window_resume_asks_the_method_once_about_an_earlier_failur
     // A failed attempt beside its waiting retry: the resume asks the method about it once
     // (Paykit spec 7.2).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("0.24", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "0.24").await;
     w.rail.next(paykit_sdk::rail::Behaviour::Fail);
     let first = wallet
         .pay_request(&request, PayOptions::default())
@@ -2933,10 +2901,7 @@ async fn test_staged_calls_answer_resolved_after_the_commit_stage_refused() {
     // being written (Paykit spec 7.2).
     for refuse_the_failed in [false, true] {
         let w = World::new();
-        let mut wallet = w.wallet("wallet").await;
-        let mut shop = w.shop().await;
-        let request = request_from(&mut shop, w.alice_id(), draft("0.33", w.clock.now_ms())).await;
-        wallet.receive(None).await.unwrap();
+        let (mut wallet, _shop, request) = received_request(&w, "0.33").await;
         let outcome = wallet
             .pay_request_staged(&request, PayOptions::default(), |_staged| {
                 if refuse_the_failed {

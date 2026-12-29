@@ -20,6 +20,7 @@ use pubky_dispatch_core::scopes::Permission;
 use serde_json::json;
 
 use crate::common::{draft, store, FinishRestore, World};
+use crate::paid_after_failure::orphan;
 use crate::sends::finish;
 
 /// `paykit_pay` without one Dispatch permission its scopes need: the Dispatch takes such a
@@ -4472,17 +4473,7 @@ async fn restored_unknown_held_without_pay(history_paid: bool) {
     };
     let backup = wallet.backup().await.unwrap();
     let obligation = wallet.payments().await.unwrap()[0].obligation;
-    let orphan_after_s = wallet
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .unwrap()
-        .view
-        .attempt(&attempt_id.to_bytes())
-        .unwrap()
-        .orphan_after;
-    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    orphan(&w, &mut wallet, &obligation, attempt_id).await;
     wallet
         .resolve_attempt(
             &obligation,

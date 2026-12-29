@@ -15,7 +15,7 @@ use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::http::ErrorCode;
 use serde_json::json;
 
-use crate::common::{btc, draft, endpoint, list_version, request_from, World};
+use crate::common::{btc, draft, endpoint, list_version, received_request, request_from, World};
 
 fn metadata() -> serde_json::Map<String, serde_json::Value> {
     json!({ "order": "o-7", "note": "thanks" })
@@ -191,10 +191,7 @@ async fn test_receipts_one_time_credit_is_shown_once_the_payee_holds_the_signed_
 #[tokio::test]
 async fn test_receipts_carry_metadata_and_are_listed_by_payee_request_and_period() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     let outcome = wallet
         .pay_request(&request, PayOptions::default())
         .await
@@ -253,10 +250,7 @@ async fn test_receipts_carry_metadata_and_are_listed_by_payee_request_and_period
 #[tokio::test]
 async fn test_receipts_of_a_request_carry_no_payment_reference() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     wallet
         .pay_request(&request, PayOptions::default())
         .await

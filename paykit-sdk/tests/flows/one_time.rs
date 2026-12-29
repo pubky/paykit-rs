@@ -9,7 +9,8 @@ use paykit_sdk::{
 use pubky_dispatch_client::clock::Clock;
 
 use crate::common::{
-    draft, pay_hanging, request_from, FailingRecordReads, FinishRestore, World, HOUR_MS,
+    draft, pay_hanging, received_request, request_from, FailingRecordReads, FinishRestore, World,
+    HOUR_MS,
 };
 
 #[tokio::test]
@@ -22,10 +23,7 @@ async fn test_one_time_credit_requires_the_requested_endpoint() {
 
     for permitted in [false, true] {
         let w = World::new();
-        let mut wallet = w.wallet("wallet").await;
-        let mut shop = w.shop().await;
-        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-        wallet.receive(None).await.unwrap();
+        let (mut wallet, mut shop, request) = received_request(&w, "1").await;
         let id = endpoint(if permitted {
             "btc-lightning-bolt11"
         } else {
@@ -343,10 +341,7 @@ async fn test_requests_views_carry_who_stopped_and_the_other_sides_reason() {
 async fn test_requests_stop_reason_when_the_payees_cancellation_crosses_a_rejection_or_payment() {
     for paid in [false, true] {
         let w = World::new();
-        let mut wallet = w.wallet("wallet").await;
-        let mut shop = w.shop().await;
-        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-        wallet.receive(None).await.unwrap();
+        let (mut wallet, mut shop, request) = received_request(&w, "1").await;
         let record = shop.payee_activity().await.unwrap()[0].record;
 
         let (payer_status, payee_status) = if paid {
@@ -427,10 +422,7 @@ async fn test_requests_stop_reason_when_a_proof_follows_the_payers_cancellation(
 #[tokio::test]
 async fn test_one_time_payer_rejects_and_the_payee_sees_it() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
 
     wallet
         .reject_request(&request, Some("user_rejected".into()))
@@ -461,10 +453,7 @@ async fn test_one_time_payer_rejects_and_the_payee_sees_it() {
 #[tokio::test]
 async fn test_one_time_payer_cancels_and_the_payee_sees_it() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
 
     wallet.cancel_request(&request, None).await.unwrap();
     assert_eq!(
@@ -481,10 +470,7 @@ async fn test_one_time_payer_cancels_and_the_payee_sees_it() {
 #[tokio::test]
 async fn test_one_time_payee_cancels_and_the_payer_makes_no_attempt() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
 
     let record = shop.payee_activity().await.unwrap()[0].record;
     shop.cancel_sent_request(&record, None).await.unwrap();
@@ -619,10 +605,7 @@ async fn test_one_time_payees_cancellation_crossing_a_failed_payment_shows_cance
 #[tokio::test]
 async fn test_one_time_rejection_refused_while_a_payment_is_in_progress() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
 
     w.rail.next(Behaviour::Hang);
     let outcome = wallet
@@ -702,10 +685,7 @@ async fn test_one_time_request_within_its_expiry_is_paid() {
 #[tokio::test]
 async fn test_one_time_failed_payment_writes_failed_and_may_be_paid_again() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
 
     w.rail.next(Behaviour::Fail);
     let outcome = wallet
@@ -732,10 +712,7 @@ async fn test_one_time_rail_refusal_writes_failed_and_may_be_paid_again() {
     // means definitively not paid"): the attempt is written `failed` and the journal entry
     // finished, so a resume repeats nothing and a replacement payment goes ahead.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
 
     w.rail.next(Behaviour::Refuse);
     let outcome = wallet
@@ -943,10 +920,7 @@ async fn test_one_time_cancellation_kept_applies_to_another_wallets_record() {
 #[tokio::test]
 async fn test_one_time_receipt_naming_another_proof_leaves_the_proof_recordable() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     // This receipt names a different proof. The attempt stays open for the method's report.
     let body = paykit_lib::bodies::PaymentReceipt {
@@ -1617,10 +1591,7 @@ async fn test_one_time_attempt_kept_unsent_stays_recorded_through_a_resume() {
     // goes, the resume finds the attempt open with no payment started and writes `failed`,
     // and the user pays once.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     w.alice.dispatch().fail_next(unreachable_ops());
     let kept = wallet
         .pay_request(&request, PayOptions::default())
@@ -1664,10 +1635,7 @@ async fn test_one_time_attempt_repeat_answered_with_an_unknown_code_is_never_tak
     // and writes `failed`, and the user pays once.
     for status in [403, 409] {
         let w = World::new();
-        let mut wallet = w.wallet("wallet").await;
-        let mut shop = w.shop().await;
-        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-        wallet.receive(None).await.unwrap();
+        let (mut wallet, _shop, request) = received_request(&w, "1").await;
         let unknown_code = || pubky_dispatch_client::testing::Fault::UnknownCode {
             path: "/ops".into(),
             status,
@@ -2766,10 +2734,7 @@ async fn test_one_time_rejection_after_a_failed_payments_acceptance_refused_and_
     // after an acceptance the payer may only cancel (Paykit spec 8.1, "Rejecting and
     // cancelling"), so a rejection is refused and the cancellation goes.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     failed_after_acceptance(&w, &mut wallet, &request).await;
     let refused = wallet.reject_request(&request, None).await.unwrap_err();
     assert!(accepted_refusal(&refused), "{refused:?}");
@@ -2808,10 +2773,7 @@ async fn test_one_time_rejection_after_another_own_apps_acceptance_refused() {
 async fn test_one_time_rejection_of_a_request_not_accepted_sent() {
     // A request with no acceptance is rejected as before; then no payment accepts it.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     wallet.reject_request(&request, None).await.unwrap();
     let refused = wallet
         .pay_request(&request, PayOptions::default())
@@ -2827,10 +2789,7 @@ async fn test_one_time_rejection_while_the_records_are_not_listed_refused_as_not
     // After a `missed` item whose listing fails, the copy may lack the acceptance another
     // app recorded: no response is decided from it.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let now = w.clock.now_ms();
     w.alice.dispatch().push_missed(1, now - 1_000, now);
     let unlisted = || pubky_dispatch_client::testing::Fault::Error {
@@ -2975,10 +2934,7 @@ async fn test_one_time_stop_naming_another_request_refused_as_corrupt() {
     // receive fails rather than place it in the other request's record, and the request
     // isn't shown cancelled by it (Paykit spec 8.1).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let other = [7; 32];
     let value = receive_stop(&w, &mut wallet, other).await;
     let key = stop_key(&w, &wallet, request.request_hash);
@@ -3026,10 +2982,7 @@ async fn test_one_time_no_response_after_the_payers_own_cancellation() {
     // After the payer's cancellation, nothing more goes for the request: no rejection, no
     // second cancellation, no payment (Paykit spec 8.1, one response per request).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     wallet.cancel_request(&request, None).await.unwrap();
     for refused in [
         wallet.reject_request(&request, None).await.unwrap_err(),
@@ -3048,10 +3001,7 @@ async fn test_one_time_no_response_after_the_payers_own_cancellation() {
 #[tokio::test]
 async fn test_one_time_no_response_after_the_payees_cancellation() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     shop_cancels(&mut shop, &request).await;
     wallet.receive(None).await.unwrap();
     for refused in [
@@ -3065,10 +3015,7 @@ async fn test_one_time_no_response_after_the_payees_cancellation() {
 #[tokio::test]
 async fn test_one_time_no_cancellation_after_a_rejection() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     wallet.reject_request(&request, None).await.unwrap();
     let refused = wallet.cancel_request(&request, None).await.unwrap_err();
     assert_eq!(refused.refusal(), Some(&Refusal::Rejected), "{refused:?}");
@@ -4460,10 +4407,7 @@ async fn test_one_time_payment_refused_by_the_records_proof_beside_its_kept_mark
     // with no read in between, is refused by the record's proof before the claim is read,
     // and the mark stays as it was (Paykit spec 7.2, Kept proofs).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let outcome = wallet
         .pay_request(&request, PayOptions::default())
         .await

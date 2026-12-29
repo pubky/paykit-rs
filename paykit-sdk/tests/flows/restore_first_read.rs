@@ -7,7 +7,7 @@ use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::{Fault, Router, ScriptedDispatch};
 use pubky_dispatch_core::http::ErrorCode;
 
-use crate::common::{draft, request_from, store, ScriptedIdentityReads, World};
+use crate::common::{draft, received_request, request_from, store, ScriptedIdentityReads, World};
 
 /// The world's Dispatch services, where alice's refuses every block for good and applies
 /// nothing of it.
@@ -201,10 +201,7 @@ async fn test_restore_first_read_withdraws_the_original_request_after_confirmati
 #[tokio::test]
 async fn test_restore_first_read_retries_a_queued_reply_after_reload() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     w.bob.dispatch().fail_next(Fault::Error {
         path: "/inbox".into(),
         code: ErrorCode::Unavailable,
@@ -392,10 +389,7 @@ async fn test_restore_first_read_preserves_the_implicit_report_through_an_error(
 #[tokio::test]
 async fn test_restore_first_read_does_not_confirm_a_held_request() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     let backup = wallet.backup().await.unwrap();
     request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
@@ -1205,10 +1199,7 @@ async fn test_restore_first_read_goes_on_past_a_renewal_while_a_call_waits() {
     let mut receives = Vec::new();
     for (renewed, published) in [(None, false), (Some(pay()), false), (Some(pay()), true)] {
         let w = World::new();
-        let mut wallet = w.wallet("wallet").await;
-        let mut shop = w.shop().await;
-        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-        wallet.receive(None).await.unwrap();
+        let (mut wallet, mut shop, request) = received_request(&w, "1").await;
         w.bob.dispatch().fail_next(Fault::Error {
             path: "/inbox".into(),
             code: ErrorCode::Unavailable,

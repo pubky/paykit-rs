@@ -10,7 +10,8 @@ use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
 
 use crate::common::{
-    draft, keep_sighting, list_version, pay_hanging, request_from, store, World, HOUR_MS,
+    draft, keep_sighting, list_version, pay_hanging, received_request, request_from, store, World,
+    HOUR_MS,
 };
 
 const DAY_MS: u64 = 24 * HOUR_MS;
@@ -198,10 +199,7 @@ pub(crate) fn idempotent_without_history() -> RailDeclaration {
 #[tokio::test]
 async fn test_recovery_attempt_resolved_failed_may_be_paid_again() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     // The user resolves the attempt as failed: the journal follows, so the request is
     // payable again, here as on the claim.
@@ -249,10 +247,7 @@ async fn test_recovery_attempt_resolved_failed_may_be_paid_again() {
 async fn test_recovery_attempt_resolved_done_never_dispatched_again() {
     let w = World::new();
     w.rail.set_declaration(idempotent_without_history());
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     wallet
@@ -594,10 +589,7 @@ async fn test_recovery_not_paid_once_the_own_app_is_unlisted() {
 #[tokio::test]
 async fn test_recovery_failure_that_completed_after_all_sends_its_proof() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     w.rail.next(Behaviour::Fail);
     let outcome = wallet
         .pay_request(&request, PayOptions::default())
@@ -665,10 +657,7 @@ async fn test_recovery_failure_past_the_history_window_not_asked_again() {
         .with_history_retention_ms(DAY_MS)
         .with_history_survives_restore(true),
     );
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     w.rail.next(Behaviour::Fail);
     let outcome = wallet
         .pay_request(&request, PayOptions::default())
@@ -945,10 +934,7 @@ async fn test_recovery_repeat_of_a_request_cancelled_since_withheld_and_paid_onc
     // written. The method's history then shows the payment made: it ends paid, once, its
     // outcome written and its proof sent once.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     w.rail.set_declaration(idempotent_without_history());
     shop.receive(None).await.unwrap();
@@ -1011,10 +997,7 @@ async fn test_recovery_repeat_withheld_by_a_kept_stop_it_couldnt_place() {
     // As above, but the wallet couldn't place bob's cancellation in the record, at its read
     // or at the resume: the cancellation it keeps withholds the repeat all the same.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     w.rail.set_declaration(idempotent_without_history());
     shop.receive(None).await.unwrap();
@@ -1052,10 +1035,7 @@ async fn in_flight_without_history(
     paykit_sdk::RequestRef,
     paykit_lib::AttemptId,
 ) {
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(w, "1").await;
     let attempt_id = pay_hanging(w, &mut wallet, &request).await;
     w.rail.set_declaration(idempotent_without_history());
     (wallet, request, attempt_id)
@@ -1179,10 +1159,7 @@ async fn failed_over_a_kept_sighting(
     [u8; 32],
 ) {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     let obligation = wallet.payments().await.unwrap()[0].obligation;
     keep_sighting(
