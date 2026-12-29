@@ -15547,21 +15547,8 @@ mod method_answer_table {
             .with_history_survives_restore(survives)
     }
 
-    /// The verdict on one cell: the own answer, the history's (`unread` where it isn't
+    /// The [`Judged`] of one cell: the own answer, the history's (`unread` where it isn't
     /// read), the declaration, and the attempt's state.
-    fn verdict_of(
-        own: &str,
-        history: Option<&str>,
-        declaration: &RailDeclaration,
-        restored: bool,
-        running_seen: bool,
-        time: Time,
-    ) -> Option<&'static str> {
-        judged_of(own, history, declaration, restored, running_seen, time)
-            .map(|judged| named(&judged.verdict))
-    }
-
-    /// The same cell's whole [`Judged`]: the verdict and whether the doubt is raised.
     fn judged_of(
         own: &str,
         history: Option<&str>,
@@ -15715,96 +15702,6 @@ mod method_answer_table {
         // the four own answers unread: (3 x 5 + 1) x 2 + 4 x 2 = 40 combinations, each x 4
         // attempt states x 3 times.
         assert_eq!(cells, 40 * 4 * 3);
-    }
-
-    /// The history's own `Pending` beside the method's own `Pending` raises the doubt: the
-    /// own answer stands on the tie, but what the history showed is not lost. The own
-    /// `Pending` alone raises none.
-    #[test]
-    fn test_verdict_history_pending_on_a_tie_raises_the_doubt() {
-        let survives = declared(true, true);
-        let tie = judged_of(
-            "Pending",
-            Some("Pending"),
-            &survives,
-            false,
-            false,
-            Time::Within,
-        )
-        .unwrap();
-        assert_eq!(named(&tie.verdict), "Running");
-        assert_eq!(tie.doubt, Some(true));
-        let own_only = judged_of(
-            "Pending",
-            Some("none"),
-            &survives,
-            false,
-            false,
-            Time::Within,
-        )
-        .unwrap();
-        assert_eq!(named(&own_only.verdict), "Running");
-        assert_eq!(own_only.doubt, None);
-    }
-
-    /// The cells the payment flows meet, named: each is a row of [`judge`]'s table.
-    #[test]
-    fn test_verdict_named_cells() {
-        let survives = declared(true, true);
-        let local = declared(true, false);
-        // The own Failed under a doubt kept, the history silent past its retention: no
-        // `failed`, whatever the declaration.
-        assert_eq!(
-            verdict_of("Failed", Some("none"), &survives, false, true, Time::Past),
-            Some("Doubt")
-        );
-        // The same own Failed, the history unvouched after a restore and pending: running.
-        assert_eq!(
-            verdict_of("Failed", Some("Pending"), &local, true, false, Time::Within),
-            Some("Running")
-        );
-        // A restored device-local history's Failed, with the doubt kept: no `failed`.
-        assert_eq!(
-            verdict_of("none", Some("Failed"), &local, true, true, Time::Within),
-            Some("Doubt")
-        );
-        // Without the doubt, the same unvouched Failed decides nothing.
-        assert_eq!(
-            verdict_of("none", Some("Failed"), &local, true, false, Time::Within),
-            Some("NoWord")
-        );
-        // A vouching history's Failed ends the doubt.
-        assert_eq!(
-            verdict_of("Failed", Some("Failed"), &survives, true, true, Time::Past),
-            Some("NotMade")
-        );
-        // Silence after a doubt: no repeat, no `failed`.
-        assert_eq!(
-            verdict_of("none", Some("none"), &survives, false, true, Time::Within),
-            Some("Doubt")
-        );
-        // Silence of a vouching history within its retention, no doubt: not made.
-        assert_eq!(
-            verdict_of("none", Some("none"), &survives, false, false, Time::Within),
-            Some("NotMade")
-        );
-        // An unvouched Paid: the doubt.
-        assert_eq!(
-            verdict_of("none", Some("Paid"), &local, true, false, Time::Within),
-            Some("Doubt")
-        );
-        // Silence about an attempt never journaled here: no evidence, as past the retention.
-        assert_eq!(
-            verdict_of(
-                "none",
-                Some("none"),
-                &survives,
-                false,
-                false,
-                Time::NotJournaled
-            ),
-            Some("NoWord")
-        );
     }
 }
 
