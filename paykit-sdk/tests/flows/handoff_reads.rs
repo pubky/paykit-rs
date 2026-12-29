@@ -160,9 +160,11 @@ async fn test_handoff_reads_each_record_once_and_nothing_once_paying_starts() {
         records_path(&s.record()),
         s.floor_path(),
     ];
+    // Asked at the same time, so in no order of theirs.
     assert_eq!(reads.len(), expected.len(), "{reads:?}");
-    for (line, path) in reads.iter().zip(&expected) {
-        assert!(line.starts_with("GET") && line.contains(path), "{reads:?}");
+    for path in &expected {
+        let read = |line: &&String| line.starts_with("GET") && line.contains(path);
+        assert_eq!(reads.iter().filter(read).count(), 1, "{path}: {reads:?}");
     }
     // Only the acceptance goes out after that, to bob.
     let to_bob = |line: &String| line.contains(" https://bob-dispatch.");
@@ -213,6 +215,33 @@ async fn test_handoff_reads_a_floor_from_before_the_deny_list_again() {
 }
 
 #[tokio::test]
+async fn test_handoff_reads_keep_a_deny_list_as_old_as_its_request() {
+    // The floor's answer takes nine minutes and the deny list's none. Two minutes later the list
+    // is more than ten minutes old, so a payment by hand reads it again.
+    let mut s = received().await;
+    let mut shop = s.w.labelled_shop("till", "till").await;
+    let other = draft("2", s.w.clock.now_ms());
+    let other = request_from(&mut shop, s.w.alice_id(), other).await;
+    s.wallet.receive(None).await.unwrap();
+    let (hook, path) = (Arc::clone(&s.reads), s.floor_path());
+    let clock = Arc::clone(&s.w.clock);
+    s.stages.on_stage("attempted", move || {
+        hook.after_read(&path, move || clock.advance_ms(9 * MINUTE_MS));
+    });
+    // Too late for this payment.
+    let options = PayOptions::default();
+    let held = s.wallet.pay_request_automatically(&s.request, options);
+    assert!(Box::pin(held).await.outcome.is_err());
+    assert!(s.reads.fired());
+    s.w.clock.advance_ms(2 * MINUTE_MS);
+    let from = s.w.router.log().len();
+    let paid = Box::pin(s.wallet.pay_request(&other, PayOptions::default())).await;
+    let log = s.w.router.log();
+    let read = |line: &String| line.starts_with("GET") && line.contains("/allow");
+    assert!(log[from..].iter().any(read), "{:?}: {paid:?}", &log[from..]);
+}
+
+#[tokio::test]
 async fn test_handoff_reads_no_floor_from_before_its_first_raise_as_none() {
     // The first answer about the floor finds none, at a head from before the deny list's: the
     // identity's first unblock has raised it since, past bob's request. Read again, it holds
@@ -240,6 +269,28 @@ async fn test_handoff_reads_no_floor_from_before_its_first_raise_as_none() {
     let outcome = s.pays().await;
     assert!(s.reads.fired());
     s.assert_held(&outcome, "first raise").await;
+}
+
+#[tokio::test]
+async fn test_handoff_reads_take_no_floor_after_the_raise_an_unblock_shown_causes() {
+    // An app that pays nothing unblocks carol and raises no floor. The deny list's answer shows
+    // the unblock, so the wallet raises the identity's first floor, past bob's request, while the
+    // floor's own answer, from before, finds none. That is no floor lost: the payment is held, with
+    // no alarm.
+    let mut s = received().await;
+    let carol = s.w.carol_id();
+    let contacts = AppScopes::new().manage_contacts().build().unwrap();
+    let mut contacts = s.w.join(&s.w.alice, "contacts", contacts).await;
+    contacts.block(&carol).await.unwrap();
+    s.wallet.allow_list().await.unwrap();
+    s.stages.on_stage("attempted", move || {
+        aside(move || async move { contacts.unblock(&carol).await.unwrap() });
+    });
+    let outcome = s.pays().await;
+    s.assert_held(&outcome, "own raise").await;
+    let floors = s.wallet.app().records_of(Collection::BlockFloor.name());
+    assert_eq!(floors.await.unwrap().len(), 1);
+    assert!(s.wallet.app().alarm().is_none());
 }
 
 #[tokio::test]

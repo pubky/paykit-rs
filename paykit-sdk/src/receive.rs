@@ -4863,26 +4863,47 @@ impl Paykit {
     pub(crate) async fn deny_list_now(
         &mut self,
     ) -> crate::error::Result<(Vec<[u8; 32]>, Option<FeedPosition>)> {
+        self.before_deny_list().await?;
+        let answer = self.app.allow_list_with_head().await;
+        self.take_deny_list(answer).await
+    }
+
+    /// What goes before the request of a [`Paykit::deny_list_now`].
+    ///
+    /// # Errors
+    ///
+    /// What refuses the read: nothing is asked then.
+    pub(crate) async fn before_deny_list(&mut self) -> crate::error::Result<()> {
         if self.floor_write_is_kept().await? {
             return Err(crate::floor::unreadable_floor());
         }
-        let (lists, head) = self.read_lists_with_head().await?.map_err(|error| {
+        self.before_lists().await
+    }
+
+    /// Take the `answer` to the request of a [`Paykit::deny_list_now`]. The copy is as old as
+    /// the request, however long others beside it took.
+    pub(crate) async fn take_deny_list(
+        &mut self,
+        answer: std::result::Result<
+            (
+                pubky_dispatch_client::client::answers::AllowList,
+                Option<FeedPosition>,
+            ),
+            AppError,
+        >,
+    ) -> crate::error::Result<(Vec<[u8; 32]>, Option<FeedPosition>)> {
+        let (lists, head) = self.with_owed_denies(answer).await.map_err(|error| {
             if crate::pay::dispatch_unavailable(&error) {
                 crate::error::Refusal::DispatchUnavailable(error.to_string()).into()
             } else {
                 crate::error::PaykitError::from(error)
             }
         })?;
-        Ok((self.record_lists(lists, self.now()).await?, head))
+        Ok((self.record_lists(lists, self.lists_asked_at).await?, head))
     }
 
-    /// Read the lists ([`Paykit::allow_list_with_owed_denies`]), every read of them made by
-    /// Paykit going through here. The client replaces its own copy with the answer before
-    /// Paykit can keep it, in another commit, so this app's copy is marked behind the lists
-    /// first (`lf`), and only the commit that keeps the read (`record_lists`) clears the
-    /// mark: a read that fails, isn't kept, or is kept only by the client never leaves a
-    /// stored request judged on a copy older than the client's (Paykit spec 8.1, "When it is
-    /// judged"; Paykit wire 4.1).
+    /// Read the lists, after [`Paykit::before_lists`], with the denies owed
+    /// ([`Paykit::with_owed_denies`]).
     ///
     /// # Errors
     ///
@@ -4893,31 +4914,31 @@ impl Paykit {
     ) -> crate::error::Result<
         std::result::Result<pubky_dispatch_client::client::answers::AllowList, AppError>,
     > {
-        Ok(self.read_lists_with_head().await?.map(|(lists, _)| lists))
+        self.before_lists().await?;
+        let answer = self.app.allow_list_with_head().await;
+        Ok(self.with_owed_denies(answer).await.map(|(lists, _)| lists))
     }
 
-    /// [`Paykit::read_lists`], with the position of the signed head the answer was verified
-    /// at.
-    async fn read_lists_with_head(
-        &mut self,
-    ) -> crate::error::Result<
-        std::result::Result<
-            (
-                pubky_dispatch_client::client::answers::AllowList,
-                Option<FeedPosition>,
-            ),
-            AppError,
-        >,
-    > {
+    /// What goes before every read of the lists made by Paykit. The client replaces its own
+    /// copy with the answer before Paykit can keep it, in another commit, so this app's copy is
+    /// marked behind the lists first (`lf`), and only the commit that keeps the read
+    /// (`record_lists`) clears the mark: a read that fails, isn't kept, or is kept only by the
+    /// client never leaves a stored request judged on a copy older than the client's (Paykit
+    /// spec 8.1, "When it is judged"; Paykit wire 4.1).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Refusal::AppRemoved`] in a removed app, or the mark's commit.
+    async fn before_lists(&mut self) -> crate::error::Result<()> {
         self.refuse_removed()?;
         let mut behind = Tx::default();
         behind.put(key::FLAGGED_BEHIND, &true)?;
         self.local_commit(behind).await?;
         self.lists_asked_at = self.now();
-        Ok(self.allow_list_with_owed_denies().await)
+        Ok(())
     }
 
-    /// The Dispatch's lists as Paykit judges senders and payees by: the answer of
+    /// The Dispatch's lists as Paykit judges senders and payees by: the `answer` of
     /// `GET /allow`, with the deny entries a provider loss's list upload still owes the new
     /// service added to its deny list ([`App::recovery_deny_entries`]). Until a page carrying
     /// them is accepted the new service doesn't hold them, and the client's own admission
@@ -4926,8 +4947,15 @@ impl Paykit {
     /// and never pays a peer the user blocked (Paykit spec 8.1, "Blocked identities").
     ///
     /// [`App::recovery_deny_entries`]: pubky_dispatch_client::app::App::recovery_deny_entries
-    async fn allow_list_with_owed_denies(
+    async fn with_owed_denies(
         &mut self,
+        answer: std::result::Result<
+            (
+                pubky_dispatch_client::client::answers::AllowList,
+                Option<FeedPosition>,
+            ),
+            AppError,
+        >,
     ) -> std::result::Result<
         (
             pubky_dispatch_client::client::answers::AllowList,
@@ -4935,7 +4963,7 @@ impl Paykit {
         ),
         AppError,
     > {
-        let (mut lists, head) = self.app.allow_list_with_head().await?;
+        let (mut lists, head) = answer?;
         let owed = self.app.recovery_deny_entries().await?;
         lists.deny.extend(owed.into_iter().map(|entry| entry.pubky));
         Ok((lists, head))

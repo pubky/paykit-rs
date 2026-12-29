@@ -4374,7 +4374,18 @@ impl Paykit {
     /// now, or whose answer says nothing of the record now, the Dispatch's refusal for one it
     /// refused; never taken as the record unchanged.
     pub(crate) async fn fresh_request(&mut self, target: &ActivityTarget) -> Result<Fresh> {
-        let record = match self.app.read_record_fresh(&target.record_target()).await? {
+        let read = self.app.read_record_fresh(&target.record_target()).await?;
+        self.request_shown(target, read).await
+    }
+
+    /// What `read`, a fresh read of the request record at `target`, shows of it
+    /// ([`Paykit::fresh_request`]).
+    pub(crate) async fn request_shown(
+        &self,
+        target: &ActivityTarget,
+        read: RecordRead,
+    ) -> Result<Fresh> {
+        let record = match read {
             read if crate::history::shows_none(&read) => return Ok(Fresh::Missing),
             RecordRead::Fresh(record) => record,
             RecordRead::Kept { reason, .. } => return fresh_kept(&reason),

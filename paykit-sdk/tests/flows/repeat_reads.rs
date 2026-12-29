@@ -83,6 +83,14 @@ fn named(records: &[&str]) -> Vec<String> {
     records.iter().map(|name| (*name).to_owned()).collect()
 }
 
+/// `reads` with those after the first sorted: asked at the same time, so in no order of theirs.
+fn first_then_any(mut reads: Vec<String>) -> Vec<String> {
+    if let [_, together @ ..] = &mut reads[..] {
+        together.sort_unstable();
+    }
+    reads
+}
+
 /// A payment of `pays` in flight at the method.
 async fn handed_off(pays: Pays) -> (Setup, RequestRef, AttemptId) {
     let mut s = Setup::new().await;
@@ -201,7 +209,7 @@ async fn test_repeat_reads_each_record_once() {
         resumed(&mut s).await;
         assert_eq!(s.w.rail.pay_calls(&attempt), 2, "{pays:?}");
         let scans = s.store.journal_scans() - scans - own_scans;
-        seen.push((pays, scans, reads(&s, &request, from)));
+        seen.push((pays, scans, first_then_any(reads(&s, &request, from))));
         let records: &[&str] = match pays {
             Pays::RequestUnderAllowance => &["claim", "Allowance", "deny list", "request", "floor"],
             Pays::RequestByHand => &["claim", "deny list", "request", "floor"],
@@ -210,7 +218,7 @@ async fn test_repeat_reads_each_record_once() {
                 &["claim", "deny list", "request", "period"]
             }
         };
-        expected.push((pays, 1, named(records)));
+        expected.push((pays, 1, first_then_any(named(records))));
     }
     assert_eq!(seen, expected, "{seen:#?}");
 }

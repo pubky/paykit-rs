@@ -12293,7 +12293,8 @@ impl Paykit {
     }
 
     /// The one pass of the payer's own records before a handoff of `entry` (Paykit spec 14,
-    /// "Payment checks"): each that applies is read from the Dispatch once, freshly, after the
+    /// "Payment checks"): each that applies is read from the Dispatch once, freshly, all of them
+    /// at the same time ([`pubky_dispatch_client::app::App::read_at_once`]), after the
     /// attempt's batch and any wait have ended and, for a first handoff, before `Paying` is
     /// journaled, so a handoff the pass holds is known not started. `None` once the copies
     /// this app holds are what the Dispatch holds, for [`Paykit::judge_handoff`];
@@ -12303,10 +12304,10 @@ impl Paykit {
     /// and [`FinalCheck::Held`] for one a record holds.
     ///
     /// - An automatic handoff, a repeat included, reads the Allowance it was reserved under
-    ///   ([`Paykit::read_allowance_for_handoff`]), the deny list, then the request record and
-    ///   the block floor of a one-time request, whose answer is at no earlier position than
-    ///   the deny list's ([`Paykit::read_floor_since`]), or a Billing Period's subscription
-    ///   and period records.
+    ///   ([`Paykit::judge_allowance_read`]), the deny list, and the request record and the
+    ///   block floor of a one-time request, whose answer is at no earlier position than the
+    ///   deny list's ([`Paykit::floor_read_since`]), or a Billing Period's subscription and
+    ///   period records.
     /// - A payment by hand reads a Billing Period's two records, and the deny list when its
     ///   copy is too old (Paykit spec 8.1, "How fresh the deny list is"). A one-time request's
     ///   record is the one its attempt's batch was conditioned on, and is read only for an
@@ -12316,6 +12317,10 @@ impl Paykit {
     ///
     /// An automatic handoff to a payee whose message waits to be judged is held before those
     /// reads ([`Paykit::unjudged_message`]): none of them judges such a message.
+    ///
+    /// Every answer is taken, and any one of them that fails or withholds the payment holds it,
+    /// whatever the others show: the first of them in the order above says how. By hand the deny
+    /// list is judged last.
     ///
     /// A block, a cancellation, a rejection, an end or a raise of the floor that another own
     /// app applies after its read is too late for this payment (Paykit spec 14).
@@ -12374,61 +12379,149 @@ impl Paykit {
                 None => {}
             }
         }
-        let mut deny_list_at = None;
+        let mut targets = Vec::new();
+        let mut reads_allowance = false;
         if automatic {
             if self.unjudged_message(&entry.payee).await?.is_some() {
                 return Ok(Some(withheld(kind)));
             }
-            let held = on_heap(|| self.read_allowance_for_handoff(entry, kind)).await;
-            if let Some(stop) = allowance_stop(kind, held)? {
-                return Ok(Some(stop));
-            }
-            match self.deny_list_now().await {
-                Ok((_, head)) => deny_list_at = head,
-                Err(error) => {
-                    unless_stop(error)?;
-                    return Ok(HOLD);
+            if let Some(allowance) = self.allowance_to_read(entry, kind)? {
+                targets.push(allowance);
+                reads_allowance = true;
+            } else {
+                let held = on_heap(|| self.judge_allowance_read(entry, kind, None)).await;
+                if let Some(stop) = allowance_stop(kind, held)? {
+                    return Ok(Some(stop));
                 }
             }
         }
+        // What is known of each before it is asked for: a period's record whose copy ends the
+        // payment, or can't be judged, isn't read.
+        let mut periods = Vec::new();
+        let mut request = None;
         match entry.request_record()?.map(ActivityTarget::payer) {
             Some(parent) if renewed.is_none() && entry.billing_period.is_some() => {
                 let own = ActivityTarget::payer(entry.natural_key.clone());
-                for (record, crossing) in [(&parent, crossing_payee(entry, kind)), (&own, None)] {
-                    match on_heap(|| self.read_period_for_handoff(record, crossing)).await {
-                        Ok(true) => {}
-                        Ok(false) => return Ok(Some(withheld(kind))),
-                        Err(error) if automatic => {
-                            unless_stop(error)?;
-                            return Ok(HOLD);
-                        }
-                        Err(error) => return Err(error),
+                for (record, crossing) in [(parent, crossing_payee(entry, kind)), (own, None)] {
+                    let held = self.period_ended_as_held(&record, crossing).await;
+                    if matches!(held, Ok(None)) {
+                        targets.push(record.record_target());
                     }
+                    periods.push((record, held));
                 }
             }
-            Some(request) if renewed.is_none() && reads_records => {
-                match on_heap(|| self.fresh_request(&request)).await {
-                    Ok(Fresh::Held(_)) => {}
-                    Ok(Fresh::Missing | Fresh::Unreadable) => return Ok(Some(withheld(kind))),
-                    Err(error) if automatic => {
-                        unless_stop(error)?;
-                        return Ok(HOLD);
-                    }
-                    Err(error) => return Err(error),
-                }
+            Some(record) if renewed.is_none() && reads_records => {
+                targets.push(record.record_target());
+                request = Some(record);
             }
             _ => {}
         }
-        if automatic {
-            if pays_one_time_request(entry)
-                && !on_heap(|| self.read_floor_since(deny_list_at)).await?
-            {
-                return Ok(HOLD);
+        let reads_floor = automatic && pays_one_time_request(entry);
+        if reads_floor {
+            targets.push(on_heap(|| self.before_floor_read()).await?);
+        }
+        let reads_lists = automatic || self.deny_copy_for_user(&entry.payee).await?.is_none();
+        let lists_refused = match reads_lists {
+            true => self.before_deny_list().await.err(),
+            false => None,
+        };
+
+        // A read that fails holds an automatic payment, and is told to the user of any other.
+        let unread = |error: PaykitError| match automatic {
+            true => unless_stop(error).map(|()| HOLD),
+            false => Err(error),
+        };
+        let asks_lists = reads_lists && lists_refused.is_none();
+        let answers = match targets.is_empty() && !asks_lists {
+            true => Ok(Default::default()),
+            false => on_heap(|| self.app.read_at_once(&targets, asks_lists)).await,
+        };
+        let (mut reads, lists) = match answers {
+            Ok(answers) => answers,
+            Err(error) => return unread(error.into()),
+        };
+
+        // The floor's answer is kept before the lists' is: an unblock those show has this app
+        // raise the floor itself.
+        let floor = match reads_floor {
+            true => {
+                let read = reads.pop().ok_or_else(PaykitError::corrupt)?;
+                on_heap(|| self.take_floor_read(read.map_err(Into::into))).await
             }
-        } else if self.deny_copy_for_user(&entry.payee).await?.is_none() {
+            false => Ok(None),
+        };
+        let mut reads = reads
+            .into_iter()
+            .map(|read| read.map(|(read, _)| read).map_err(PaykitError::from));
+        let mut next = || reads.next().unwrap_or_else(|| Err(PaykitError::corrupt()));
+        let by_allowance = if reads_allowance {
+            let read = Some(next());
+            let held = on_heap(|| self.judge_allowance_read(entry, kind, read)).await;
+            allowance_stop(kind, held)
+        } else {
+            Ok(None)
+        };
+        let mut deny_list_at = None;
+        let by_lists = match (lists_refused, lists) {
+            (Some(error), _) => Err(error),
+            (None, Some(answer)) => {
+                let taken = on_heap(|| self.take_deny_list(answer)).await;
+                taken.map(|(_, head)| {
+                    deny_list_at = head;
+                    None
+                })
+            }
+            (None, None) => Ok(None),
+        };
+        // Whether each record is there and can be judged.
+        let mut shown = Vec::new();
+        for (record, held) in periods {
+            shown.push(match held {
+                Ok(None) => self.period_shown_for_handoff(&record, next()),
+                Ok(Some(_)) => Ok(true),
+                Err(PaykitError::Refused(_)) => Ok(false),
+                Err(error) => Err(error),
+            });
+        }
+        if let Some(record) = request {
+            shown.push(match next() {
+                Ok(read) => self
+                    .request_shown(&record, read)
+                    .await
+                    .map(|shown| matches!(shown, Fresh::Held(_))),
+                Err(error) => Err(error),
+            });
+        }
+        // Its only errors are wallet-wide stops.
+        let floor = floor?;
+        let mut judged: Vec<_> = shown
+            .into_iter()
+            .map(|shown| shown.map(|shown| (!shown).then(|| withheld(kind))))
+            .collect();
+        judged.insert(if automatic { 0 } else { judged.len() }, by_lists);
+        let mut judged: Vec<_> = std::iter::once(by_allowance)
+            .chain(judged.into_iter().map(|judged| judged.or_else(unread)))
+            .collect();
+        // A wallet-wide stop in any of them goes before what holds this payment in another.
+        let stops = |judged: &Result<_>| matches!(judged, Err(error) if stops_resume(error));
+        if let Some(at) = judged.iter().position(stops) {
+            return judged.swap_remove(at);
+        }
+        for judged in judged {
+            if let Some(stop) = judged? {
+                return Ok(Some(stop));
+            }
+        }
+        // By hand: the copy may have got too old while the records were read.
+        let copy_waited = !reads_lists && !targets.is_empty();
+        if copy_waited && self.deny_copy_for_user(&entry.payee).await?.is_none() {
             self.deny_list_now().await?;
         }
-        Ok(None)
+        if !reads_floor {
+            return Ok(None);
+        }
+        let current = on_heap(|| self.floor_read_since(floor, deny_list_at)).await?;
+        Ok(if current { None } else { HOLD })
     }
 
     /// Judge a handoff of `entry` by its initiator's rules on what this app holds, `payee`, the
@@ -12773,7 +12866,7 @@ impl Paykit {
             // Ended, conflicted, rejected or expired by its record as this app holds it: a
             // stop no later read lifts (Paykit spec 8.3, "Executor"). One another own app
             // ended that hasn't reached this app yet is found by the executor's fresh read
-            // in the pass ([`Paykit::read_allowance_for_handoff`]).
+            // in the pass ([`Paykit::read_for_handoff`]).
             match self.allowance(&record).await {
                 Ok(view) => {
                     let consent = Box::pin(self.consent_state(&record)).await?;
