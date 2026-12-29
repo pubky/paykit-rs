@@ -2565,43 +2565,6 @@ async fn queued_acceptances(store: &HookedStore, wallet: &Paykit) -> usize {
 }
 
 #[tokio::test]
-async fn test_acceptance_store_failure_backs_up_and_restores_the_made_payment() {
-    let w = World::new();
-    let (store, app_id, request) = with_a_request(&w).await;
-    let mut wallet = w
-        .load_on_clock(
-            &w.alice,
-            Arc::clone(&store) as Arc<dyn StateStore>,
-            app_id,
-            Arc::clone(&w.clock),
-        )
-        .await;
-    paid_while_acceptances_fail(&store, &mut wallet, &request).await;
-    assert_eq!(
-        wallet.payments().await.unwrap()[0].stage,
-        paykit_sdk::Stage::RailPaid
-    );
-    let backup = wallet
-        .backup()
-        .await
-        .expect("a backup with a payment the method made");
-    let backup = paykit_sdk::PaykitBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
-    let mut restored = Paykit::restore(
-        w.env(&w.alice, crate::common::store()),
-        PaykitConfig::default(),
-        &backup,
-        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
-        w.timer(),
-    )
-    .await
-    .expect("restore of a payment the method made");
-    let _ = restored.resume_payments().await;
-    // Restored and resumed, the payment the method made is still the one payment.
-    assert_eq!(restored.payments().await.unwrap().len(), 1);
-    assert_eq!(w.rail.all_executions().len(), 1);
-}
-
-#[tokio::test]
 async fn test_acceptance_owed_sent_with_a_users_done_on_a_pending_payment() {
     let w = World::new();
     let (store, app_id, request) = with_a_request(&w).await;
@@ -3100,7 +3063,15 @@ async fn test_acceptance_of_a_made_payment_restored_bare_is_placed_at_the_first_
     let (store, app_id, request) = with_a_request(&w).await;
     let mut wallet = reload(&w, &store, app_id).await;
     paid_while_acceptances_fail(&store, &mut wallet, &request).await;
-    let backup = wallet.backup().await.unwrap();
+    assert_eq!(
+        wallet.payments().await.unwrap()[0].stage,
+        paykit_sdk::Stage::RailPaid
+    );
+    let backup = wallet
+        .backup()
+        .await
+        .expect("a backup with a payment the method made");
+    let backup = paykit_sdk::PaykitBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
     drop(wallet);
     let mut app = Paykit::restore(
         w.env(&w.alice, crate::common::store()),
@@ -3110,8 +3081,10 @@ async fn test_acceptance_of_a_made_payment_restored_bare_is_placed_at_the_first_
         w.timer(),
     )
     .await
-    .unwrap();
+    .expect("restore of a payment the method made");
     app.resume_payments().await.unwrap();
+    assert_eq!(app.payments().await.unwrap().len(), 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
     assert_eq!(
         app.payments().await.unwrap()[0].stage,
         paykit_sdk::Stage::Finished
