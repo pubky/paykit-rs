@@ -1137,13 +1137,24 @@ impl Paykit {
             };
             base
         } else {
-            // Neither needs the other's answer. The Allowance's is judged first: what the
-            // ledger's shows counts only beside the Allowance.
+            // Neither needs the other's answer. After a stop of the whole wallet, which either
+            // can tell of, the Allowance's is judged first: what the ledger's shows counts only
+            // beside the Allowance.
             let targets = [allowance.clone(), ledger_target.clone()];
             let (reads, _) = Box::pin(self.app.read_at_once(&targets, false)).await?;
             let Ok([grant, ledger]) = <[_; 2]>::try_from(reads) else {
                 return Err(crate::PaykitError::corrupt().into());
             };
+            let stop = [&grant, &ledger].into_iter().find_map(|read| {
+                let told = match read {
+                    Ok((read, _)) => crate::requests::unread_record(read),
+                    Err(error) => Some(error.clone().into()),
+                };
+                told.filter(crate::pay::stops_resume)
+            });
+            if let Some(stop) = stop {
+                return Err(LedgerError::Failed(stop));
+            }
             let grant = match grant?.0 {
                 RecordRead::Fresh(grant) => grant,
                 read => return not_shown(&read),

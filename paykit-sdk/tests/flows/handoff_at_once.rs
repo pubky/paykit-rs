@@ -518,6 +518,13 @@ async fn test_handoff_at_once_store_failure_goes_before_a_failed_deny_list() {
             break;
         }
         assert!(is_store_failure(&outcome), "{case}");
+        // One met before the reads is told with none of them asked for.
+        let asked = s.reads.asked();
+        assert!(
+            asked.is_empty() || asked == [0, 1, 2],
+            "{case}: {asked:?} asked"
+        );
+        assert!(passed > 0 || asked.is_empty(), "{case}: {asked:?} asked");
         s.assert_held(Stage::Attempted, &case).await;
     }
 }
@@ -845,5 +852,36 @@ async fn test_handoff_at_once_alarm_before_the_attempt_stops_the_app_beside_one_
             assert!(s.wallet.payments().await.unwrap().is_empty(), "{case}");
             assert!(s.w.rail.all_pay_calls().is_empty(), "{case}");
         }
+    }
+}
+
+#[tokio::test]
+async fn test_handoff_at_once_refused_ledger_goes_before_an_unanswered_allowance() {
+    // Before the attempt, only the ledger's answer tells that the Dispatch no longer takes the
+    // app: the host isn't told to try again later.
+    for refused_first in [true, false] {
+        let mut s = Paying::new(How::Allowance).await;
+        Box::pin(s.wallet.receive(None)).await.unwrap();
+        let ledgers = s.wallet.app().records_of("paykit.allowance_ledgers").await;
+        let ledger = records_path(&ledgers.unwrap()[0].key);
+        let allowance = s.path(Read::Allowance);
+        s.reads.arm(match refused_first {
+            true => vec![ledger.clone(), allowance.clone()],
+            false => vec![allowance.clone(), ledger.clone()],
+        });
+        let dispatch = s.w.alice.dispatch().clone();
+        dispatch.fail_next(Fault::Error {
+            path: ledger,
+            code: ErrorCode::NotCurrent,
+            current: serde_json::Value::Null,
+        });
+        dispatch.fail_next(no_answer(allowance));
+        let outcome = s.pays().await;
+        let case = format!("refused first {refused_first}: {outcome:?}");
+        let code = outcome.as_ref().err().and_then(PaykitError::code);
+        assert_eq!(code, Some(ErrorCode::NotCurrent), "{case}");
+        assert_eq!(s.reads.asked(), [0, 1], "{case}");
+        assert!(s.wallet.payments().await.unwrap().is_empty(), "{case}");
+        assert!(s.w.rail.all_pay_calls().is_empty(), "{case}");
     }
 }

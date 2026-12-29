@@ -12425,6 +12425,11 @@ impl Paykit {
             true => self.before_deny_list().await.err(),
             false => None,
         };
+        // A wallet-wide stop met by now is told at once, with nothing asked for.
+        let met = periods.iter().filter_map(|(_, held)| held.as_ref().err());
+        if let Some(stop) = met.chain(&lists_refused).find(|error| stops_resume(error)) {
+            return Err(stop.clone());
+        }
 
         // A read that fails holds an automatic payment, and is told to the user of any other.
         let unread = |error: PaykitError| match automatic {
