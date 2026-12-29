@@ -7,7 +7,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
-### Contacts
+### Contacts and lists
 
 - One call for many contacts, such as after an import or when a profile is deleted:
   `NativeWallet.keepPeers` adds them and `removePeers` removes them with their reply
@@ -17,6 +17,15 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - Adding 200 contacts takes 25 requests instead of 200, and removing them 50 instead
   of 400. Every other call, such as a payment or a `receive`, goes between two of them,
   and a Dispatch that doesn't answer is waited for once.
+- One call for many lists: `NativeWallet.queueLists` (`ListsCall` and
+  `Paykit::lists_turn` in the SDK) shares a Private Payment List with each contact or
+  withdraws it, for one `flush` afterwards. A `ListAnswer` has the `msgId` of the list
+  or withdrawal, so `messageDelivery` tells after the `flush` which contacts got it. The
+  host guide says how to read it ("When the user signs out").
+- Sharing a list with 200 contacts, or withdrawing it, takes fewer than 30 requests
+  instead of 400.
+- Sending to many contacts right after they were added takes about 180 store calls
+  for each of them. It took more for each, the more there were.
 
 ### Wallet bindings
 

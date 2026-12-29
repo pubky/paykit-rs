@@ -3,12 +3,13 @@
 use super::{
     method::Account,
     refusal::categorized,
-    wallet::{enrolled_payer, host, run},
+    wallet::{enrolled_payer, enrolled_wallet, host, run},
     TestResult,
 };
 use crate::{
-    fixed, ListPublicationConflict, ListPublicationRecord, ListWaitReason, ListWaitingForEndpoints,
-    NativeWallet, PrivateListEndpoint, RefusalKind, StorageError, WalletError,
+    fixed, ListAnswer, ListCall, ListPublicationConflict, ListPublicationRecord, ListWaitReason,
+    ListWaitingForEndpoints, MessageDelivery, NativeWallet, PrivateListEndpoint, RefusalKind,
+    StorageError, WalletError, WalletScopes,
 };
 use paykit_lib::{
     bodies::{PrivatePaymentList, PrivatePaymentListRequest},
@@ -563,4 +564,178 @@ async fn positions_of_receives(world: &World) -> TestResult {
 fn test_lists_renewed_by_a_receive_move_the_next_position() {
     run(Backend::Scripted, positions_of_receives);
     run(Backend::Service, positions_of_receives);
+}
+
+/// The message of each answer. The answers are for `calls`, in their order.
+fn messages(calls: &[ListCall], answers: Vec<ListAnswer>) -> Vec<Result<Option<String>, String>> {
+    let named = |call: &ListCall| match call {
+        ListCall::Publish { recipient, .. } | ListCall::Withdraw { recipient } => recipient.clone(),
+    };
+    let asked: Vec<_> = calls.iter().map(named).collect();
+    let answered: Vec<_> = answers.iter().map(|one| one.recipient.clone()).collect();
+    assert_eq!(answered, asked);
+    let message = |answer: ListAnswer| match answer.error {
+        None => Ok(answer.msg_id),
+        Some(WalletError::InvalidInput { field }) => Err(field),
+        Some(error) => panic!("{error:?}"),
+    };
+    answers.into_iter().map(message).collect()
+}
+
+/// One call shares a list with many counterparties or takes it back. Each entry has its own
+/// answer: the message it queued, which nothing has tried yet, that nothing has to be sent, or
+/// what is wrong with it. A call that waits for the wallet meanwhile goes before the rest.
+async fn many_lists(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = WalletScopes {
+        request: true,
+        manage_contacts: true,
+        ..Default::default()
+    };
+    let (_host, wallet, _, _) =
+        Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
+    wallet.receive().await?;
+    let mut to: Vec<Vec<u8>> = Vec::new();
+    for n in 0..12 {
+        to.push(world.identity(&format!("payer-{n}"))?.public().into());
+    }
+    let share = || {
+        let mut calls = Vec::new();
+        for (n, recipient) in to.iter().cloned().enumerate() {
+            let endpoints = vec![endpoint("btc-lightning-bolt12", &format!("lno1offer{n}"))];
+            calls.push(ListCall::Publish {
+                recipient,
+                endpoints,
+            });
+        }
+        let (bad, empty) = (vec![1; 31], to[0].clone());
+        calls.insert(2, ListCall::Withdraw { recipient: bad });
+        calls.insert(
+            5,
+            ListCall::Publish {
+                recipient: empty,
+                endpoints: Vec::new(),
+            },
+        );
+        calls
+    };
+    let strange: Vec<u8> = world.identity("strange")?.public().into();
+    let withdraw = || {
+        let mut calls = Vec::new();
+        for recipient in to.iter().cloned() {
+            calls.push(ListCall::Withdraw { recipient });
+        }
+        let recipient = strange.clone();
+        calls.push(ListCall::Withdraw { recipient });
+        calls
+    };
+    let (held, shared, admitted) = tokio::join!(
+        wallet.lend(async |_| ()),
+        wallet.queue_lists(share()),
+        wallet.admits(to[0].clone()),
+    );
+    held?;
+    assert!(!admitted?);
+    let shared = messages(&share(), shared?);
+    for (place, message) in shared.iter().enumerate() {
+        match (place, message) {
+            (2, Err(field)) => assert_eq!(field, "recipient"),
+            (5, Err(field)) => assert_eq!(field, "endpoints"),
+            (_, Ok(Some(msg_id))) => {
+                let delivery = wallet.message_delivery(msg_id.clone()).await?;
+                let untried = matches!(delivery, Some(MessageDelivery::Queued { tries: 0, .. }));
+                assert!(untried, "entry {place}: {delivery:?}");
+            }
+            _ => panic!("entry {place}: {message:?}"),
+        }
+    }
+    // The same again signs nothing new.
+    let again = wallet.queue_lists(share()).await?;
+    assert_eq!(messages(&share(), again), shared);
+
+    // None of the lists ever left the wallet, and one counterparty never had one.
+    let withdrawn = messages(&withdraw(), wallet.queue_lists(withdraw()).await?);
+    assert_eq!(withdrawn, vec![Ok(None); 13]);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+/// The wallet is closed while a call for many lists is under way: the first eight keep their
+/// answers and stay queued, and each list it didn't get to has the error. The same call after
+/// the wallet is opened again signs only those.
+async fn closed_after_eight_lists(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = WalletScopes {
+        request: true,
+        ..Default::default()
+    };
+    let (host, wallet, app_id, _) =
+        Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
+    wallet.receive().await?;
+    let mut to: Vec<Vec<u8>> = Vec::new();
+    for n in 0..12 {
+        to.push(world.identity(&format!("closed-{n}"))?.public().into());
+    }
+    let share = || {
+        let mut calls = Vec::new();
+        for (n, recipient) in to.iter().cloned().enumerate() {
+            let endpoints = vec![endpoint("btc-lightning-bolt12", &format!("lno1offer{n}"))];
+            calls.push(ListCall::Publish {
+                recipient,
+                endpoints,
+            });
+        }
+        let recipient = vec![1; 31];
+        calls.insert(2, ListCall::Withdraw { recipient });
+        calls
+    };
+    let (held, shared, closed) = tokio::join!(
+        wallet.lend(async |_| ()),
+        wallet.queue_lists(share()),
+        wallet.shutdown(),
+    );
+    held?;
+    closed?;
+    let mut shared = shared?;
+    assert_eq!(shared.len(), 13);
+    let bad = shared.remove(2);
+    assert!(matches!(bad.error, Some(WalletError::InvalidInput { .. })));
+    for (place, answer) in shared.iter().enumerate() {
+        assert_eq!(answer.recipient, to[place]);
+        assert_eq!(answer.msg_id.is_some(), place < 8, "list {place}");
+        match &answer.error {
+            None => assert!(place < 8, "list {place}"),
+            Some(error) => assert!(place >= 8 && matches!(error, WalletError::Closed)),
+        }
+    }
+    let refused = wallet.queue_lists(share()).await;
+    assert!(matches!(refused, Err(WalletError::Closed)));
+
+    let wallet = host.load(app_id).await?;
+    let mut again = messages(&share(), wallet.queue_lists(share()).await?);
+    assert!(again.remove(2).is_err());
+    let first: Vec<_> = shared.into_iter().map(|answer| Ok(answer.msg_id)).collect();
+    assert_eq!(again[..8], first[..8]);
+    assert!(again[8..]
+        .iter()
+        .all(|message| matches!(message, Ok(Some(_)))));
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lists_many_closed_after_eight_keep_what_was_done() {
+    run(Backend::Scripted, closed_after_eight_lists);
+}
+
+#[test]
+fn test_lists_many_in_one_call_on_scripted() {
+    run(Backend::Scripted, many_lists);
+}
+
+#[test]
+fn test_lists_many_in_one_call_on_service() {
+    run(Backend::Service, many_lists);
 }
