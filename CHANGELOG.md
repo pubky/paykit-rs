@@ -26,9 +26,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ### Stores and Dispatch
 
-- Dispatch is pinned to `94dbb698b533f19361ba771d9d11f34f6df4b794`, and
+- Dispatch is pinned to `1375e56bd70215db18ff7fc8f1a2ca943be44612`, and
   `pubky-swap` moves with it. The stores keep their versions, and the service
   needs no update.
+- A `receive` that stopped for another call, such as a payment, normally goes on
+  with the rest of the page it had instead of downloading it again. On a slow
+  connection that was most of the wait when many requests had arrived.
+- An app approved shortly before another one was removed gets the new keys as it
+  joins. Before, it could neither read nor write with them until the identity's
+  signer answered its request. Joining takes one more request. The signer can't
+  read rc16's record of a removal or renewal of an app that is still under way, so
+  finish it before updating.
+- The wallet uses HTTP/2 to its own Dispatch where the server offers it.
 
 ### Wallet bindings
 
