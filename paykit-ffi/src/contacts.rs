@@ -332,9 +332,9 @@ impl NativeWallet {
     ///
     /// The requests sent together are one turn: another call, such as a payment or a `receive`,
     /// waits behind at most one turn each time it queues for the wallet. The first turn may send
-    /// one earlier batch again before its own. A cancelled Kotlin coroutine leaves undone what the
-    /// turn under way doesn't hold. A cancelled Swift task doesn't stop the call: the rest goes on,
-    /// until the wallet is closed.
+    /// up to four earlier batches again before its own. A cancelled Kotlin coroutine leaves undone
+    /// what the turn under way doesn't hold. A cancelled Swift task doesn't stop the call: the rest
+    /// goes on, until the wallet is closed.
     pub async fn keep_peers(&self, peers: Vec<Vec<u8>>) -> Result<Vec<PeerAnswer>, WalletError> {
         self.for_peers(peers, PeersCall::keep).await
     }

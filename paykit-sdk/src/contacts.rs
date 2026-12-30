@@ -177,7 +177,8 @@ impl Paykit {
     /// to remove that is there for both reasons counts twice, and a removal of more than four reads
     /// the lists first, in a turn of its own that decides none. Call it again until `call` is done,
     /// and let whatever else waits for the app go first each time: so a payment and a read wait for
-    /// one turn, and not for a whole import. A turn may send one earlier batch again before its own.
+    /// one turn, and not for a whole import. A turn may send up to four earlier batches again before
+    /// its own ([`pubky_dispatch_client::app::KEPT_RESENDS_PER_WRITE`]).
     ///
     /// ```
     /// # use paykit_sdk::{Paykit, PeerAnswer, PeersCall};

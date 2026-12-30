@@ -4,11 +4,14 @@
 use crate::common::{asked as windows, draft, store, World, BOB_ORIGIN};
 use crate::publishing::contacts_shop;
 use crate::sends::{asked, nobody};
-use paykit_sdk::{AppScopes, PayOptions, PayOutcome, Paykit, PaykitError, PeerAnswer, PeersCall};
+use paykit_sdk::{
+    AppScopes, PayOptions, PayOutcome, Paykit, PaykitError, PeerAnswer, PeersCall, RequestRef,
+};
 use pubky_dispatch_client::app::{AppError, RecoveryStep, Refusal as ClientRefusal};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::ops::OpKind;
 
 /// `count` contacts that have published no `identity.json`.
 fn contacts(w: &World, count: usize) -> Vec<[u8; 32]> {
@@ -551,43 +554,95 @@ async fn test_many_contacts_let_other_calls_go_between_two_turns() {
     assert_eq!(admitted(&shop, &contacts).await, [0; 0]);
 }
 
-/// A payment made after a turn that got no answers waits for the four batches of that turn, and not
-/// for more: each goes again once, before the payment's own writes.
-#[tokio::test]
-async fn test_many_contacts_without_an_answer_keep_a_payment_waiting_for_one_turn() {
+/// The shop sends the wallet a request to pay.
+async fn requested(shop: &mut Paykit, wallet: &mut Paykit, w: &World) -> RequestRef {
+    let request = shop.send_request(w.alice_id(), draft("1", w.clock.now_ms()));
+    let request = request.await.unwrap().request.unwrap();
+    wallet.receive(None).await.unwrap();
+    request
+}
+
+/// A wallet whose call for 32 contacts met `fault` for each of its four requests, and the request to
+/// pay it had from a shop before.
+async fn interrupted(fault: fn() -> Fault) -> (World, Paykit, Paykit, RequestRef, Vec<[u8; 32]>) {
     let w = World::new();
     let mut wallet = crate::blocked_return::contacts_wallet(&w, store()).await;
     let mut shop = w.shop().await;
     shop.app_mut().invite(&w.alice_id()).await.unwrap();
-    let request = shop.send_request(w.alice_id(), draft("1", w.clock.now_ms()));
-    let request = request.await.unwrap().request.unwrap();
-    wallet.receive(None).await.unwrap();
+    let request = requested(&mut shop, &mut wallet, &w).await;
     let contacts = contacts(&w, 32);
     for _ in 0..4 {
-        let path = "/ops".into();
-        w.alice.dispatch().fail_next(Fault::LoseAnswer { path });
+        w.alice.dispatch().fail_next(fault());
     }
     let added = keep(&mut wallet, &contacts).await;
     assert_eq!(refused(&contacts, &added), all(32));
+    (w, shop, wallet, request, contacts)
+}
 
+fn lost() -> Fault {
+    let path = "/ops".into();
+    Fault::LoseAnswer { path }
+}
+
+async fn pay(wallet: &mut Paykit, request: &RequestRef) -> paykit_sdk::Result<PayOutcome> {
+    let paid = wallet.pay_request(request, PayOptions::default()).await;
+    paid.outcome
+}
+
+/// A payment made right after a call that got no answers, or had no connection, is paid at the first
+/// try: the four batches of that call go before its own writes, each once.
+#[tokio::test]
+async fn test_many_contacts_interrupted_let_the_next_payment_through() {
+    let unreachable = || Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    };
+    for fault in [lost, unreachable] {
+        let (w, mut shop, mut wallet, request, contacts) = interrupted(fault).await;
+        let from = w.router.log().len();
+        let paid = pay(&mut wallet, &request).await;
+        assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+        let written = asked(&w, from, "/ops");
+        assert!(!wallet.app().keeps_batches().await.unwrap());
+        assert_eq!(admitted(&wallet, &contacts).await, all(32));
+        let applied = w.alice.dispatch().applied();
+        let added = applied.iter().map(|op| match op.body().kind {
+            OpKind::AllowPut { pubky, .. } => Some(pubky),
+            _ => None,
+        });
+        let added: Vec<_> = added.collect();
+        let first = added.iter().position(|one| *one == Some(contacts[0]));
+        let added = added[first.unwrap()..].iter().map_while(|one| *one);
+        assert_eq!(added.collect::<Vec<_>>(), contacts);
+
+        // The next payment has only its own.
+        let request = requested(&mut shop, &mut wallet, &w).await;
+        let from = w.router.log().len();
+        let paid = pay(&mut wallet, &request).await;
+        assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+        assert_eq!(written, 4 + asked(&w, from, "/ops"));
+    }
+}
+
+/// While the Dispatch still doesn't answer, the payment waits for one answer, not for four: it ends
+/// at the first batch without one, with nothing of its own saved or sent.
+#[tokio::test]
+async fn test_many_contacts_interrupted_hold_a_payment_up_for_one_wait() {
+    let (w, _shop, mut wallet, request, contacts) = interrupted(lost).await;
+    w.alice.dispatch().fail_next(Fault::LoseAnswerAfter {
+        path: "/ops".into(),
+        after: 1,
+    });
     let from = w.router.log().len();
-    let paid = wallet.pay_request(&request, PayOptions::default()).await;
-    // Its claim is kept behind the other three, and goes in the turn that sends those.
-    assert!(paid.outcome.unwrap_err().kept_batch().is_some());
-    assert_eq!(asked(&w, from, "/ops"), 1);
-    send_kept(&mut wallet).await;
-    assert_eq!(asked(&w, from, "/ops"), 5);
+    let error = pay(&mut wallet, &request).await.unwrap_err();
+    assert!(
+        matches!(error, PaykitError::Client(AppError::Ahead { .. })),
+        "{error:?}"
+    );
+    assert_eq!(asked(&w, from, "/ops"), 2);
+    // Nothing was paid with it, so that try ends, and the next one goes through.
+    assert!(wallet.resume_payments().await.unwrap().is_empty());
+    let paid = pay(&mut wallet, &request).await;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
     assert_eq!(admitted(&wallet, &contacts).await, all(32));
-    // Nothing was paid with it, so that try ends, and the next one waits for nothing.
-    let ended = wallet.resume_payments().await.unwrap();
-    assert!(
-        matches!(ended.as_slice(), [PayOutcome::Failed { .. }]),
-        "{ended:?}"
-    );
-    let paid = wallet.pay_request(&request, PayOptions::default()).await;
-    assert!(
-        matches!(paid.outcome, Ok(PayOutcome::Paid { .. })),
-        "{:?}",
-        paid.outcome
-    );
 }
