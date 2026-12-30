@@ -574,3 +574,34 @@ fn test_leave_goes_before_a_feed_wait_that_is_over() {
 fn test_leave_gives_up_a_failed_release() {
     run(Backend::Scripted, leave_gives_up_a_failed_release);
 }
+
+/// A command sent at the moment the wallet's queue closes is refused like any later one: its caller
+/// holds the other end of the queue, so nothing else would ever end its wait.
+#[test]
+fn test_shutdown_refuses_a_command_sent_at_that_moment() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let ready = std::sync::Barrier::new(2);
+    let (hand, queues) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for queue in queues {
+                ready.wait();
+                runtime.block_on(crate::wallet::refuse_waiting(queue));
+                ready.wait();
+            }
+        });
+        for round in 0..20_000 {
+            let (commands, queue) = tokio::sync::mpsc::unbounded_channel();
+            hand.send(queue).unwrap();
+            let (command, mut answered) = tokio::sync::oneshot::channel::<()>();
+            ready.wait();
+            let _ = commands.send(command);
+            ready.wait();
+            let closed = Err(tokio::sync::oneshot::error::TryRecvError::Closed);
+            assert_eq!(answered.try_recv(), closed, "round {round}");
+        }
+        drop(hand);
+    });
+}
