@@ -1035,22 +1035,6 @@ impl Paykit {
         }))
     }
 
-    /// Whether [`Paykit::pass_hold`] refuses the request: held, and not `confirmed` as held so.
-    pub(crate) async fn hold_unconfirmed(
-        &self,
-        record_key: &[u8; 32],
-        record: &ActivityRecord,
-        confirmed: Option<&HeldRequest>,
-    ) -> Result<bool> {
-        match self.pass_hold(record_key, record, confirmed).await {
-            Ok(_) => Ok(false),
-            Err(error) if matches!(error.refusal(), Some(Refusal::HeldAfterRestore { .. })) => {
-                Ok(true)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
     /// The bound of the `missed` items' hold, as the app keeps it: 0 without one.
     pub(crate) async fn missed_bound(&self) -> Result<u64> {
         let hold = self.local_get::<MissedHold>(key::MISSED_HOLD).await?;

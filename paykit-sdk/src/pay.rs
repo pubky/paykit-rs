@@ -5707,8 +5707,8 @@ impl Paykit {
 
     /// The record at `target` read now, for what decides before the claim, and beside it the claim
     /// of `obligation` with the own `identity.json` for [`Paykit::payable_claim`] (Paykit spec 14).
-    /// The caller judges the record first, whatever the claim's read came to. Where a record is
-    /// there, or can't be read, the own `identity.json` may be missing from what was read:
+    /// The caller judges the record first, whatever the claim's read came to. The own
+    /// `identity.json` is missing from what was read where the Homeserver hadn't answered by then:
     /// [`Paykit::payable_claim`] reads it for a payment that goes on.
     ///
     /// # Errors

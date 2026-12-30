@@ -21,13 +21,14 @@ Twentieth published build of Paykit v0.2, for integration work. It is not the la
 ### Payments
 
 - Paying a Billing Period the wallet has no record of, as the first one of a subscription,
-  waits for one round trip less before the money can move: 3 instead of 4 by hand, and
-  5 instead of 6 under an Allowance. The period's record, its claim and the wallet's own
-  `identity.json` are read at the same time.
-- Such a payment ends on an alarm its own `identity.json` or the claim raises before it
-  asks the user to confirm anything else than what a restore may have lost. That question, and a
-  period that its record shows paid, are still told first, and without waiting for the wallet's
-  own Homeserver.
+  waits for one round trip less before the money can move where the wallet's own Homeserver
+  answers as soon as its Dispatch: 3 instead of 4 by hand, and 5 instead of 6 under an Allowance.
+  The period's record, its claim and the wallet's own `identity.json` are read at the same time.
+  With a slower Homeserver such a payment waits as before, and nothing it answers without the
+  Homeserver waits for it.
+- Such a payment ends on an alarm that the claim raises, or an `identity.json` read by then,
+  before it asks the user to confirm anything. A period that its record shows paid is still told
+  first.
 
 ### Messages
 
