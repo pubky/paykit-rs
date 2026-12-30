@@ -25,6 +25,9 @@ const SIZES: [usize; 3] = [1, 20, 70];
 /// The entries a batch holds (Dispatch wire 6.4): a contact added, a list or a withdrawal.
 const ENTRIES: u64 = 8;
 
+/// The batches of contacts that go at the same time.
+const AT_ONCE: u64 = 4;
+
 const MANY: Action = Action {
     name: "many_contacts_at_once",
     what: "the wallet makes one call for many contacts",
@@ -42,6 +45,7 @@ struct Cost {
     rounds: u64,
     store_calls: u64,
     gets: u64,
+    /// The commits to the store.
     commits: u64,
     /// How often the app looked through all entries of a kind, by their key family.
     scans: BTreeMap<String, u64>,
@@ -254,22 +258,30 @@ async fn many_contacts(lab: &Lab) -> TestResult {
         // The app holds the listed counters of the lists it takes back.
         let read_again = if count < 4 { contacts } else { 0 };
         let batches = contacts.div_ceil(ENTRIES);
-        // Adding and removing contacts read nothing.
-        assert_eq!(added.own, batches, "{count} contacts");
-        let removals = contacts.div_ceil(ENTRIES / 2);
-        assert_eq!(removed.own, removals, "{count} contacts");
+        let turns = batches.div_ceil(AT_ONCE);
+        // More than four contacts: one read of the lists, and only what is there is written.
+        let read = u64::from(count > 4);
         // Sharing looks at the deny list first.
-        assert_eq!(shared.own, counters + batches + 1, "{count} contacts");
-        assert_eq!(withdrawn.own, read_again + batches, "{count} contacts");
-        // A batch stores its choices, which of the lists it replaces arrived, itself, its answer
-        // and what follows in one commit each, however many lists it has.
+        let (share, withdraw) = (counters + batches + 1, read_again + batches);
+        for (cost, requests, rounds) in [
+            (added, batches, turns),
+            (shared, share, share),
+            (withdrawn, withdraw, withdraw),
+            (removed, read + batches, read + turns),
+        ] {
+            assert_eq!(cost.own, requests, "{count} contacts");
+            // Only the batches of a turn go at the same time, and no contact's server is asked.
+            assert_eq!((cost.rounds, cost.theirs), (rounds, 0));
+        }
+        // A batch of lists stores its choices, which of the lists it replaces arrived, itself, its
+        // answer and what follows in one commit each, however many lists it has.
         assert_eq!(shared.commits, 4 * batches + counters, "{count} contacts");
         let commits = 6 * batches + read_again;
         assert_eq!(withdrawn.commits, commits, "{count} contacts");
-        for cost in [added, shared, withdrawn, removed] {
-            // Every request waits for the one before it, and no contact's server is asked.
-            assert_eq!((cost.rounds, cost.theirs), (cost.own, 0));
-        }
+        // The batches of a turn are saved in one commit, marked as sent in one, and the messages
+        // to their contacts are queued in one. Only the answers take a commit each. A payment that
+        // waits for the turn waits for all of these.
+        assert_eq!(added.commits, 3 * turns + batches, "{added:?}");
         // One look for each batch at the lists shared before, or at the queued messages: both
         // grow with the contacts.
         for looks in [shared.scans("p/paykit/lrec/"), withdrawn.scans("out/")] {

@@ -131,7 +131,7 @@ pub enum WalletError {
 
 /// What failed, for a host that branches on `code` and shows or reports the rest. Codes are
 /// stable snake_case names, fixed with the first packaged release to a host.
-#[derive(uniffi::Object)]
+#[derive(Clone, uniffi::Object)]
 pub struct WalletFailure {
     pub(crate) code: String,
     pub(crate) context: String,
@@ -279,6 +279,17 @@ impl WalletError {
             .is_some_and(|failure| failure.code == "app_removed")
     }
 
+    /// This error of a step before the call wrote, sent or kept anything, such as a read: one that
+    /// leaves open what that step's own request did comes as `NotSent`, since the call did nothing.
+    pub(crate) fn before_the_call_wrote(self) -> Self {
+        match self {
+            Self::OutcomeUnknown { failure } if failure.kept_batch.is_none() => {
+                into_error((Category::NotSent, WalletFailure::clone(&failure)))
+            }
+            other => other,
+        }
+    }
+
     /// The failure of the six cases; `None` for the enrollment, restore and store answers.
     pub(crate) fn failure(&self) -> Option<&Arc<WalletFailure>> {
         match self {
@@ -317,7 +328,8 @@ pub(crate) const UNBUILT: [(Category, &str); 5] = [
 ];
 
 /// `rotate_push_key` with no push key at the current service, refused before anything is sent:
-/// `register_push` first, which also finishes a registration interrupted before it got one.
+/// `register_push` comes first, if the user still wants alerts. It also finishes a
+/// registration interrupted before it got one.
 pub(crate) const PUSH_NOT_REGISTERED: (Category, &str) = (Category::NotSent, "push_not_registered");
 /// The device's clock is off the Dispatch's, and an approval signs times: the user sets it.
 pub(crate) const DEVICE_CLOCK_OFF: (Category, &str) = (Category::NeedsUser, "device_clock_off");
@@ -853,7 +865,7 @@ fn app_refusal_category(refusal: &AppRefusal) -> (Category, &'static str) {
 /// The longest wait a push relay's `retry_after` asks for that the bindings pass on: one
 /// hour. The relay is the vendor's, a party trusted less than the wallet's Dispatch
 /// service, whose wait passes uncapped: a host that waited a huge one from the relay before
-/// `reregister_push` would stop getting pushes, with nothing telling the user.
+/// `register_push` would stop getting pushes, with nothing telling the user.
 const PUSH_RELAY_RETRY_AFTER_MAX_MS: u64 = 3_600_000;
 
 /// The action, code and Dispatch details of a failure of the Dispatch client.
@@ -928,7 +940,7 @@ fn client_failure(e: &AppError) -> (Category, WalletFailure) {
             let (category, code) = transport_category(transport);
             failure(category, code)
         }
-        // Any other failure may pass: the relay may come back, and `reregister_push` resumes
+        // Any other failure may pass: the relay may come back, and `register_push` goes on
         // from the saved setting. The relay's wait is capped (`PUSH_RELAY_RETRY_AFTER_MAX_MS`).
         AppError::PushRelay(relay) => {
             let (category, mut failure) = failure(RetryLater, "push_relay_unavailable");

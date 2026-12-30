@@ -764,10 +764,11 @@ fn account_gone(events: &[AppEvent]) -> bool {
         .any(|event| matches!(event, AppEvent::AccountGone { .. }))
 }
 
-/// Whether `error` is a client stop refusal that an early-stopped read's report already
-/// tells the host, so the expiry pass leaves the report to return instead of masking it
-/// (Paykit spec 7.2, 9). Store failures and alarms are never swallowed.
-fn client_stopped_in_report(error: &crate::PaykitError) -> bool {
+/// Whether `error` says that the client is stopped or paused, so it takes no further call that
+/// writes. An early-stopped read's report already tells the host, so the expiry pass leaves the
+/// report to return instead of masking it (Paykit spec 7.2, 9). Store failures and alarms are never
+/// swallowed.
+pub(crate) fn client_stopped(error: &crate::PaykitError) -> bool {
     use pubky_dispatch_client::app::Refusal as ClientRefusal;
     matches!(
         error,
@@ -2475,7 +2476,7 @@ impl Paykit {
         // nothing and leaves the report to tell the host.
         if !account_gone && self.app.alarm().is_none() && self.app.recovery_required().is_none() {
             if let Err(error) = on_heap(|| self.give_up_expired_held()).await {
-                if !report.stopped || !client_stopped_in_report(&error) {
+                if !report.stopped || !client_stopped(&error) {
                     return Err(error);
                 }
             }

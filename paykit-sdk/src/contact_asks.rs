@@ -23,7 +23,7 @@ use std::sync::{Mutex, PoisonError};
 
 use paykit_lib::kinds::Kind;
 use pubky_dispatch_client::app::{
-    AppError, Delivery, DeliveryView, KeptBatchStatus, PeerWork, PEERS_ASKED_AT_ONCE,
+    AppError, Delivery, DeliveryView, KeptBatchStatus, PeerWork, SignedMessage, PEERS_ASKED_AT_ONCE,
 };
 
 use crate::contacts::PeersCall;
@@ -47,6 +47,10 @@ pub(crate) struct ContactAsks {
     /// The additions the client keeps unanswered, by their batch.
     unanswered: BTreeMap<[u8; 32], [u8; 16]>,
 }
+
+/// The answer to a batch that adds contacts, as its service time
+/// ([`Paykit::submit_at_once`]).
+type AdditionAnswer = std::result::Result<Option<u64>, AppError>;
 
 #[derive(Debug)]
 struct Ask {
@@ -105,29 +109,33 @@ impl Paykit {
         only.ok_or_else(crate::PaykitError::corrupt)?.answer
     }
 
-    /// Queue the asks to `contacts`, none of which was admitted before, once their addition is
-    /// `written`: right after the answer that showed it, whose service time the asks name.
-    pub(crate) async fn ask_once_added(
+    /// Ask the contacts a turn `added`, none of which was admitted before: those of each batch,
+    /// with the service time of the answer that says so, or why there is none.
+    pub(crate) async fn ask_once_added<'a>(
         &mut self,
-        contacts: &[[u8; 32]],
-        written: &std::result::Result<(), AppError>,
+        added: impl IntoIterator<Item = (&'a [[u8; 32]], &'a AdditionAnswer)>,
     ) {
-        for contact in contacts {
-            let unanswered = &mut self.sends.contact_asks.unanswered;
-            match written {
-                Ok(()) => {
-                    unanswered.remove(contact);
-                    // The contact is added, whatever becomes of the ask.
-                    let _ = Box::pin(self.queue_contact_ask(*contact, None)).await;
-                }
-                Err(error) => {
-                    if let Some(batch) = error.kept_batch() {
-                        unanswered.insert(*contact, batch);
+        let unanswered = &mut self.sends.contact_asks.unanswered;
+        let (mut there, mut any_written) = (Vec::new(), false);
+        for (contacts, written) in added {
+            any_written |= written.is_ok();
+            for contact in contacts {
+                match written {
+                    Ok(at_ms) => {
+                        unanswered.remove(contact);
+                        there.extend(at_ms.map(|at_ms| (*contact, at_ms)));
+                    }
+                    Err(error) => {
+                        if let Some(batch) = error.kept_batch() {
+                            unanswered.insert(*contact, batch);
+                        }
                     }
                 }
             }
         }
-        if written.is_ok() {
+        // The contacts are added, whatever becomes of the asks.
+        let _ = Box::pin(self.queue_contact_asks(there)).await;
+        if any_written {
             self.tend_contact_asks().await;
         }
     }
@@ -140,6 +148,8 @@ impl Paykit {
         if contact_asks.asks.is_empty() && contact_asks.unanswered.is_empty() {
             return;
         }
+        let mut there = Vec::new();
+        let known_ms = self.service_time();
         for (contact, batch) in self.sends.contact_asks.unanswered.clone() {
             let status = match self.app.kept_batch(batch).await {
                 Ok(Some(KeptBatchStatus::Kept { .. })) | Err(_) => continue,
@@ -151,48 +161,73 @@ impl Paykit {
                 continue;
             };
             if self.admits(&contact).await.unwrap_or(false) {
-                self.observe_service_time();
-                let _ = Box::pin(self.queue_contact_ask(contact, Some(applied_at_ms))).await;
+                // The client doesn't keep the service time of an addition it saw applied by
+                // itself, only when it did by the device clock: the earlier of that and the
+                // service time known now stands for it.
+                there.extend(known_ms.map(|known| (contact, applied_at_ms.min(known))));
             }
+        }
+        if !there.is_empty() {
+            self.observe_service_time();
+            let _ = Box::pin(self.queue_contact_asks(there)).await;
         }
         self.settle_contact_asks().await;
         let _ = self.leave_to_the_sends().await;
     }
 
-    /// Queue the ask to `contact`, just added, under the rules of a recovery request (Paykit
-    /// spec 9). It names the service time of the answer that showed the addition, so it selects
-    /// nothing the inbox accepted before. The client doesn't keep that time of an addition it
-    /// saw applied by itself, only when it did by the device clock (`applied_at_ms`): the
-    /// earlier of that and the service time known now stands for it.
-    async fn queue_contact_ask(
-        &mut self,
-        contact: [u8; 32],
-        applied_at_ms: Option<u64>,
-    ) -> Result<()> {
+    /// Queue the asks to the contacts `there` since the service time given with each, all in one
+    /// commit: a call that waits for the app waits for each commit too. One that can't be queued
+    /// keeps no other from it.
+    async fn queue_contact_asks(&mut self, there: Vec<([u8; 32], u64)>) -> Result<()> {
         self.refresh_own()?;
-        let Some(known_ms) = self.service_time() else {
-            return Ok(());
-        };
-        let at_ms = applied_at_ms.map_or(known_ms, |applied| applied.min(known_ms));
-        if self.sends.contact_asks.asks.contains_key(&contact) || self.asks_held(&contact).await? {
-            return Ok(());
+        let mut asks = Vec::with_capacity(there.len());
+        for (contact, at_ms) in there {
+            if let Ok(Some(signed)) = self.contact_ask(contact, at_ms).await {
+                asks.push((contact, signed));
+            }
+        }
+        if self.queue_asks(&asks).await.is_err() && asks.len() > 1 {
+            for one in asks.chunks(1) {
+                let _ = self.queue_asks(one).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// The ask to `contact`, under the rules of a recovery request (Paykit spec 9). It names
+    /// `at_ms`, the service time of the answer that showed the addition, so it selects nothing the
+    /// inbox accepted before. `None` for one that has an ask, or may not be asked.
+    async fn contact_ask(&self, contact: [u8; 32], at_ms: u64) -> Result<Option<SignedMessage>> {
+        let queued = self.sends.contact_asks.asks.contains_key(&contact);
+        if queued || self.asks_held(&contact).await? {
+            return Ok(None);
         }
         let selection = ResendSelection::default()
             .with_accepted_from_ms(at_ms)
             .with_accepted_until_ms(at_ms);
-        let signed = self.resend_request_message(contact, selection)?;
-        let msg_id = signed.msg_id().to_owned();
+        self.resend_request_message(contact, selection).map(Some)
+    }
+
+    async fn queue_asks(&mut self, asks: &[([u8; 32], SignedMessage)]) -> Result<()> {
+        if asks.is_empty() {
+            return Ok(());
+        }
         let mut tx = Tx::default();
-        QueuedStop::put_contact_ask(&mut tx, &signed)?;
+        for (_, signed) in asks {
+            QueuedStop::put_contact_ask(&mut tx, signed)?;
+        }
+        let messages = asks.iter().map(|(_, signed)| signed.clone()).collect();
         self.app
-            .queue_signed_with(BACKUP_NAME, signed, &tx.into_writes())
+            .queue_all_signed_with(BACKUP_NAME, messages, &tx.into_writes())
             .await?;
-        let ask = Ask {
-            msg_id,
-            going: false,
-            out: false,
-        };
-        self.sends.contact_asks.asks.insert(contact, ask);
+        for (contact, signed) in asks {
+            let ask = Ask {
+                msg_id: signed.msg_id().to_owned(),
+                going: false,
+                out: false,
+            };
+            self.sends.contact_asks.asks.insert(*contact, ask);
+        }
         Ok(())
     }
 

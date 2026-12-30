@@ -277,6 +277,8 @@ pub struct NativeWallet {
     pub(crate) home: Arc<dyn HistoryHomeserver>,
     /// What [`NativeWallet::update_history`] goes on with.
     pub(crate) history: std::sync::Mutex<Option<HistoryWork>>,
+    /// The turns of the push calls.
+    pub(crate) push_turns: crate::push::PushTurns,
     /// Which addresses that host contacts for another party's URL.
     pub(crate) relays: crate::relay::Relays,
     /// The app records of swap providers read while the wallet is open: one older than those isn't
@@ -334,6 +336,7 @@ impl NativeWallet {
             transport,
             home,
             history: std::sync::Mutex::default(),
+            push_turns: Arc::default(),
             relays,
             swap_records_seen: Default::default(),
         }))
@@ -644,19 +647,14 @@ impl NativeWallet {
         C: Send + 'static,
         A: Send + 'static,
     {
-        let caller = Arc::new(());
         // Each turn holds it while it runs, and lets go of it also where it is ended.
         let call = Arc::new(tokio::sync::Mutex::new(call));
         let mut answers = Vec::new();
         loop {
-            let waited_for = Arc::downgrade(&caller);
             let held = Arc::clone(&call);
             let made = self
-                .with_wallet(move |app| {
+                .turn(move |app| {
                     Box::pin(async move {
-                        if waited_for.strong_count() == 0 {
-                            return Err(WalletError::Closed);
-                        }
                         let mut call = held.lock().await;
                         let answers = turn(app, &mut call).await?;
                         Ok((answers, is_done(&call)))
@@ -679,6 +677,29 @@ impl NativeWallet {
                 }
             }
         }
+    }
+
+    /// [`Self::with_wallet`] for one turn of a call that makes several: it doesn't begin once
+    /// nobody waits for the call.
+    pub(crate) async fn turn<T, F>(&self, call: F) -> Result<T, WalletError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+    {
+        let caller = Arc::new(());
+        let waited_for = Arc::downgrade(&caller);
+        let made = self
+            .with_wallet(move |app| {
+                Box::pin(async move {
+                    if waited_for.strong_count() == 0 {
+                        return Err(WalletError::Closed);
+                    }
+                    call(app).await
+                })
+            })
+            .await;
+        drop(caller);
+        made
     }
 
     /// [`Self::with_wallet`] for a read of the feed, which `call` ends while one of the calls it
@@ -1056,6 +1077,15 @@ type Queues = (
     mpsc::UnboundedReceiver<Turn>,
 );
 
+/// Close `queue` and drop what waits in it, by which each caller finds the wallet closed. Dropping
+/// the queue alone misses what is being sent at that moment. The caller of such a command, holding
+/// the other end of the queue itself, would wait for good, and such a turn, which holds that end
+/// too, would stay in memory.
+pub(crate) async fn refuse_waiting<T>(mut queue: mpsc::UnboundedReceiver<T>) {
+    queue.close();
+    while queue.recv().await.is_some() {}
+}
+
 /// The wallet's worker. It stops after a shutdown or a leave, or once every handle is gone and
 /// the calls already sent have run; then it drops the SDK value and releases the store. Once
 /// the time of a leave is over it stops where it is, whatever it is doing: the SDK takes a call
@@ -1065,7 +1095,7 @@ async fn work(
     app: Paykit,
     flights: Flights,
     (own, calls): (mpsc::WeakUnboundedSender<Waiting>, Calls),
-    queues: Queues,
+    (mut queue, mut turns): Queues,
     senders: Senders,
     cut: watch::Receiver<Option<Instant>>,
     ownership: Option<Arc<crate::LeaseOwner>>,
@@ -1085,13 +1115,17 @@ async fn work(
         })
     };
     flights.open(id, wake.clone());
-    let mut serving = Box::pin(serve(app, id, &flights, &queued, queues, &senders));
+    let mut serving = Box::pin(serve(
+        app, id, &flights, &queued, &mut queue, &mut turns, &senders,
+    ));
     let stopped = tokio::select! {
         biased;
         () = passed(cut) => Stopped::Left(LeaveOutcome::Pending),
         stopped = &mut serving => stopped,
     };
     drop(serving);
+    refuse_waiting(queue).await;
+    refuse_waiting(turns).await;
     flights.close(&id, &wake);
     let released = match &ownership {
         Some(owner) => owner.finish().await,
@@ -1135,7 +1169,8 @@ async fn serve(
     id: AppId,
     flights: &Flights,
     queued: &AtomicBool,
-    (mut queue, mut turns): Queues,
+    queue: &mut mpsc::UnboundedReceiver<Waiting>,
+    turns: &mut mpsc::UnboundedReceiver<Turn>,
     senders: &Senders,
 ) -> Stopped {
     // Answers that came while no wallet for this App ID was open are settled before the first
@@ -1194,8 +1229,8 @@ async fn serve(
                     (false, None) => Some((Instant::now() + SETTLE_RETRY, SETTLE_RETRY * 2)),
                 };
             }
-            // Returning drops the queue: the calls still in it, and later ones, find the
-            // wallet closed.
+            // The calls still in the queue, and later ones, find the wallet closed
+            // ([`refuse_waiting`]).
             Command::Shutdown(done) => return Stopped::Shutdown(done),
             Command::Leave => {
                 let confirmed = LeaveMode::Immediate(UserConfirmed::new());

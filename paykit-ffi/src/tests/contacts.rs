@@ -2,6 +2,7 @@
 //! (Dispatch spec 7; Paykit spec 8.1).
 
 use super::{
+    first_setup,
     lookups::{as_time_passes, held_back},
     method::Account,
     refusal::categorized,
@@ -10,12 +11,15 @@ use super::{
     TestResult,
 };
 use crate::{
-    KeptPeer, NativeWallet, PeerAnswer, ReplyOrigin, WalletError, WalletHost, WalletScopes,
+    contacts::why_not, KeptPeer, NativeWallet, PeerAnswer, ReplyOrigin, WalletError, WalletHost,
+    WalletScopes,
 };
 use paykit_sdk::AppScopes;
+use pubky_dispatch_client::app::AppError;
 use pubky_dispatch_client::transport::{
     BoxFuture, FirstSend, Request, Response, Transport, TransportError,
 };
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_harness::{Backend, World};
 use pubky_dispatch_signer::{CertChange, UserConfirmed};
 use std::sync::{Arc, Mutex};
@@ -179,7 +183,7 @@ async fn contacts_require_manage_scope(world: &World) -> TestResult {
 
 /// One call adds or removes many contacts, and answers for each entry in the order given, also
 /// for one named twice and for one that names no identity. A call that waits for the wallet
-/// meanwhile goes between two of its requests, and the rest is done all the same.
+/// meanwhile goes between two of its turns, and the rest is done all the same.
 async fn many_contacts_in_one_call(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
@@ -192,7 +196,7 @@ async fn many_contacts_in_one_call(world: &World) -> TestResult {
         Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
     wallet.receive().await?;
     let mut peers: Vec<Vec<u8>> = Vec::new();
-    for n in 0..20 {
+    for n in 0..40 {
         peers.push(world.identity(&format!("many-{n}"))?.public().into());
     }
     peers.push(peers[4].clone());
@@ -215,7 +219,7 @@ async fn many_contacts_in_one_call(world: &World) -> TestResult {
     let (held, added, admitted) = tokio::join!(
         wallet.lend(async |_| ()),
         wallet.keep_peers(peers.clone()),
-        wallet.admits(peers[19].clone()),
+        wallet.admits(peers[39].clone()),
     );
     held?;
     check(added?);
@@ -227,7 +231,7 @@ async fn many_contacts_in_one_call(world: &World) -> TestResult {
     let (held, removed, admitted) = tokio::join!(
         wallet.lend(async |_| ()),
         wallet.remove_peers(peers.clone()),
-        wallet.admits(peers[19].clone()),
+        wallet.admits(peers[39].clone()),
     );
     held?;
     check(removed?);
@@ -240,10 +244,10 @@ async fn many_contacts_in_one_call(world: &World) -> TestResult {
     Ok(())
 }
 
-/// Between two requests of a call for many contacts everything else that waits for the wallet has
+/// Between two turns of a call for many contacts everything else that waits for the wallet has
 /// its turn, a `receive` too. What the user does about a contact then stands, although the call
 /// names that contact a second time further on.
-async fn others_go_between_two_requests(world: &World) -> TestResult {
+async fn others_go_between_two_turns(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let scopes = WalletScopes {
@@ -255,40 +259,42 @@ async fn others_go_between_two_requests(world: &World) -> TestResult {
         Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
     wallet.receive().await?;
     let mut peers: Vec<Vec<u8>> = Vec::new();
-    for n in 0..20 {
+    for n in 0..40 {
         peers.push(world.identity(&format!("between-{n}"))?.public().into());
     }
+    // The wallet waits while its value is lent, so what is noted then is in the wallet's own order,
+    // not in the one in which this thread sees the answers.
     let ended = Mutex::new(Vec::new());
-    let (held, added, read) = tokio::join!(
+    let (held, added, read, noted) = tokio::join!(
         wallet.lend(async |_| ()),
         async {
             let added = wallet.keep_peers(peers.clone()).await;
             ended.lock().unwrap().push("added");
             added
         },
-        async {
-            let read = wallet.receive().await;
-            ended.lock().unwrap().push("read");
-            read
-        },
+        wallet.receive(),
+        wallet.lend(async |_| ended.lock().unwrap().push("others")),
     );
     held?;
     read?;
+    noted?;
     assert!(added?.iter().all(|one| one.error.is_none()));
-    assert_eq!(*ended.lock().unwrap(), ["read", "added"]);
+    assert_eq!(*ended.lock().unwrap(), ["others", "added"]);
 
+    let removed = wallet.remove_peers(peers.clone()).await?;
+    assert!(removed.iter().all(|one| one.error.is_none()));
     let mut twice = peers.clone();
     twice.push(peers[0].clone());
-    let (held, removed, kept) = tokio::join!(
+    let (held, added, removed) = tokio::join!(
         wallet.lend(async |_| ()),
-        wallet.remove_peers(twice),
-        wallet.keep_peer(peers[0].clone()),
+        wallet.keep_peers(twice),
+        wallet.remove_kept_peer(peers[0].clone()),
     );
     held?;
-    kept?;
-    assert!(removed?.iter().all(|one| one.error.is_none()));
+    removed?;
+    assert!(added?.iter().all(|one| one.error.is_none()));
     for (place, peer) in peers.iter().enumerate() {
-        assert_eq!(wallet.admits(peer.clone()).await?, place == 0);
+        assert_eq!(wallet.admits(peer.clone()).await?, place != 0);
     }
 
     // Also while the Dispatch can't be reached, and most of the call asks it nothing.
@@ -297,36 +303,34 @@ async fn others_go_between_two_requests(world: &World) -> TestResult {
     let wallet = host.load(app_id).await?;
     fault.fail_on(Some("/ops"));
     ended.lock().unwrap().clear();
-    let (held, added, kept) = tokio::join!(
+    let (held, added, kept, noted) = tokio::join!(
         wallet.lend(async |_| ()),
         async {
             let added = wallet.keep_peers(peers.clone()).await;
             ended.lock().unwrap().push("added");
             added
         },
-        async {
-            let kept = wallet.kept_peer(peers[0].clone()).await;
-            ended.lock().unwrap().push("read");
-            kept
-        },
+        wallet.kept_peer(peers[0].clone()),
+        wallet.lend(async |_| ended.lock().unwrap().push("others")),
     );
     held?;
     kept?;
+    noted?;
     assert!(added?.iter().all(|one| one.error.is_some()));
-    assert_eq!(*ended.lock().unwrap(), ["read", "added"]);
+    assert_eq!(*ended.lock().unwrap(), ["others", "added"]);
     wallet.shutdown().await?;
     Ok(())
 }
 
 #[test]
-fn test_contacts_many_let_others_go_between_two_requests() {
-    run(Backend::Scripted, others_go_between_two_requests);
+fn test_contacts_many_let_others_go_between_two_turns() {
+    run(Backend::Scripted, others_go_between_two_turns);
 }
 
 /// The host stops waiting for a call for many contacts, as a cancelled Kotlin coroutine does,
-/// while its first request is under way: the call ends after that request, although nothing else
-/// asks for the wallet.
-async fn given_up_in_the_first_request(world: &World) -> TestResult {
+/// while its first requests are under way: the call ends after those, although nothing else asks
+/// for the wallet.
+async fn given_up_in_the_first_turn(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let scopes = WalletScopes {
@@ -338,7 +342,7 @@ async fn given_up_in_the_first_request(world: &World) -> TestResult {
         Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
     wallet.receive().await?;
     let mut peers: Vec<Vec<u8>> = Vec::new();
-    for n in 0..20 {
+    for n in 0..40 {
         peers.push(world.identity(&format!("given-up-{n}"))?.public().into());
     }
     world.hold_back_next("POST", "/ops");
@@ -352,7 +356,7 @@ async fn given_up_in_the_first_request(world: &World) -> TestResult {
     for (place, peer) in peers.iter().enumerate() {
         assert_eq!(
             wallet.admits(peer.clone()).await?,
-            place < 8,
+            place < 32,
             "contact {place}"
         );
     }
@@ -374,8 +378,8 @@ async fn given_up_in_the_first_request(world: &World) -> TestResult {
 }
 
 #[test]
-fn test_contacts_many_given_up_end_after_the_request_under_way() {
-    run(Backend::Scripted, given_up_in_the_first_request);
+fn test_contacts_many_given_up_end_after_the_turn_under_way() {
+    run(Backend::Scripted, given_up_in_the_first_turn);
 }
 
 #[test]
@@ -388,10 +392,10 @@ fn test_contacts_many_in_one_call_on_service() {
     run(Backend::Service, many_contacts_in_one_call);
 }
 
-/// The wallet is closed while a call for many contacts is under way: what its first request did
+/// The wallet is closed while a call for many contacts is under way: what its first turn did
 /// keeps its answers and stays done, and each contact it didn't get to has the error. Only a
 /// call that did nothing fails as a whole.
-async fn closed_between_two_requests(world: &World) -> TestResult {
+async fn closed_between_two_turns(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let scopes = WalletScopes {
@@ -399,24 +403,33 @@ async fn closed_between_two_requests(world: &World) -> TestResult {
         manage_contacts: true,
         ..Default::default()
     };
-    let (host, wallet, app_id, _signer) =
-        Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
+    let (host, wallet, app_id, _signer) = Box::pin(enrolled_wallet(
+        world,
+        root.path(),
+        account,
+        scopes.clone(),
+        None,
+    ))
+    .await?;
     wallet.receive().await?;
     let mut peers: Vec<Vec<u8>> = Vec::new();
-    for n in 0..20 {
+    for n in 0..40 {
         peers.push(world.identity(&format!("closed-{n}"))?.public().into());
     }
     peers.insert(3, vec![7; 31]);
-    // How many of the valid ones were done: those before the first that has the error.
+    // Which of the valid ones were done. Every other has the error.
     let done = |answers: Vec<PeerAnswer>| {
         let named: Vec<_> = answers.iter().map(|answer| answer.peer.clone()).collect();
         assert_eq!(named, peers);
         let mut errors: Vec<_> = answers.into_iter().map(|answer| answer.error).collect();
         let bad = errors.remove(3);
         assert!(matches!(bad, Some(WalletError::InvalidInput { .. })));
-        let done = errors.iter().take_while(|error| error.is_none()).count();
-        for error in &errors[done..] {
-            assert!(matches!(error, Some(WalletError::Closed)), "{error:?}");
+        let mut done = Vec::new();
+        for (place, error) in errors.into_iter().enumerate() {
+            match error {
+                None => done.push(place),
+                Some(error) => assert!(matches!(error, WalletError::Closed), "{error:?}"),
+            }
         }
         done
     };
@@ -427,7 +440,7 @@ async fn closed_between_two_requests(world: &World) -> TestResult {
     );
     held?;
     closed?;
-    assert_eq!(done(added?), 8);
+    assert_eq!(done(added?), Vec::from_iter(0..32));
     let refused = wallet.keep_peers(peers.clone()).await;
     assert!(matches!(refused, Err(WalletError::Closed)));
 
@@ -441,8 +454,9 @@ async fn closed_between_two_requests(world: &World) -> TestResult {
         }
         Ok::<_, WalletError>(admitted)
     };
-    assert_eq!(admitted(&wallet).await?, Vec::from_iter(0..8));
-    assert_eq!(done(wallet.keep_peers(peers.clone()).await?), 20);
+    assert_eq!(admitted(&wallet).await?, Vec::from_iter(0..32));
+    let all = done(wallet.keep_peers(peers.clone()).await?);
+    assert_eq!(all, Vec::from_iter(0..40));
     let (held, removed, closed) = tokio::join!(
         wallet.lend(async |_| ()),
         wallet.remove_peers(peers.clone()),
@@ -450,16 +464,97 @@ async fn closed_between_two_requests(world: &World) -> TestResult {
     );
     held?;
     closed?;
-    assert_eq!(done(removed?), 4);
+    // The first turn of a removal only reads the lists, so nothing was done.
+    assert!(matches!(removed, Err(WalletError::Closed)));
     let wallet = host.load(app_id).await?;
-    assert_eq!(admitted(&wallet).await?, Vec::from_iter(4..20));
+    assert_eq!(admitted(&wallet).await?, Vec::from_iter(0..40));
+    wallet.shutdown().await?;
+
+    // The contacts of a batch the Dispatch refuses go on their own in later turns. Those added
+    // beside it keep their answers all the same.
+    let refusing = first_setup::Wallet::with_scopes(world, scopes).await?;
+    let wallet = refusing.joins().await?;
+    wallet.receive().await?;
+    refusing.refuse("/ops", ErrorCode::QuotaExceeded, serde_json::Value::Null);
+    let (held, added, closed) = tokio::join!(
+        wallet.lend(async |_| ()),
+        wallet.keep_peers(peers.clone()),
+        wallet.shutdown(),
+    );
+    held?;
+    closed?;
+    assert_eq!(done(added?), Vec::from_iter(8..32));
+    let wallet = refusing.host.load(wallet.app_id().await?).await?;
+    assert_eq!(admitted(&wallet).await?, Vec::from_iter(8..32));
     wallet.shutdown().await?;
     Ok(())
 }
 
 #[test]
-fn test_contacts_many_closed_between_two_requests_keep_what_was_done() {
-    run(Backend::Scripted, closed_between_two_requests);
+fn test_contacts_many_closed_between_two_turns_keep_what_was_done() {
+    run(Backend::Scripted, closed_between_two_turns);
+}
+
+/// The answer for a contact leaves open whether it was written only where a batch is kept for it.
+#[test]
+fn test_contacts_answer_without_a_kept_batch_says_nothing_was_written() {
+    let unanswered = || AppError::Transport(TransportError::Timeout);
+    let kept = AppError::Kept {
+        batch_id: [1; 16],
+        error: Box::new(unanswered()),
+    };
+    for (error, expected) in [(unanswered(), "not_sent"), (kept, "outcome_unknown")] {
+        let (category, failure) = categorized(why_not(error.into())).unwrap();
+        assert_eq!(category, expected);
+        assert_eq!(failure.kept_batch.is_some(), expected == "outcome_unknown");
+    }
+}
+
+/// The read of the lists that a removal begins with gets no answer: the call fails with an error
+/// that says nothing was done, and the same call made again removes the contacts.
+async fn removal_whose_lists_get_no_answer(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = WalletScopes {
+        pay: true,
+        manage_contacts: true,
+        ..Default::default()
+    };
+    let (host, wallet, app_id, _signer) =
+        Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
+    wallet.shutdown().await?;
+    let (host, fault) = host_with_fault(host);
+    let wallet = host.load(app_id).await?;
+    wallet.receive().await?;
+    let mut peers: Vec<Vec<u8>> = Vec::new();
+    for n in 0..6 {
+        peers.push(world.identity(&format!("unread-{n}"))?.public().into());
+    }
+    let added = wallet.keep_peers(peers.clone()).await?;
+    assert!(added.iter().all(|one| one.error.is_none()));
+    fault.leave_unanswered(Some("/allow"));
+    let refused = wallet.remove_peers(peers.clone()).await.unwrap_err();
+    let WalletError::NotSent { failure } = &refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(failure.code, "transport_no_answer");
+    assert_eq!(failure.kept_batch, None);
+    for peer in &peers {
+        assert!(wallet.admits(peer.clone()).await?);
+    }
+    fault.leave_unanswered(None);
+    let removed = wallet.remove_peers(peers.clone()).await?;
+    assert!(removed.iter().all(|one| one.error.is_none()));
+    for peer in &peers {
+        assert!(!wallet.admits(peer.clone()).await?);
+    }
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_contacts_removal_whose_lists_get_no_answer_did_nothing() {
+    run(Backend::Scripted, removal_whose_lists_get_no_answer);
 }
 
 /// Adding a contact has the wallet look the contact up, to ask it for what was refused before
@@ -650,6 +745,8 @@ async fn contacts_restore_of_a_removed_wallet(world: &World) -> TestResult {
 pub(super) struct FailingTransport {
     inner: Arc<dyn Transport>,
     fail_rule: Mutex<Option<(&'static str, Option<&'static str>)>>,
+    /// The end of the path of the reads that get no answer.
+    unanswered_read: Mutex<Option<&'static str>>,
 }
 
 impl FailingTransport {
@@ -657,6 +754,7 @@ impl FailingTransport {
         Arc::new(Self {
             inner,
             fail_rule: Mutex::new(None),
+            unanswered_read: Mutex::new(None),
         })
     }
 
@@ -666,6 +764,15 @@ impl FailingTransport {
 
     fn fail_on_body(&self, suffix: &'static str, body_contains: &'static str) {
         *self.fail_rule.lock().unwrap() = Some((suffix, Some(body_contains)));
+    }
+
+    fn leave_unanswered(&self, read: Option<&'static str>) {
+        *self.unanswered_read.lock().unwrap() = read;
+    }
+
+    fn unanswered(&self, request: &Request) -> bool {
+        let read = self.unanswered_read.lock().unwrap();
+        request.method == "GET" && read.is_some_and(|end| request.path_and_query.ends_with(end))
     }
 
     fn should_fail(&self, request: &Request) -> bool {
@@ -686,6 +793,9 @@ impl Transport for FailingTransport {
     }
 
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        if self.unanswered(&request) {
+            return Box::pin(async { Err(TransportError::Timeout) });
+        }
         if self.should_fail(&request) {
             return Box::pin(async { Err(TransportError::Connect("injected offline".into())) });
         }
