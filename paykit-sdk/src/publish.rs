@@ -81,11 +81,10 @@ enum IssueFor {
 /// reads it once ([`Paykit::lists_turn`]). A call for one starts with nothing read.
 #[derive(Default)]
 struct ListRun {
-    /// The deny list was read again in this turn if that was due
-    /// ([`Paykit::refuse_list_while_held`]).
-    deny_list_read: bool,
-    /// The refusal of a new list since a read of the deny list failed in this call.
-    deny_list_failed: Option<crate::PaykitError>,
+    /// The one look of this turn at the deny list ([`Paykit::look_at_deny_list`]), or why it
+    /// failed. A turn is one batch, so all its new lists are judged as at that moment, also if
+    /// the copy gets due before the last of them.
+    deny: Option<Result<()>>,
     /// The endpoints of each list this app holds, by its counterparty, once one was compared
     /// with them in this turn ([`Paykit::refuse_reused_endpoint`]).
     offers: Option<BTreeMap<[u8; 32], ChosenEndpoints>>,
@@ -1186,7 +1185,10 @@ impl Paykit {
     /// again by itself, and no further version for that counterparty is signed before it is
     /// decided. Those whose counter is known are kept behind it. Every other list has the reason
     /// the call stopped for as its answer: it stays owed, and a later call or receive brings it.
-    /// Only a new list the copy of the deny list is too old to judge isn't stored: call again.
+    ///
+    /// The new lists of a turn share one look at the deny list, so one may be judged on a copy
+    /// that became due during that turn. If the look failed, that is the answer of each of them,
+    /// and nothing of such a list is stored: call again.
     ///
     /// # Errors
     ///
@@ -1208,7 +1210,7 @@ impl Paykit {
         // Other calls and the time since the last turn can have changed these. What stopped the
         // call stays, so a Dispatch that doesn't answer is waited for once.
         let run = &mut call.run;
-        (run.deny_list_read, run.offers, run.queued) = (false, None, None);
+        (run.deny, run.offers, run.queued) = (None, None, None);
         if let Some((batch, _)) = run.unanswered {
             // Only a batch known to be settled shows that the Dispatch answered since.
             let status = self.app.kept_batch(batch).await;
@@ -1466,26 +1468,36 @@ impl Paykit {
         Ok(choice)
     }
 
-    /// [`Paykit::refuse_while_sends_held`] for a list. The deny list is read once in a turn at
-    /// most, and not at all once the call lost the Dispatch or such a read failed: only a copy
-    /// that isn't due then decides (Paykit spec 8.4, "Blocked counterparties").
+    /// [`Paykit::refuse_while_sends_held`] for a list, on the one look of its turn at the deny
+    /// list (Paykit spec 8.4, "Blocked counterparties").
     async fn refuse_list_while_held(
         &mut self,
         recipient: &[u8; 32],
         run: &mut ListRun,
     ) -> Result<()> {
-        if let Some(error) = run.deny_list_failed.as_ref().or(run.stopped()) {
-            if !self.deny_copy_is_fresh().await? {
-                return Err(error.clone());
-            }
-        } else if !run.deny_list_read {
-            if let Some(error) = self.read_lists_when_due().await? {
-                run.note(&error);
-                run.deny_list_failed = self.require_sends_allowed(recipient).await.err();
-            }
-            run.deny_list_read = true;
-        }
+        let look = match run.deny.take() {
+            Some(look) => look,
+            None => self.look_at_deny_list(run).await,
+        };
+        run.deny.insert(look).clone()?;
         self.require_sends_allowed(recipient).await
+    }
+
+    /// Read the deny list again if it is due, unless the call lost the Dispatch: then only a copy
+    /// that isn't due can be judged.
+    async fn look_at_deny_list(&mut self, run: &mut ListRun) -> Result<()> {
+        if let Some(error) = run.stopped() {
+            let fresh = self.deny_copy_is_fresh().await?;
+            return if fresh { Ok(()) } else { Err(error.clone()) };
+        }
+        let mut failed = None;
+        let read = self.read_lists_when_due(&mut failed).await;
+        // Noted before a store failure can end the look: the Dispatch isn't waited for again.
+        if let Some(error) = &failed {
+            run.note(error);
+        }
+        read?;
+        failed.map_or(Ok(()), |_| Err(self.deny_copy_unknown()))
     }
 
     /// Refuse a changed set that offers a payload twice, or shares one with a set this app

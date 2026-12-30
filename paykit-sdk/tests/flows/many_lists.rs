@@ -1,6 +1,7 @@
 //! Many Private Payment Lists shared or taken back in one call (Paykit spec 8.4, 8.4.1): each
 //! with an answer of its own, by the rules of a call for one.
 
+use crate::blocked::AgingStore;
 use crate::common::{
     inject_raw_value, put_sealed_at, store, ListsStore, ReadHook, World, BOB_ORIGIN, HOUR_MS,
 };
@@ -24,6 +25,7 @@ use pubky_dispatch_client::transport::Transport;
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
 use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 /// `count` counterparties that have published no `identity.json`.
@@ -775,6 +777,69 @@ async fn test_many_lists_refuse_one_blocked_between_two_turns() {
     assert!(w.bob.dispatch().record(&at).is_none());
 }
 
+/// The copy of the deny list gets due between two new lists of a turn. They share the one look of
+/// the turn all the same: it isn't read again before the next turn.
+#[tokio::test]
+async fn test_many_lists_of_a_turn_share_one_look_at_the_deny_list() {
+    let w = World::new();
+    let aging = AgingStore::new(&w, b"p/paykit/lrec/");
+    let mut shop = contacts_shop(&w, Arc::clone(&aging) as Arc<dyn StateStore>).await;
+    shop.allow_list().await.unwrap();
+    let mut call = ListsCall::new(share_all(&payers(&w, 24)));
+    for looks in [0, 1, 1] {
+        aging.armed.store(true, Ordering::SeqCst);
+        let from = w.router.log().len();
+        messages(shop.lists_turn(&mut call).await.unwrap());
+        assert!(!aging.armed.load(Ordering::SeqCst));
+        assert_eq!(asked(&w, from, "/allow"), looks);
+    }
+    assert!(call.is_done());
+}
+
+/// The store fails at any read of the time of the copy, while the turn's look finds no Dispatch
+/// or after it: the look has one outcome, which every new list of the turn has as its answer.
+#[tokio::test]
+async fn test_many_lists_of_a_turn_share_what_failed_at_the_deny_list() {
+    let mut kinds = Vec::new();
+    for after in 0..4 {
+        let w = World::new();
+        let faulty = Arc::new(FaultStore::new(store(), StoreFault::None));
+        let mut shop = contacts_shop(&w, Arc::clone(&faulty) as Arc<dyn StateStore>).await;
+        w.clock.advance_ms(LISTS_REFRESH_MS);
+        w.router.remove(BOB_ORIGIN);
+        faulty.fail_get(b"p/paykit/lr", after);
+        let mut call = ListsCall::new(share_all(&payers(&w, 8)));
+        let refused = errors(shop.lists_turn(&mut call).await.unwrap());
+        assert_eq!(refused.len(), 8);
+        for (place, error) in &refused {
+            assert_eq!(*error, refused[0].1, "failing read {after}, list {place}");
+        }
+        kinds.push(refused[0].1.refusal().is_some());
+    }
+    // The failure of the look itself, and with the store well the refusal it came to.
+    assert_eq!((kinds.first(), kinds.last()), (Some(&false), Some(&true)));
+}
+
+/// The look finds no Dispatch, and the store then fails to drop the time of the copy, which so
+/// stays known and due. The Dispatch is lost for the call all the same: no turn asks it again.
+#[tokio::test]
+async fn test_many_lists_wait_once_when_the_store_fails_after_the_deny_list() {
+    let w = World::new();
+    let lists = Arc::new(ListsStore::default());
+    let mut shop = contacts_shop(&w, Arc::clone(&lists) as Arc<dyn StateStore>).await;
+    w.clock.advance_ms(LISTS_REFRESH_MS);
+    w.router.remove(BOB_ORIGIN);
+    lists.fail_forgetting_once();
+    let from = w.router.log().len();
+    let mut call = ListsCall::new(share_all(&payers(&w, 16)));
+    while !call.is_done() {
+        let refused = errors(shop.lists_turn(&mut call).await.unwrap());
+        assert_eq!(refused.len(), 8);
+        assert!(refused.iter().all(|(_, one)| *one == refused[0].1));
+        assert_eq!(w.router.log().len(), from + 1);
+    }
+}
+
 /// The Dispatch goes away between two turns, and the deny list is due. The call waits for it
 /// once: every new list is refused without a copy to judge by, and the withdrawals beside them
 /// ask nothing either.
@@ -797,10 +862,10 @@ async fn test_many_lists_wait_once_for_a_deny_list_that_is_due() {
         assert_eq!(w.router.log().len(), from + 1);
     }
     assert_eq!(refused.len(), 16);
+    // The new lists of the turn that looked, and all others once the Dispatch is lost.
     for (place, (_, error)) in refused.iter().enumerate() {
-        let withdrawn = (4..8).contains(&place);
         let not_now = matches!(error.refusal(), Some(Refusal::NotNow(_)));
-        assert_eq!(not_now, !withdrawn, "{place}: {error:?}");
+        assert_eq!(not_now, place < 4, "{place}: {error:?}");
     }
 }
 
@@ -864,8 +929,8 @@ async fn test_many_lists_store_failure_at_the_deny_list_fails_only_the_new_list(
     messages(queue(&mut shop, &new, share_all(&new)).await);
 }
 
-/// The deny list is too large for the app's store, so no read of it can be kept. The call reads
-/// it once and refuses every new list; the withdrawal, which needs none, is made.
+/// The deny list is too large for the app's store, so no read of it can be kept. Each turn reads
+/// it once and refuses its new lists; the withdrawal, which needs none, is made.
 #[tokio::test]
 async fn test_many_lists_withdraw_while_the_deny_list_is_too_large() {
     let w = World::new();
@@ -887,7 +952,7 @@ async fn test_many_lists_withdraw_while_the_deny_list_is_too_large() {
     for (_, error) in refused {
         assert!(matches!(error.refusal(), Some(Refusal::NotNow(_))));
     }
-    assert_eq!(asked(&w, from, "/allow"), 1);
+    assert_eq!(asked(&w, from, "/allow"), 2);
 }
 
 /// The copy of the deny list is due again as soon as it was read, here since the store shows no

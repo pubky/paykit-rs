@@ -4746,20 +4746,24 @@ impl Paykit {
     /// error.
     pub(crate) async fn refresh_lists_when_due(&mut self) -> crate::error::Result<()> {
         // A read that failed is no error of the caller's: the copy it leaves unknown decides.
-        self.read_lists_when_due().await.map(|_failed| ())
+        self.read_lists_when_due(&mut None).await
     }
 
-    /// [`Paykit::refresh_lists_when_due`], which tells why the read failed, if it did.
-    pub(crate) async fn read_lists_when_due(&mut self) -> crate::error::Result<Option<AppError>> {
+    /// [`Paykit::refresh_lists_when_due`], with why the read failed in `failed`, also when the
+    /// store then fails.
+    pub(crate) async fn read_lists_when_due(
+        &mut self,
+        failed: &mut Option<AppError>,
+    ) -> crate::error::Result<()> {
         if !reads_lists(self.app.cert().scopes()) {
-            return Ok(None);
+            return Ok(());
         }
         self.lists_due_after_unblocks().await?;
         let now = self.now();
         // Before a provider loss's list step no copy is fresh, and a read only adds to it
         // ([`Paykit::loss_lists`]).
         if !self.lists_read_adds().await? {
-            return Ok(None);
+            return Ok(());
         }
         let last = self.lists_read_at().await?;
         // A read time that no longer counts, from before the identity's current provider loss,
@@ -4776,27 +4780,29 @@ impl Paykit {
             && !Box::pin(self.missed_widening_unread()).await?
             && self.local_get::<u64>(key::LISTS_TOLD).await?.is_none()
         {
-            return Ok(None);
+            return Ok(());
         }
         if self.floor_write_is_kept().await? {
-            return Ok(None);
+            return Ok(());
         }
         match self.read_lists().await? {
             Ok(lists) => match self.record_lists(lists, now).await {
-                Err(error) if crate::floor::is_unreadable_floor(&error) => Ok(None),
-                result => result.map(|_| None),
+                Err(error) if crate::floor::is_unreadable_floor(&error) => Ok(()),
+                result => result.map(|_| ()),
             },
             Err(error) if lists_not_kept(&error) => {
-                self.lists_read_not_kept().await.map(|()| Some(error))
+                *failed = Some(error);
+                self.lists_read_not_kept().await
             }
             Err(error @ (AppError::Alarm(_) | AppError::Store(_))) => Err(error.into()),
             Err(error) => {
+                *failed = Some(error);
                 // The call reads the time no more ([`crate::send_holds::DeliveryClock`]).
                 self.protocol.delivery.read_failed();
                 if last.is_some() {
                     self.local_delete(key::LISTS_READ).await?;
                 }
-                Ok(Some(error))
+                Ok(())
             }
         }
     }
@@ -5789,16 +5795,19 @@ impl Paykit {
             // A copy that can't tell: an own block or unblock settled since, or a block in a
             // copy due for a read. A read of the lists judges it; no block for the user to
             // lift.
-            None => Err(self.wait_unless_paused(
-                crate::error::Refusal::NotNow(crate::NotNowReason::ReadAgain(DENY_COPY_UNKNOWN))
-                    .into(),
-            )),
+            None => Err(self.deny_copy_unknown()),
             Some(true) => Err(crate::error::Refusal::HeldForUser(
                 crate::HeldForUserReason::CounterpartyBlocked(SENDS_BLOCKED),
             )
             .into()),
             Some(false) => Ok(()),
         }
+    }
+
+    /// Refused while the copy of the deny list can't tell, which a read of the lists clears.
+    pub(crate) fn deny_copy_unknown(&self) -> crate::PaykitError {
+        let again = crate::NotNowReason::ReadAgain(DENY_COPY_UNKNOWN);
+        self.wait_unless_paused(crate::error::Refusal::NotNow(again).into())
     }
 
     /// Whether the copy of the deny list decides `pubky` blocked: `Some(true)` only from a
