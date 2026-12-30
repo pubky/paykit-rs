@@ -22,6 +22,9 @@ const SIZES: [usize; 3] = [1, 20, 70];
 /// The entries a batch holds (Dispatch wire 6.4): a contact added, a list or a withdrawal.
 const ENTRIES: u64 = 8;
 
+/// The batches of contacts that go at the same time.
+const AT_ONCE: u64 = 4;
+
 const MANY: Action = Action {
     name: "many_contacts_at_once",
     what: "the wallet makes one call for many contacts",
@@ -224,21 +227,24 @@ async fn many_contacts(lab: &Lab) -> TestResult {
         // one by one.
         let counters = if count < 4 { contacts } else { 2 };
         let lists = counters + contacts.div_ceil(ENTRIES);
+        let batches = contacts.div_ceil(ENTRIES);
+        let turns = batches.div_ceil(AT_ONCE);
         // More than four contacts: one read of the lists, and only what is there is written.
-        let removal = if count > 4 { 1 } else { 0 } + contacts.div_ceil(ENTRIES);
-        for (cost, most) in [
-            (added, contacts.div_ceil(ENTRIES)),
-            (shared, lists + 1),
-            (withdrawn, lists),
-            (removed, removal),
+        let read = u64::from(count > 4);
+        for (cost, most, rounds) in [
+            (added, batches, turns),
+            (shared, lists + 1, shared.own),
+            (withdrawn, lists, withdrawn.own),
+            (removed, read + batches, read + turns),
         ] {
             assert!(cost.own <= most, "{count} contacts: {} of {most}", cost.own);
-            // Every request waits for the one before it, and no contact's server is asked.
-            assert_eq!((cost.rounds, cost.theirs), (cost.own, 0));
+            // Only the batches of a turn go at the same time, and no contact's server is asked.
+            assert_eq!((cost.rounds, cost.theirs), (rounds, 0));
         }
-        // Each batch is saved, marked as sent and answered, and all messages to its contacts are
-        // queued in one commit: a payment that waits for the turn waits for each commit.
-        assert_eq!(added.commits, 4 * contacts.div_ceil(ENTRIES), "{added:?}");
+        // The batches of a turn are saved in one commit, marked as sent in one, and the messages
+        // to their contacts are queued in one. Only the answers take a commit each. A payment that
+        // waits for the turn waits for all of these.
+        assert_eq!(added.commits, 3 * turns + batches, "{added:?}");
         // One look for each batch at the lists shared before, or at the queued messages: both
         // grow with the contacts.
         for looks in [shared.scans("p/paykit/lrec/"), withdrawn.scans("out/")] {

@@ -1,11 +1,12 @@
 //! Many contacts added or removed in one call (Dispatch spec 7; Dispatch wire 6.4): in few
 //! requests, with an answer for each, and with the rules of a call for one.
 
-use crate::common::{asked as windows, store, World, BOB_ORIGIN};
+use crate::common::{asked as windows, draft, store, World, BOB_ORIGIN};
 use crate::publishing::contacts_shop;
 use crate::sends::{asked, nobody};
-use paykit_sdk::{AppScopes, Paykit, PaykitError, PeerAnswer, PeersCall};
+use paykit_sdk::{AppScopes, PayOptions, PayOutcome, Paykit, PaykitError, PeerAnswer, PeersCall};
 use pubky_dispatch_client::app::{AppError, RecoveryStep, Refusal as ClientRefusal};
+use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_core::http::ErrorCode;
 
@@ -143,15 +144,16 @@ async fn test_many_contacts_one_refused_fails_alone() {
     assert_eq!(asked(&w, from, "/ops"), 1);
 }
 
-/// A batch whose answer is lost is kept for all its contacts. The later ones are kept behind it
-/// with no request, so the Dispatch is waited for once. Every contact goes in once it answers,
-/// and is asked once.
+/// A batch whose answer is lost is kept for all its contacts, and those sent with it are decided
+/// by their own answers. The later ones are kept behind it with no request, so the Dispatch is
+/// waited for once. Every contact goes in once it answers, and is asked once.
 #[tokio::test]
 async fn test_many_contacts_unanswered_wait_once_and_go_later() {
     for applied in [true, false] {
         let w = World::new();
         let mut shop = contacts_shop(&w, store()).await;
-        let contacts = contacts(&w, 20);
+        let contacts = contacts(&w, 40);
+        let without_answer = [all(8), (32..40).collect()].concat();
         let path = "/ops".to_owned();
         w.bob.dispatch().fail_next(if applied {
             Fault::LoseAnswer { path }
@@ -160,25 +162,28 @@ async fn test_many_contacts_unanswered_wait_once_and_go_later() {
         });
         let from = w.router.log().len();
         let added = keep(&mut shop, &contacts).await;
-        assert_eq!(refused(&contacts, &added), all(20), "applied {applied}");
-        let kept = |answer: &PeerAnswer| {
-            let error = answer.answer.as_ref().unwrap_err();
-            error.kept_batch().unwrap()
-        };
-        let batches: Vec<_> = added.iter().map(kept).collect();
+        assert_eq!(
+            refused(&contacts, &added),
+            without_answer,
+            "applied {applied}"
+        );
+        let errors = added.iter().filter_map(|one| one.answer.as_ref().err());
+        let batches: Vec<_> = errors.map(|error| error.kept_batch().unwrap()).collect();
         let distinct: std::collections::BTreeSet<_> = batches.iter().collect();
-        assert_eq!(distinct.len(), 3);
-        assert_eq!(asked(&w, from, "/ops"), 1, "applied {applied}");
-        for contact in &contacts {
-            assert!(windows(&shop, contact).await.is_empty());
+        assert_eq!(distinct.len(), 2);
+        assert_eq!(asked(&w, from, "/ops"), 4, "applied {applied}");
+        // Only those the Dispatch answered for are asked so far.
+        for (place, contact) in contacts.iter().enumerate() {
+            let asks = u64::from(!without_answer.contains(&place));
+            assert_eq!(w.homeserver.identity_reads(contact), asks, "{place}");
         }
 
         // The host sends what is kept, and the same call again adds nothing twice.
         send_kept(&mut shop).await;
-        assert_eq!(admitted(&shop, &contacts).await, all(20));
+        assert_eq!(admitted(&shop, &contacts).await, all(40));
         let added = keep(&mut shop, &contacts).await;
         assert_eq!(refused(&contacts, &added), [0; 0], "applied {applied}");
-        assert_eq!(admitted(&shop, &contacts).await, all(20));
+        assert_eq!(admitted(&shop, &contacts).await, all(40));
         shop.flush().await.unwrap();
         for contact in &contacts {
             assert_eq!(windows(&shop, contact).await.len(), 0);
@@ -188,34 +193,40 @@ async fn test_many_contacts_unanswered_wait_once_and_go_later() {
 }
 
 /// While the own Dispatch can't be reached, a call for many waits as long as one for a single
-/// contact.
+/// contact: only the batches of its first turn try, at the same time.
 #[tokio::test]
 async fn test_many_contacts_without_a_dispatch_wait_once() {
-    let mut made = Vec::new();
-    for count in [1, 20] {
+    for (count, tries) in [(1, 1), (40, 4)] {
         let w = World::new();
         let mut shop = contacts_shop(&w, store()).await;
         let contacts = contacts(&w, count);
         w.router.remove(BOB_ORIGIN);
         let from = w.router.log().len();
-        let added = keep(&mut shop, &contacts).await;
+        let mut adding = PeersCall::keep(&contacts);
+        let mut added = shop.peers_turn(&mut adding).await.unwrap();
+        assert_eq!(w.router.log().len() - from, tries);
+        added.extend(all_turns(&mut shop, adding).await);
         assert_eq!(refused(&contacts, &added), all(count));
+        assert_eq!(w.router.log().len() - from, tries);
+        // The removal tries the first of the additions kept, which goes before it.
         let removed = remove(&mut shop, &contacts).await;
         assert_eq!(refused(&contacts, &removed), all(count));
-        made.push(w.router.log().len() - from);
+        assert_eq!(w.router.log().len() - from, tries + 1);
         // Nothing of a removal that didn't go is kept, for a single one as for many: the
         // additions made before it go once the Dispatch answers, and the next call removes them.
         let kept = |one: &PeerAnswer| one.answer.as_ref().is_err_and(|e| e.kept_batch().is_some());
         assert!(added.iter().all(kept));
         assert!(!removed.iter().any(kept));
         w.router.add_dispatch(BOB_ORIGIN, w.bob.dispatch());
+        // A read sends the first few of them, and the host the rest.
         Box::pin(shop.receive(None)).await.unwrap();
+        assert_eq!(admitted(&shop, &contacts).await, all(count.min(32)));
+        send_kept(&mut shop).await;
         assert_eq!(admitted(&shop, &contacts).await, all(count));
         let removed = remove(&mut shop, &contacts).await;
         assert_eq!(refused(&contacts, &removed), [0; 0]);
         none_there(&mut shop).await;
     }
-    assert_eq!(made[0], made[1]);
 }
 
 /// A removal reads the lists once and takes what is there, eight entries to a request: both reasons
@@ -225,22 +236,17 @@ async fn test_many_contacts_removed_lose_both_reasons() {
     let w = World::new();
     let mut shop = contacts_shop(&w, store()).await;
     let contacts = contacts(&w, 24);
-    let added = keep(&mut shop, &contacts[..13]).await;
-    assert_eq!(refused(&contacts[..13], &added), [0; 0]);
-    for contact in &contacts[7..14] {
+    let added = keep(&mut shop, &contacts[..12]).await;
+    assert_eq!(refused(&contacts[..12], &added), [0; 0]);
+    for contact in &contacts[7..11] {
         shop.app_mut().invite(contact).await.unwrap();
     }
     shop.block(&contacts[0]).await.unwrap();
     let from = w.router.log().len();
-    let mut removing = PeersCall::remove(&contacts);
-    // Seven have one entry each. The eighth has two, for which this request has no room.
-    let removed = shop.peers_turn(&mut removing).await.unwrap();
-    assert_eq!(refused(&contacts[..7], &removed), [0; 0]);
-    assert_eq!(read_and_written(&w, from), (1, 1));
-    let eighth = shop.app().allow_reasons(&contacts[7]).await.unwrap();
-    assert_eq!(eighth.len(), 2);
-    let removed = all_turns(&mut shop, removing).await;
-    assert_eq!(refused(&contacts[7..], &removed), [0; 0]);
+    let removed = remove(&mut shop, &contacts).await;
+    assert_eq!(refused(&contacts, &removed), [0; 0]);
+    // Seven have one entry each. The eighth has two, for which that request has no room, so the
+    // sixteen entries take three.
     assert_eq!(read_and_written(&w, from), (1, 3));
     assert_eq!(w.router.log().len(), from + 4);
     assert_eq!(admitted(&shop, &contacts).await, [0; 0]);
@@ -296,16 +302,16 @@ async fn test_many_contacts_removal_whose_lists_cant_be_read_writes_nothing() {
 async fn test_many_contacts_added_during_a_removal_are_removed() {
     let w = World::new();
     let mut shop = contacts_shop(&w, store()).await;
-    let contacts = contacts(&w, 24);
-    keep(&mut shop, &contacts[..16]).await;
+    let contacts = contacts(&w, 48);
+    keep(&mut shop, &contacts[..40]).await;
     let from = w.router.log().len();
     let mut removing = PeersCall::remove(&contacts);
     shop.peers_turn(&mut removing).await.unwrap();
-    shop.app_mut().invite(&contacts[9]).await.unwrap();
-    shop.app_mut().invite(&contacts[20]).await.unwrap();
-    shop.keep_peer(&contacts[21]).await.unwrap();
+    shop.app_mut().invite(&contacts[33]).await.unwrap();
+    shop.app_mut().invite(&contacts[44]).await.unwrap();
+    shop.keep_peer(&contacts[45]).await.unwrap();
     let removed = all_turns(&mut shop, removing).await;
-    assert_eq!(refused(&contacts[8..], &removed), [0; 0]);
+    assert_eq!(refused(&contacts[32..], &removed), [0; 0]);
     assert_eq!(asked(&w, from, "/allow"), 1);
     none_there(&mut shop).await;
 
@@ -313,9 +319,11 @@ async fn test_many_contacts_added_during_a_removal_are_removed() {
     let from = w.router.log().len();
     refuse_next(&w, ErrorCode::QuotaExceeded);
     let removed = remove(&mut shop, &contacts).await;
-    assert_eq!(refused(&contacts, &removed), [0; 0]);
-    // The refused request, its eight contacts one by one, and the others.
-    assert_eq!(read_and_written(&w, from), (2, 1 + 8 + 2));
+    // Those sent with the refused request have their answers first.
+    let answered = [&contacts[8..32], &contacts[..8], &contacts[32..]].concat();
+    assert_eq!(refused(&answered, &removed), [0; 0]);
+    // The refused request and three others, its eight contacts one by one, and the rest.
+    assert_eq!(read_and_written(&w, from), (2, 4 + 8 + 2));
     none_there(&mut shop).await;
 }
 
@@ -383,17 +391,20 @@ async fn test_many_contacts_refused_caller_is_asked_once() {
     ] {
         let w = World::new();
         let mut shop = contacts_shop(&w, store()).await;
-        let contacts = contacts(&w, 20);
+        let contacts = contacts(&w, 72);
         let mut adding = PeersCall::keep(&contacts);
         shop.peers_turn(&mut adding).await.unwrap();
         refuse_next(&w, code);
         let from = w.router.log().len();
         let added = shop.peers_turn(&mut adding).await.unwrap();
         assert!(adding.is_done(), "{code:?}");
-        assert_eq!(refused(&contacts[8..], &added), all(12), "{code:?}");
-        assert_eq!(codes(&added), [Some(code); 12]);
-        assert_eq!(asked(&w, from, "/ops"), 1, "{code:?}");
-        assert_eq!(admitted(&shop, &contacts).await, all(8), "{code:?}");
+        // The three requests sent with the refused one have their own answers.
+        let told = [all(8), (32..40).collect()].concat();
+        assert_eq!(refused(&contacts[32..], &added), told, "{code:?}");
+        assert_eq!(codes(&added), [Some(code); 16]);
+        assert_eq!(asked(&w, from, "/ops"), 4, "{code:?}");
+        let there = [all(32), (40..64).collect()].concat();
+        assert_eq!(admitted(&shop, &contacts).await, there, "{code:?}");
     }
 }
 
@@ -405,10 +416,10 @@ async fn test_many_contacts_of_a_stopped_or_paused_wallet_are_decided_at_once() 
         let w = World::new();
         let scopes = AppScopes::new().pay().manage_contacts().build().unwrap();
         let mut wallet = w.join(&w.alice, "wallet", scopes).await;
-        let contacts = contacts(&w, 36);
-        keep(&mut wallet, &contacts[..20]).await;
-        let mut adding = PeersCall::keep(&contacts[20..]);
-        let mut removing = PeersCall::remove(&contacts[..20]);
+        let contacts = contacts(&w, 60);
+        keep(&mut wallet, &contacts[..44]).await;
+        let mut adding = PeersCall::keep(&contacts[44..]);
+        let mut removing = PeersCall::remove(&contacts[..44]);
         wallet.peers_turn(&mut removing).await.unwrap();
         let expected = if paused {
             // The same wallet, restored on another device from a backup.
@@ -439,52 +450,95 @@ async fn test_many_contacts_of_a_stopped_or_paused_wallet_are_decided_at_once() 
     }
 }
 
-/// Each turn is one request, so whatever waits for the wallet goes after the request under way.
-/// What a turn learned holds for the next ones: a Dispatch that doesn't answer is waited for
-/// once in the whole call, whatever goes between its turns.
+/// A turn is over once its four requests are, so whatever waits for the wallet goes then. What a
+/// turn learned holds for the next ones: a Dispatch that doesn't answer is waited for once in the
+/// whole call, whatever goes between its turns.
 #[tokio::test]
-async fn test_many_contacts_let_other_calls_go_between_two_requests() {
+async fn test_many_contacts_let_other_calls_go_between_two_turns() {
     let w = World::new();
     let mut shop = contacts_shop(&w, store()).await;
-    let contacts = contacts(&w, 20);
+    let contacts = contacts(&w, 40);
     let from = w.router.log().len();
     let mut adding = PeersCall::keep(&contacts);
     let added = shop.peers_turn(&mut adding).await.unwrap();
-    assert_eq!(refused(&contacts[..8], &added), [0; 0]);
-    assert_eq!(asked(&w, from, "/ops"), 1);
-    assert_eq!(admitted(&shop, &contacts).await, all(8));
+    assert_eq!(refused(&contacts[..32], &added), [0; 0]);
+    assert_eq!(asked(&w, from, "/ops"), 4);
+    assert_eq!(admitted(&shop, &contacts).await, all(32));
 
-    // The Dispatch refuses the second batch: its contacts go one by one, each in its own turn.
+    // The Dispatch refuses the last batch: its contacts go one by one, four in a turn.
     refuse_next(&w, ErrorCode::QuotaExceeded);
     assert!(shop.peers_turn(&mut adding).await.unwrap().is_empty());
-    assert_eq!(asked(&w, from, "/ops"), 2);
-    for contact in &contacts[8..16] {
+    assert_eq!(asked(&w, from, "/ops"), 5);
+    for contacts in contacts[32..].chunks(4) {
         let added = shop.peers_turn(&mut adding).await.unwrap();
-        assert_eq!(refused(&[*contact], &added), [0; 0]);
+        assert_eq!(refused(contacts, &added), [0; 0]);
     }
-    let added = shop.peers_turn(&mut adding).await.unwrap();
-    assert_eq!(refused(&contacts[16..], &added), [0; 0]);
-    assert_eq!(asked(&w, from, "/ops"), 11);
+    assert_eq!(asked(&w, from, "/ops"), 13);
     assert!(adding.is_done());
 
-    // The first removal gets no answer. The read of another call goes after it, and the rest of
-    // the removals are kept behind it, with no request of their own.
+    // The first removal gets no answer, and those sent with it do. The read of another call goes
+    // after them, and the rest of the removals are kept, with no request of their own.
     w.bob.dispatch().fail_next(Fault::Unanswered {
         path: "/ops".into(),
         after: 0,
     });
     let from = w.router.log().len();
     let mut removing = PeersCall::remove(&contacts);
-    let mut turns = Vec::new();
-    while !removing.is_done() {
-        let removed = shop.peers_turn(&mut removing).await.unwrap();
-        assert!(removed.iter().all(|one| one.answer.is_err()));
-        assert!(shop.kept_peer(&contacts[0]).await.is_ok());
-        turns.push(removed.len());
-    }
+    let removed = shop.peers_turn(&mut removing).await.unwrap();
+    assert_eq!(refused(&contacts[..32], &removed), all(8));
+    assert!(shop.kept_peer(&contacts[0]).await.is_ok());
     // What the lists show can't be relied on behind a kept batch: both reasons go then.
-    assert_eq!(turns, [8, 4, 4, 4]);
-    assert_eq!(read_and_written(&w, from), (1, 1));
+    let removed = shop.peers_turn(&mut removing).await.unwrap();
+    assert_eq!(refused(&contacts[32..], &removed), all(8));
+    let batches = removed.iter().map(|one| {
+        let error = one.answer.as_ref().unwrap_err();
+        error.kept_batch().unwrap()
+    });
+    let batches: std::collections::BTreeSet<_> = batches.collect();
+    assert_eq!(batches.len(), 2);
+    assert!(removing.is_done());
+    assert_eq!(read_and_written(&w, from), (1, 4));
     send_kept(&mut shop).await;
     assert_eq!(admitted(&shop, &contacts).await, [0; 0]);
+}
+
+/// A payment made after a turn that got no answers waits for the four batches of that turn, and not
+/// for more: each goes again once, before the payment's own writes.
+#[tokio::test]
+async fn test_many_contacts_without_an_answer_keep_a_payment_waiting_for_one_turn() {
+    let w = World::new();
+    let mut wallet = crate::blocked_return::contacts_wallet(&w, store()).await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let request = shop.send_request(w.alice_id(), draft("1", w.clock.now_ms()));
+    let request = request.await.unwrap().request.unwrap();
+    wallet.receive(None).await.unwrap();
+    let contacts = contacts(&w, 32);
+    for _ in 0..4 {
+        let path = "/ops".into();
+        w.alice.dispatch().fail_next(Fault::LoseAnswer { path });
+    }
+    let added = keep(&mut wallet, &contacts).await;
+    assert_eq!(refused(&contacts, &added), all(32));
+
+    let from = w.router.log().len();
+    let paid = wallet.pay_request(&request, PayOptions::default()).await;
+    // Its claim is kept behind the other three, and goes in the turn that sends those.
+    assert!(paid.outcome.unwrap_err().kept_batch().is_some());
+    assert_eq!(asked(&w, from, "/ops"), 1);
+    send_kept(&mut wallet).await;
+    assert_eq!(asked(&w, from, "/ops"), 5);
+    assert_eq!(admitted(&wallet, &contacts).await, all(32));
+    // Nothing was paid with it, so that try ends, and the next one waits for nothing.
+    let ended = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(ended.as_slice(), [PayOutcome::Failed { .. }]),
+        "{ended:?}"
+    );
+    let paid = wallet.pay_request(&request, PayOptions::default()).await;
+    assert!(
+        matches!(paid.outcome, Ok(PayOutcome::Paid { .. })),
+        "{:?}",
+        paid.outcome
+    );
 }

@@ -2,9 +2,10 @@
 //! [`MAX_BATCH_ENTRIES`] operations in one signed batch (Dispatch wire 6.4), so adding or
 //! removing many contacts takes a request for each batch instead of one for each contact.
 //!
-//! A call goes in turns, each with one batch ([`Paykit::peers_turn`]), and whatever else waits
-//! for the app goes between two of them. What a turn learns of the Dispatch holds for the rest
-//! of the call ([`PeersCall`]), so one that doesn't answer is waited for once.
+//! A call goes in turns, each with a few batches that are sent at the same time
+//! ([`Paykit::peers_turn`]), and whatever else waits for the app goes between two of them. What a
+//! turn learns of the Dispatch holds for the rest of the call ([`PeersCall`]), so one that doesn't
+//! answer is waited for once.
 //!
 //! A batch applies whole or not at all, and each contact still gets its own answer:
 //! - refused for what it holds, its contacts go one by one in the next turns, so an entry the
@@ -46,6 +47,18 @@ enum Change {
     Keep,
     /// Remove each reason it is admitted for (Dispatch spec 7).
     Remove,
+}
+
+/// The most batches one turn sends at the same time.
+const BATCHES_AT_ONCE: usize = 4;
+
+/// The contacts of one batch.
+#[derive(Default)]
+struct Group {
+    contacts: Vec<[u8; 32]>,
+    batch: OpBatch,
+    /// The contacts to add that weren't admitted before.
+    added: Vec<[u8; 32]>,
 }
 
 /// What a contact can be admitted for (Dispatch spec 7). Each takes an operation to remove.
@@ -144,12 +157,12 @@ pub(crate) fn none_goes_now(error: &AppError) -> bool {
 }
 
 impl Paykit {
-    /// Make the next turn of `call`: one batch, in one request, with up to eight contacts
-    /// (Dispatch wire 6.4), so 200 contacts take 25 requests. A contact to remove that is there for
-    /// both reasons counts twice, and a removal of more than four reads the lists first, in its
-    /// first turn. Call it again until `call` is done, and let whatever else waits for the app go
-    /// first each time: so a payment and a read wait for one turn, and not for a whole import. A
-    /// turn may send one earlier batch again before its own.
+    /// Make the next turn of `call`: up to four batches sent at the same time, each with up to
+    /// eight contacts (Dispatch wire 6.4), so 200 contacts take 25 requests in 7 rounds. A contact
+    /// to remove that is there for both reasons counts twice, and a removal of more than four reads
+    /// the lists first, in its first turn. Call it again until `call` is done, and let whatever else
+    /// waits for the app go first each time: so a payment and a read wait for one turn, and not for
+    /// a whole import. A turn may send one earlier batch again before its own.
     ///
     /// ```
     /// # use paykit_sdk::{Paykit, PeerAnswer, PeersCall};
@@ -163,11 +176,11 @@ impl Paykit {
     /// # }
     /// ```
     ///
-    /// Returns the answers of the contacts it decided, in the order given, one for each contact,
-    /// however often the call names it. It can decide none: after a batch the Dispatch refused,
-    /// its contacts go one by one in the next turns, so one that can't be written keeps no other
-    /// from it. Call again for the contacts whose change the user still wants. A call that is
-    /// dropped leaves undone what its turns didn't hold.
+    /// Returns the answers of the contacts it decided, one for each contact, however often the call
+    /// names it, in the order given but for a batch the Dispatch refused: its contacts are decided
+    /// in the next turns, each in a batch of its own, so one that can't be written keeps no other
+    /// from it. A turn can decide none. Call again for the contacts whose change the user still
+    /// wants. A call that is dropped leaves undone what its turns didn't hold.
     ///
     /// A restored wallet completes its required first read first (Dispatch spec 12.4).
     ///
@@ -187,27 +200,89 @@ impl Paykit {
         // A renewal that comes with the first read may change the scopes.
         Box::pin(self.first_read_before_writing()).await?;
         self.require_manage_contacts()?;
-        let at_once = match call.alone {
-            0 => MAX_BATCH_ENTRIES,
-            _ => 1,
-        };
-        let contacts: Vec<_> = call.left.iter().take(at_once).copied().collect();
-        if contacts.is_empty() {
-            return Ok(Vec::new());
+        let mut groups = Vec::new();
+        let mut placed = 0;
+        let listed = call.change == Change::Remove && self.lists_tell(call).await?;
+        while groups.len() < BATCHES_AT_ONCE && placed < call.left.len() {
+            let group = self.next_group(call, placed, listed).await?;
+            placed += group.contacts.len();
+            groups.push(group);
         }
-        let listed = match call.change {
-            Change::Keep => false,
-            Change::Remove => self.lists_tell(call).await?,
+        let batches = groups.iter_mut().map(|group| {
+            let batch = std::mem::take(&mut group.batch);
+            if call.waits {
+                batch.may_wait()
+            } else {
+                batch
+            }
+        });
+        let written = Box::pin(self.submit_at_once(batches.collect())).await;
+        call.left.drain(..placed);
+        call.alone = call.alone.saturating_sub(placed);
+        let mut errors = written.iter().filter_map(|one| one.as_ref().err());
+        let ends = errors.find(|error| none_goes_now(error)).cloned();
+        let none_goes = match ends {
+            Some(error) => Some(self.told_if_removed(error.into()).await),
+            None => None,
         };
-        let (mut batch, mut added) = (OpBatch::new(), Vec::new());
-        // How many of the contacts are in this batch.
-        let mut group = 0;
-        for contact in contacts {
+        let added = groups.iter().map(|group| group.added.as_slice());
+        self.ask_once_added(added.zip(&written)).await;
+        let (mut answers, mut again) = (Vec::with_capacity(placed), Vec::new());
+        for (group, written) in groups.into_iter().zip(written) {
+            let refused = written.as_ref().is_err_and(|error| {
+                !none_goes_now(error) && refuses_the_batch(error) && group.contacts.len() > 1
+            });
+            if refused {
+                again.extend(group.contacts);
+                continue;
+            }
+            let answer = match (written, &none_goes) {
+                (Ok(()), _) => Ok(()),
+                (Err(error), Some(ends)) if none_goes_now(&error) => Err(ends.clone()),
+                (Err(error), _) => {
+                    call.waits |= error.kept_batch().is_some();
+                    Err(self.told_if_removed(error.into()).await)
+                }
+            };
+            answers.extend(group.contacts.into_iter().map(|peer| PeerAnswer {
+                peer,
+                answer: answer.clone(),
+            }));
+        }
+        if !again.is_empty() {
+            call.listed = false;
+            call.alone = again.len();
+            again
+                .into_iter()
+                .rev()
+                .for_each(|contact| call.left.push_front(contact));
+        }
+        if let Some(error) = none_goes {
+            let answer = Err(error);
+            answers.extend(call.left.drain(..).map(|peer| PeerAnswer {
+                peer,
+                answer: answer.clone(),
+            }));
+        }
+        Ok(answers)
+    }
+
+    /// The next batch of `call` after the `placed` contacts that this turn has in others: as many
+    /// contacts as it holds, or one that goes alone. `listed` says whether a removal goes by the
+    /// lists ([`Self::lists_tell`]).
+    async fn next_group(&self, call: &PeersCall, placed: usize, listed: bool) -> Result<Group> {
+        let at_once = if placed < call.alone {
+            1
+        } else {
+            MAX_BATCH_ENTRIES
+        };
+        let mut group = Group::default();
+        for contact in call.left.iter().skip(placed).take(at_once).copied() {
             let ops = match call.change {
                 Change::Keep => {
                     // Nothing of a contact admitted already was refused.
                     if matches!(self.app.admits(&contact).await, Ok(false)) {
-                        added.push(contact);
+                        group.added.push(contact);
                     }
                     vec![OpKind::AllowPut {
                         pubky: contact,
@@ -227,43 +302,13 @@ impl Paykit {
                     there.into_iter().map(remove).collect()
                 }
             };
-            if batch.len() + ops.len() > MAX_BATCH_ENTRIES {
+            if group.batch.len() + ops.len() > MAX_BATCH_ENTRIES {
                 break;
             }
-            group += 1;
-            batch = ops.into_iter().fold(batch, OpBatch::op);
+            group.contacts.push(contact);
+            group.batch = ops.into_iter().fold(group.batch, OpBatch::op);
         }
-        if call.waits {
-            batch = batch.may_wait();
-        }
-        let written = match batch.is_empty() {
-            true => Ok(()),
-            false => Box::pin(self.submit(batch)).await.map(drop),
-        };
-        let mut decided = group;
-        if let Err(error) = &written {
-            call.waits |= error.kept_batch().is_some();
-            if none_goes_now(error) {
-                decided = call.left.len();
-            } else if group > 1 && refuses_the_batch(error) {
-                call.alone = group;
-                call.listed = false;
-                return Ok(Vec::new());
-            }
-        }
-        call.alone = call.alone.saturating_sub(1);
-        self.ask_once_added([(added.as_slice(), &written)]).await;
-        let answer = match written {
-            Ok(()) => Ok(()),
-            Err(error) => Err(self.told_if_removed(error.into()).await),
-        };
-        let decided = call.left.drain(..decided);
-        Ok(decided
-            .map(|peer| PeerAnswer {
-                peer,
-                answer: answer.clone(),
-            })
-            .collect())
+        Ok(group)
     }
 
     /// Whether a removal goes by the Dispatch's lists, read now unless `call` has read them. Not

@@ -179,7 +179,7 @@ async fn contacts_require_manage_scope(world: &World) -> TestResult {
 
 /// One call adds or removes many contacts, and answers for each entry in the order given, also
 /// for one named twice and for one that names no identity. A call that waits for the wallet
-/// meanwhile goes between two of its requests, and the rest is done all the same.
+/// meanwhile goes between two of its turns, and the rest is done all the same.
 async fn many_contacts_in_one_call(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
@@ -192,7 +192,7 @@ async fn many_contacts_in_one_call(world: &World) -> TestResult {
         Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
     wallet.receive().await?;
     let mut peers: Vec<Vec<u8>> = Vec::new();
-    for n in 0..20 {
+    for n in 0..40 {
         peers.push(world.identity(&format!("many-{n}"))?.public().into());
     }
     peers.push(peers[4].clone());
@@ -215,7 +215,7 @@ async fn many_contacts_in_one_call(world: &World) -> TestResult {
     let (held, added, admitted) = tokio::join!(
         wallet.lend(async |_| ()),
         wallet.keep_peers(peers.clone()),
-        wallet.admits(peers[19].clone()),
+        wallet.admits(peers[39].clone()),
     );
     held?;
     check(added?);
@@ -227,7 +227,7 @@ async fn many_contacts_in_one_call(world: &World) -> TestResult {
     let (held, removed, admitted) = tokio::join!(
         wallet.lend(async |_| ()),
         wallet.remove_peers(peers.clone()),
-        wallet.admits(peers[19].clone()),
+        wallet.admits(peers[39].clone()),
     );
     held?;
     check(removed?);
@@ -240,10 +240,10 @@ async fn many_contacts_in_one_call(world: &World) -> TestResult {
     Ok(())
 }
 
-/// Between two requests of a call for many contacts everything else that waits for the wallet has
+/// Between two turns of a call for many contacts everything else that waits for the wallet has
 /// its turn, a `receive` too. What the user does about a contact then stands, although the call
 /// names that contact a second time further on.
-async fn others_go_between_two_requests(world: &World) -> TestResult {
+async fn others_go_between_two_turns(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let scopes = WalletScopes {
@@ -255,7 +255,7 @@ async fn others_go_between_two_requests(world: &World) -> TestResult {
         Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
     wallet.receive().await?;
     let mut peers: Vec<Vec<u8>> = Vec::new();
-    for n in 0..20 {
+    for n in 0..40 {
         peers.push(world.identity(&format!("between-{n}"))?.public().into());
     }
     let ended = Mutex::new(Vec::new());
@@ -319,14 +319,14 @@ async fn others_go_between_two_requests(world: &World) -> TestResult {
 }
 
 #[test]
-fn test_contacts_many_let_others_go_between_two_requests() {
-    run(Backend::Scripted, others_go_between_two_requests);
+fn test_contacts_many_let_others_go_between_two_turns() {
+    run(Backend::Scripted, others_go_between_two_turns);
 }
 
 /// The host stops waiting for a call for many contacts, as a cancelled Kotlin coroutine does,
-/// while its first request is under way: the call ends after that request, although nothing else
-/// asks for the wallet.
-async fn given_up_in_the_first_request(world: &World) -> TestResult {
+/// while its first requests are under way: the call ends after those, although nothing else asks
+/// for the wallet.
+async fn given_up_in_the_first_turn(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let scopes = WalletScopes {
@@ -338,7 +338,7 @@ async fn given_up_in_the_first_request(world: &World) -> TestResult {
         Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
     wallet.receive().await?;
     let mut peers: Vec<Vec<u8>> = Vec::new();
-    for n in 0..20 {
+    for n in 0..40 {
         peers.push(world.identity(&format!("given-up-{n}"))?.public().into());
     }
     world.hold_back_next("POST", "/ops");
@@ -352,7 +352,7 @@ async fn given_up_in_the_first_request(world: &World) -> TestResult {
     for (place, peer) in peers.iter().enumerate() {
         assert_eq!(
             wallet.admits(peer.clone()).await?,
-            place < 8,
+            place < 32,
             "contact {place}"
         );
     }
@@ -372,8 +372,8 @@ async fn given_up_in_the_first_request(world: &World) -> TestResult {
 }
 
 #[test]
-fn test_contacts_many_given_up_end_after_the_request_under_way() {
-    run(Backend::Scripted, given_up_in_the_first_request);
+fn test_contacts_many_given_up_end_after_the_turn_under_way() {
+    run(Backend::Scripted, given_up_in_the_first_turn);
 }
 
 #[test]
@@ -386,10 +386,10 @@ fn test_contacts_many_in_one_call_on_service() {
     run(Backend::Service, many_contacts_in_one_call);
 }
 
-/// The wallet is closed while a call for many contacts is under way: what its first request did
+/// The wallet is closed while a call for many contacts is under way: what its first turn did
 /// keeps its answers and stays done, and each contact it didn't get to has the error. Only a
 /// call that did nothing fails as a whole.
-async fn closed_between_two_requests(world: &World) -> TestResult {
+async fn closed_between_two_turns(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let scopes = WalletScopes {
@@ -401,7 +401,7 @@ async fn closed_between_two_requests(world: &World) -> TestResult {
         Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
     wallet.receive().await?;
     let mut peers: Vec<Vec<u8>> = Vec::new();
-    for n in 0..20 {
+    for n in 0..40 {
         peers.push(world.identity(&format!("closed-{n}"))?.public().into());
     }
     peers.insert(3, vec![7; 31]);
@@ -425,7 +425,7 @@ async fn closed_between_two_requests(world: &World) -> TestResult {
     );
     held?;
     closed?;
-    assert_eq!(done(added?), 8);
+    assert_eq!(done(added?), 32);
     let refused = wallet.keep_peers(peers.clone()).await;
     assert!(matches!(refused, Err(WalletError::Closed)));
 
@@ -439,8 +439,8 @@ async fn closed_between_two_requests(world: &World) -> TestResult {
         }
         Ok::<_, WalletError>(admitted)
     };
-    assert_eq!(admitted(&wallet).await?, Vec::from_iter(0..8));
-    assert_eq!(done(wallet.keep_peers(peers.clone()).await?), 20);
+    assert_eq!(admitted(&wallet).await?, Vec::from_iter(0..32));
+    assert_eq!(done(wallet.keep_peers(peers.clone()).await?), 40);
     let (held, removed, closed) = tokio::join!(
         wallet.lend(async |_| ()),
         wallet.remove_peers(peers.clone()),
@@ -448,16 +448,16 @@ async fn closed_between_two_requests(world: &World) -> TestResult {
     );
     held?;
     closed?;
-    assert_eq!(done(removed?), 8);
+    assert_eq!(done(removed?), 32);
     let wallet = host.load(app_id).await?;
-    assert_eq!(admitted(&wallet).await?, Vec::from_iter(8..20));
+    assert_eq!(admitted(&wallet).await?, Vec::from_iter(32..40));
     wallet.shutdown().await?;
     Ok(())
 }
 
 #[test]
-fn test_contacts_many_closed_between_two_requests_keep_what_was_done() {
-    run(Backend::Scripted, closed_between_two_requests);
+fn test_contacts_many_closed_between_two_turns_keep_what_was_done() {
+    run(Backend::Scripted, closed_between_two_turns);
 }
 
 /// The read of the lists that a removal begins with gets no answer: the call fails with an error

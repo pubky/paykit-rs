@@ -197,15 +197,18 @@ async fn test_new_contacts_added_one_by_one_are_asked_with_their_own_time() {
         current: serde_json::Value::Null,
     });
     let from = w.clock.now_ms();
-    let contacts = [w.alice_id(), w.carol_id()];
+    // One turn holds four of them.
+    let mut contacts = vec![w.alice_id()];
+    contacts.extend((0..3).map(|n| nobody(&w, &format!("between{n}"))));
+    contacts.push(w.carol_id());
     let mut call = PeersCall::keep(&contacts);
     while !call.is_done() {
         w.clock.advance_ms(1_000);
         let added = shop.peers_turn(&mut call).await.unwrap();
         assert!(added.iter().all(|one| one.answer.is_ok()));
     }
-    // The batch went after one second, alice after two and carol after three.
-    for (contact, after) in contacts.iter().zip([2_000, 3_000]) {
+    // The batch went after one second, alice with the next three after two, and carol after three.
+    for (contact, after) in [(&contacts[0], 2_000), (&contacts[4], 3_000)] {
         let at = Some(from + after);
         assert_eq!(windows(&shop, contact).await, [(at, at)]);
     }
