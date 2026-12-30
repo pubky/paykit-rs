@@ -145,6 +145,8 @@ async fn session_revoked_too(world: &World) -> TestResult {
         wallet.keep_peer(peer.into()).await,
         wallet.remove_kept_peer(peer.into()).await,
         wallet.remove_reply(peer.into()).await,
+        wallet.keep_peers(vec![peer.into()]).await.map(drop),
+        wallet.remove_peers(vec![peer.into()]).await.map(drop),
     ] {
         told(refused, "needs_user", "app_removed");
     }
@@ -189,6 +191,46 @@ async fn block_first(world: &World) -> TestResult {
 fn test_removed_app_is_told_by_a_contact_change_before_any_receive() {
     run(Backend::Scripted, block_first);
     run(Backend::Service, block_first);
+}
+
+/// A call for many contacts is the first thing the Dispatch refuses the app: each contact is told
+/// the removal, and the wallet knows it from then on, also after a restart.
+async fn many_contacts_first(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = WalletScopes {
+        pay: true,
+        manage_contacts: true,
+        ..Default::default()
+    };
+    let (host, wallet, id, mut signer) =
+        Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
+    Box::pin(wallet.receive_and_look_up()).await?;
+    let app_id = fixed(id.clone(), "app id")?;
+    Box::pin(signer.revoke(app_id, None, UserConfirmed::shown_and_confirmed())).await?;
+    let mut peers = Vec::new();
+    for n in 0..20 {
+        peers.push(world.identity(&format!("many-{n}"))?.public().into());
+    }
+    for added in wallet.keep_peers(peers).await? {
+        let told_of = added.error.map_or(Ok(()), Err);
+        told(told_of, "needs_user", "app_removed");
+    }
+    let sign = async |wallet: &NativeWallet| {
+        let signed = wallet.sign_statement("example/v1/link".into(), vec![vec![1]]);
+        told(signed.await, "needs_user", "app_removed");
+    };
+    sign(&wallet).await;
+    wallet.shutdown().await?;
+    let wallet = host.load(id).await?;
+    sign(&wallet).await;
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_removed_app_is_told_by_a_call_for_many_contacts() {
+    run(Backend::Scripted, many_contacts_first);
 }
 
 /// The reply grant of a queued swap request is the first thing the Dispatch refuses the app. The
@@ -329,6 +371,8 @@ async fn refuses_acting(wallet: &NativeWallet, peer: [u8; 32]) {
         keep_peer(peer.into()),
         remove_kept_peer(peer.into()),
         remove_reply(peer.into()),
+        keep_peers(vec![peer.into()]),
+        remove_peers(vec![peer.into()]),
         block(peer.into()),
         unblock(peer.into()),
         allow_list(),

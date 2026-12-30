@@ -11,7 +11,7 @@ use crate::sends::{asked, due, finish, nobody, queue, received};
 use paykit_lib::Kind;
 use paykit_sdk::{
     AppScopes, MessageDelivery, PayOptions, Paykit, PaykitBackup, PaykitConfig, PaykitError,
-    StepAnswer, LISTS_REFRESH_MS,
+    PeersCall, StepAnswer, LISTS_REFRESH_MS,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, PeerWork, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
@@ -180,6 +180,35 @@ async fn test_new_contact_ask_names_the_time_of_the_addition() {
     assert!(at.is_some());
     assert_eq!(windows(&shop, &w.alice_id()).await, [(at, at)]);
     assert_gone(&w, &mut shop).await;
+}
+
+/// Contacts added one by one, since the Dispatch refused the batch that held them all, are each
+/// asked with the time of their own addition.
+#[tokio::test]
+async fn test_new_contacts_added_one_by_one_are_asked_with_their_own_time() {
+    let w = World::new();
+    let (mut shop, _seller) = both(&w).await;
+    let scopes = AppScopes::new().pay().manage_contacts().build().unwrap();
+    let mut carols = w.join(&w.carol, "seller", scopes).await;
+    carols.app_mut().keep_peer(&w.bob_id()).await.unwrap();
+    w.bob.dispatch().fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: ErrorCode::PermissionMissing,
+        current: serde_json::Value::Null,
+    });
+    let from = w.clock.now_ms();
+    let contacts = [w.alice_id(), w.carol_id()];
+    let mut call = PeersCall::keep(&contacts);
+    while !call.is_done() {
+        w.clock.advance_ms(1_000);
+        let added = shop.peers_turn(&mut call).await.unwrap();
+        assert!(added.iter().all(|one| one.answer.is_ok()));
+    }
+    // The batch went after one second, alice after two and carol after three.
+    for (contact, after) in contacts.iter().zip([2_000, 3_000]) {
+        let at = Some(from + after);
+        assert_eq!(windows(&shop, contact).await, [(at, at)]);
+    }
 }
 
 /// An addition without an answer sends no ask, whether it didn't reach the own Dispatch or only

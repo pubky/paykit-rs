@@ -23,9 +23,10 @@ use std::sync::{Mutex, PoisonError};
 
 use paykit_lib::kinds::Kind;
 use pubky_dispatch_client::app::{
-    Delivery, DeliveryView, KeptBatchStatus, PeerWork, PEERS_ASKED_AT_ONCE,
+    AppError, Delivery, DeliveryView, KeptBatchStatus, PeerWork, PEERS_ASKED_AT_ONCE,
 };
 
+use crate::contacts::PeersCall;
 use crate::error::Result;
 use crate::paykit::Paykit;
 use crate::protocol::BACKUP_NAME;
@@ -89,7 +90,8 @@ impl Paykit {
     /// None is sent to a contact that was admitted before the call, kept or by a reply grant, so
     /// a host may call this before each of its writes to a contact; nor to one the user blocked,
     /// nor without `paykit_contacts` or a known copy of the deny list. A restored wallet
-    /// completes its required first read first (Dispatch spec 12.4).
+    /// completes its required first read first (Dispatch spec 12.4). For several contacts, make
+    /// one [`PeersCall`].
     ///
     /// # Errors
     ///
@@ -97,28 +99,37 @@ impl Paykit {
     /// failure, or the Dispatch client's. An addition the client keeps unanswered is its error
     /// too: the contact is asked once a later call of this load learns that it was applied.
     pub async fn keep_peer(&mut self, contact: &[u8; 32]) -> Result<()> {
-        // A delivery operation for the whole call (Paykit spec 8.1).
-        let _delivery = self.delivery_operation();
-        // A renewal that comes with the first read may change the scopes.
-        Box::pin(self.first_read_before_writing()).await?;
-        self.require_manage_contacts()?;
-        // Nothing of a contact admitted already was refused.
-        let added = matches!(self.app.admits(contact).await, Ok(false));
-        if let Err(error) = self.app.keep_peer(contact).await {
-            if let Some(batch) = error.kept_batch().filter(|_| added) {
-                let unanswered = &mut self.sends.contact_asks.unanswered;
-                unanswered.insert(*contact, batch);
+        let mut call = PeersCall::keep(std::slice::from_ref(contact));
+        let answers = Box::pin(self.peers_turn(&mut call)).await?;
+        let only = answers.into_iter().next();
+        only.ok_or_else(crate::PaykitError::corrupt)?.answer
+    }
+
+    /// Queue the asks to `contacts`, none of which was admitted before, once their addition is
+    /// `written`: right after the answer that showed it, whose service time the asks name.
+    pub(crate) async fn ask_once_added(
+        &mut self,
+        contacts: &[[u8; 32]],
+        written: &std::result::Result<(), AppError>,
+    ) {
+        for contact in contacts {
+            let unanswered = &mut self.sends.contact_asks.unanswered;
+            match written {
+                Ok(()) => {
+                    unanswered.remove(contact);
+                    // The contact is added, whatever becomes of the ask.
+                    let _ = Box::pin(self.queue_contact_ask(*contact, None)).await;
+                }
+                Err(error) => {
+                    if let Some(batch) = error.kept_batch() {
+                        unanswered.insert(*contact, batch);
+                    }
+                }
             }
-            return Err(error.into());
         }
-        if added {
-            self.sends.contact_asks.unanswered.remove(contact);
-            self.observe_service_time();
-            // The contact is added, whatever becomes of the ask.
-            let _ = Box::pin(self.queue_contact_ask(*contact, None)).await;
+        if written.is_ok() {
+            self.tend_contact_asks().await;
         }
-        self.tend_contact_asks().await;
-        Ok(())
     }
 
     /// Ask the contacts whose addition the client kept unanswered and has seen applied since,

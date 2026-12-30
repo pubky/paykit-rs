@@ -633,7 +633,7 @@ async fn ended<F: Future + Unpin>(call: &mut F) -> bool {
 }
 
 /// Wait until `count` requests are held back on their way.
-async fn held_back(world: &World, count: usize) {
+pub(super) async fn held_back(world: &World, count: usize) {
     soon(async {
         while world.held_back_now() < count {
             tokio::time::sleep(Duration::from_millis(1)).await;
