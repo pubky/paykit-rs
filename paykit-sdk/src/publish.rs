@@ -1238,7 +1238,8 @@ impl Paykit {
 
     /// [`Paykit::lists_turn`] for `calls`, each for another counterparty. `None` when their batch
     /// was refused for what it holds: it reserved nothing, so each of them is to go `alone`, on a
-    /// counter read again, and the one that was refused then fails by itself.
+    /// counter read again ([`Paykit::resolve_publications`]), and the one that was refused then
+    /// fails by itself.
     async fn queue_turn(
         &mut self,
         calls: Vec<ListCall>,
@@ -1248,11 +1249,6 @@ impl Paykit {
         // What came of each call so far, and whether it reports a list of unknown delivery.
         let mut outcomes = Vec::with_capacity(calls.len());
         let mut owed = Vec::new();
-        // The batch was refused on a listed counter, so this one is read again.
-        let listed = run.listed.filter(|_| alone);
-        if alone {
-            run.listed = None;
-        }
         for call in calls {
             let at = outcomes.len();
             let to = call.recipient();
@@ -1299,7 +1295,6 @@ impl Paykit {
             let signed = versions.iter().map(|(_, version)| &version.signed);
             error = self.reserve_versions(signed, run).await.err();
         }
-        run.listed = run.listed.or(listed);
         // The refusal of a single version on a counter just read is its own.
         if !alone && (versions.len() > 1 || run.listed.is_some()) {
             if let Some(crate::PaykitError::Client(error)) = &error {

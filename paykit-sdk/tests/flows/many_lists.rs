@@ -257,6 +257,7 @@ async fn test_many_lists_counter_moved_after_the_listing_is_read_again() {
     assert_eq!(asked(&w, from, "records?collection"), 1);
     // The refused batch, its eight lists, and the batch of the last two.
     assert_eq!(asked(&w, from, "/ops"), 10);
+    assert_eq!(counters_read(&w, from), 8);
     each_reserved_once(&w, &shop, &payers, [5, 6], answers).await;
 }
 
