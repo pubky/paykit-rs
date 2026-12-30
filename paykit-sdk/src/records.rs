@@ -845,11 +845,18 @@ impl Paykit {
     /// once the money has moved, when the caller has nothing left to shorten. Its stored copy
     /// still has to pass the size rule.
     ///
+    /// Whether the message asks for a push is set here too, by its kind (Paykit spec 5). An
+    /// extension's message keeps what it has.
+    ///
     /// # Errors
     ///
     /// [`Refusal::MessageTooLarge`], and the client's errors.
-    pub(crate) fn sign_message(&self, message: OutgoingMessage) -> Result<SignedMessage> {
-        if message.kind == Kind::PaymentProof.as_str() {
+    pub(crate) fn sign_message(&self, mut message: OutgoingMessage) -> Result<SignedMessage> {
+        let kind = Kind::from_kind(&message.kind);
+        if let Some(kind) = kind {
+            message.notify = kind.is_pushed();
+        }
+        if kind == Some(Kind::PaymentProof) {
             return Ok(self.app.sign_message(message)?);
         }
         let check = |kind: &str, len: usize| {
@@ -861,7 +868,7 @@ impl Paykit {
         // The body alone first: the client refuses to sign what fits in no envelope, with an
         // error that doesn't say the caller's input is too long. Other kinds have no limit of
         // their own.
-        if Kind::from_kind(&message.kind).is_some_and(Kind::is_recorded_in_activity) {
+        if kind.is_some_and(Kind::is_recorded_in_activity) {
             let body = serde_json::to_vec(&message.body)
                 .map_err(|_| Refusal::Usage("the message body doesn't serialize".into()))?;
             check(&message.kind, body.len())?;

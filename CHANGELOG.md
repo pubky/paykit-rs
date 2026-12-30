@@ -7,6 +7,14 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+### Messages
+
+- Only a Payment Request, an Allowance proposal, a cancellation and the end of an
+  Allowance ask the recipient's Dispatch for a push (Paykit spec 5). Every message
+  did, so a phone could show an alert for lists, acceptances, proofs and receipts
+  too. A Dispatch also takes only 20 messages to push a minute from one sender, so
+  after a burst of payments acceptances and proofs arrived up to a minute late.
+
 ### Wallet bindings
 
 - `request_lists` (`requestLists` in Kotlin and Swift) answers both lists,

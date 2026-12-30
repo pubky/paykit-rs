@@ -1890,6 +1890,8 @@ In the wallet bindings, the host makes a `WalletPushRelay` value from the relay'
 
 The bindings report these changes in a later receive report, and don't keep them after it: `WalletEventData::Delivery { event: DeliveryEvent::PushRegistered { handles } }` once the registration is set, and `DeliveryEvent::PushRemoved` once it is removed, after which the host registers again if push is still wanted. Rely on each call's return value, not on the event. The bindings don't expose the Dispatch's device-handle sync (`push_handles`, `take_device_push_handles`), so only one installation of an App ID gets pushes. After a restore on another device, call `registerPush` there: its registration replaces the one of the copy left behind. That copy can't replace or remove it: `registerPush`, `rotatePushKey` and `unregisterPush` answer `paused` there ([When another copy of this app takes over](#when-another-copy-of-this-app-takes-over)). Until that copy finds out, `reregisterPush` can still return the registration it saved, which gets no more pushes.
 
+Of Paykit's messages, only a Payment Request, an Allowance proposal, a cancellation and the end of an Allowance ask for a push, and only when first sent (Paykit spec 5). Payment lists, acceptances, rejections, period details, proofs and receipts don't: the app gets them when it next reads the feed. An extension's messages ask for one too.
+
 A push only wakes the app: it can arrive twice or not at all. Read the feed with `receive` for the payment's state; never take it from the push.
 
 ### Other apps of the identity
