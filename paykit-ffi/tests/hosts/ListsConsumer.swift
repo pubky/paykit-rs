@@ -8,6 +8,15 @@ func checkLists(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
         identifier: "btc-lightning-bolt11", payload: "lnbc1example", singleUse: false
     )
     try await wallet.withdrawListFrom(recipient: recipient)
+    // Each call gets its own answer: nothing to send for one, and a bad identity for the other.
+    let answers: [ListAnswer] = try await wallet.queueLists(calls: [
+        .withdraw(recipient: recipient), .publish(recipient: Data(), endpoints: [endpoint]),
+    ])
+    precondition(answers.count == 2 && answers[0].msgId == nil && answers[0].error == nil)
+    guard case .InvalidInput(let refusedField)? = answers[1].error else {
+        preconditionFailure("shared a list with a malformed identity")
+    }
+    precondition(refusedField == "recipient")
     let lists = try await wallet.heldLists()
     let waiting: [ListWaitingForEndpoints] = try await wallet.listsWaitingForEndpoints()
     precondition(waiting.isEmpty)

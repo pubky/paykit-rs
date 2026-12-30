@@ -1,7 +1,8 @@
 //! First-delivery evidence and the withdrawal interval for a recipient (Paykit spec 8.4).
 
 use super::{
-    counter_unavailable, target, ListRecipient, ListReservation, UnknownListDelivery, DAY, HOUR,
+    counter_unavailable, target, ListRecipient, ListReservation, ListRun, UnknownListDelivery, DAY,
+    HOUR,
 };
 use crate::error::Result;
 use crate::notices::{KeptNotice, NoticeKind};
@@ -191,9 +192,10 @@ impl Paykit {
     /// signed last.
     ///
     /// Before a withdrawal, without `replaced`, all of them: only one that may have left needs
-    /// an empty version after it (Paykit spec 8.4, "Withdrawing a list"). Once `newest` took
-    /// the place of `replaced`, that one alone, if it can't have left: it is never sent, and no
-    /// deadline would end it (Dispatch spec 11). One that may have left keeps its delivery.
+    /// an empty version after it (Paykit spec 8.4, "Withdrawing a list"). The withdrawals of a
+    /// turn look through one listing of the queue, kept in `run`. Once `newest` took the place
+    /// of `replaced`, that one alone, if it can't have left: it is never sent, and no deadline
+    /// would end it (Dispatch spec 11). One that may have left keeps its delivery.
     ///
     /// `replaced` is looked up by its ID. Listing the queue would read more for each further
     /// recipient that gets a new list. Each version takes back the one before it, so a still
@@ -215,6 +217,7 @@ impl Paykit {
         &mut self,
         newest: &mut ListReservation,
         replaced: Option<&ListReservation>,
+        run: &mut ListRun,
     ) -> Result<()> {
         let pass = self.local_get::<HeldPass>(key::HELD_MESSAGES_OWED).await?;
         if pass == Some(HeldPass::CarriedLists) {
@@ -227,12 +230,15 @@ impl Paykit {
                 taken.insert(id.clone());
             }
         } else {
-            for queued in self.app.queued_messages(BACKUP_NAME).await? {
+            if run.queued.is_none() {
+                run.queued = Some(self.app.owed_messages(BACKUP_NAME).await?);
+            }
+            for queued in run.queued.iter().flatten() {
                 let of_recipient = queued.to == newest.recipient
                     && queued.kind == Kind::PrivatePaymentList.as_str();
                 let id = &queued.msg_id;
                 if of_recipient && self.app.withdraw_message(BACKUP_NAME, id).await? {
-                    taken.insert(queued.msg_id);
+                    taken.insert(id.clone());
                 }
             }
         }
@@ -282,7 +288,8 @@ impl Paykit {
         let at = key::list_reservation(&issue.recipient);
         let newest = self.local_get::<ListReservation>(&at).await?;
         if let Some(mut newest) = newest.filter(|newest| newest.matches(issue)) {
-            self.take_back_lists(&mut newest, Some(prior)).await?;
+            self.take_back_lists(&mut newest, Some(prior), &mut ListRun::default())
+                .await?;
         }
         Ok(())
     }

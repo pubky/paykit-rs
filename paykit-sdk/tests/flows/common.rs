@@ -1214,6 +1214,7 @@ pub struct ListsStore {
     pending_unblocks_unreadable: std::sync::atomic::AtomicBool,
     flagged_from_next_copy: std::sync::Mutex<Vec<[u8; 32]>>,
     lists_too_large: std::sync::atomic::AtomicBool,
+    forgetting_fails: std::sync::atomic::AtomicBool,
 }
 
 impl ListsStore {
@@ -1275,6 +1276,12 @@ impl ListsStore {
     pub fn lists_too_large(&self, too_large: bool) {
         self.lists_too_large
             .store(too_large, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fail the next commit that drops the time of Paykit's read of the lists (`lr`).
+    pub fn fail_forgetting_once(&self) {
+        self.forgetting_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn pending_unblocks_unreadable(&self, unreadable: bool) {
@@ -1405,6 +1412,16 @@ impl ListsStore {
                 .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(pubky_dispatch_client::error::StoreError::TooLarge { size: 1, cap: 0 });
+        }
+        let forgets = batch.writes().iter().any(|write| {
+            matches!(write, pubky_dispatch_client::store::Write::Delete { key, .. } if key == b"p/paykit/lr")
+        });
+        if forgets
+            && self
+                .forgetting_fails
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(pubky_dispatch_client::error::StoreError::Unavailable);
         }
         let outcome = apply(batch)?;
         if copies_flagged {

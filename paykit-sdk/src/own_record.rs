@@ -1595,7 +1595,7 @@ mod gate_tests {
             ("hold.rs".to_owned(), 1),
             ("paykit.rs".to_owned(), 2),
             ("pay.rs".to_owned(), 2),
-            ("publish.rs".to_owned(), 1),
+            ("publish.rs".to_owned(), 2),
             ("reports.rs".to_owned(), 3),
             ("sends.rs".to_owned(), 5),
         ]);

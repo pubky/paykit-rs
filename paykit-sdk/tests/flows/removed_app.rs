@@ -7,8 +7,8 @@ use crate::common::{draft, request_from, store, World, ALICE_ORIGIN};
 use crate::sends::{asked, nobody};
 use paykit_sdk::rail::{Behaviour, Rail};
 use paykit_sdk::{
-    AppScopes, MessageDelivery, PayOptions, Paykit, PaykitConfig, PaykitError, PeersCall, Refusal,
-    RequestRef, RequestStatus,
+    AppScopes, ListsCall, MessageDelivery, PayOptions, Paykit, PaykitConfig, PaykitError,
+    PeersCall, Refusal, RequestRef, RequestStatus,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
@@ -877,4 +877,47 @@ async fn test_removed_app_is_told_for_each_of_many_contacts() {
     }
     assert_eq!(asked(&w, from, "/ops"), 2);
     assert!(wallet.app_removed());
+}
+
+/// The same for the lists of many counterparties.
+#[tokio::test]
+async fn test_removed_app_is_told_for_each_of_many_lists() {
+    let w = World::new();
+    let mut wallet = wallet_on(&w, "wallet", store()).await;
+    let share = |n| crate::list_delivery::share(nobody(&w, &format!("{n}")), &format!("lno1{n}"));
+    let mut call = ListsCall::new((0..12).map(share));
+    let made = wallet.lists_turn(&mut call).await.unwrap();
+    assert!(made.iter().all(|one| one.answer.is_ok()));
+    remove(&w, wallet.app_id());
+    let refused = wallet.lists_turn(&mut call).await.unwrap();
+    assert_eq!((made.len(), refused.len(), call.is_done()), (8, 4, true));
+    for one in refused {
+        assert_removed(one.answer);
+    }
+    assert!(wallet.app_removed());
+}
+
+/// The Dispatch no longer takes the app, and its signer publishes the removal a moment later. A
+/// call for many lists looks for the removal once, so its other turns have the first answer. The
+/// next call is told.
+#[tokio::test]
+async fn test_removed_app_is_looked_for_once_in_a_call_for_many_lists() {
+    let w = World::new();
+    let mut wallet = wallet_on(&w, "wallet", store()).await;
+    let share = |n| crate::list_delivery::share(nobody(&w, &format!("{n}")), &format!("lno1{n}"));
+    let mut call = ListsCall::new((0..20).map(share));
+    w.alice.dispatch().revoke(wallet.app_id()).unwrap();
+    let mut refused = wallet.lists_turn(&mut call).await.unwrap();
+    publish_removal(&w, wallet.app_id());
+    while !call.is_done() {
+        refused.extend(wallet.lists_turn(&mut call).await.unwrap());
+    }
+    assert_eq!(refused.len(), 20);
+    for one in refused {
+        let error = one.answer.unwrap_err();
+        let not_current = Some(pubky_dispatch_core::http::ErrorCode::NotCurrent);
+        assert_eq!(error.code(), not_current, "{error:?}");
+    }
+    let next = wallet.lists_turn(&mut ListsCall::new([share(0)])).await;
+    assert_removed(next.unwrap().remove(0).answer);
 }

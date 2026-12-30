@@ -55,7 +55,8 @@
 //! A receive that finds nothing new and has nothing due is counted apart, with no file, since
 //! a Private Payment List's stored bytes differ from run to run: it makes the same store
 //! calls whatever the number of contacts with a delivered list and the length of the history.
-//! What it scans still holds an entry for each contact.
+//! What it scans still holds an entry for each contact. So does a receive that a waiting call
+//! cuts short while the list to each contact is still on its way, as after an import.
 //!
 //! N is 2: 14 more items show any per-item store call or entry at once, and building the
 //! six histories, the largest 16 paid requests on each of two apps, takes about four
@@ -75,7 +76,7 @@ use std::fmt::Write as _;
 use paykit_lib::allowances::{AllowanceTerms, EntryOutcome, Ledger};
 use paykit_lib::Collection;
 use paykit_sdk::rail::Behaviour;
-use paykit_sdk::{AppScopes, MessageDelivery, PayOutcome, Paykit, PaykitConfig};
+use paykit_sdk::{AppScopes, MessageDelivery, PayOutcome, Paykit, PaykitConfig, WaitingCalls};
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_core::enc::b64;
 
@@ -698,20 +699,25 @@ async fn idle_receives(lab: &Lab) -> TestResult {
     let small = Box::pin(idle_receive(lab, SIZES[0], SIZES[0])).await?;
     for (contacts, items) in [(SIZES[1], SIZES[0]), (SIZES[0], SIZES[1])] {
         let large = Box::pin(idle_receive(lab, contacts, items)).await?;
-        let pair = [small.clone(), large];
-        let grown: Vec<_> = families(&pair)
-            .into_iter()
-            .filter(|family| reads(&pair[0], family).calls != reads(&pair[1], family).calls)
-            .collect();
-        let [small, large] = &pair;
-        assert_eq!(
-            (small.requests, small.store_calls),
-            (large.requests, large.store_calls),
-            "requests and store calls with {contacts} contacts and {items} paid requests, \
-             growing in {grown:?}"
-        );
+        let with = format!("{contacts} contacts and {items} paid requests");
+        assert_same_calls(&[small.clone(), large], &with);
     }
     Ok(())
+}
+
+/// Fail unless both of `pair` make the same number of requests and store calls, the second one
+/// `with` more.
+fn assert_same_calls(pair: &Pair, with: &str) {
+    let grown: Vec<_> = families(pair)
+        .into_iter()
+        .filter(|family| reads(&pair[0], family).calls != reads(&pair[1], family).calls)
+        .collect();
+    let [small, large] = pair;
+    assert_eq!(
+        (small.requests, small.store_calls),
+        (large.requests, large.store_calls),
+        "requests and store calls with {with}, growing in {grown:?}"
+    );
 }
 
 /// What an idle receive costs a wallet that shares a delivered list with each of `contacts`
@@ -743,6 +749,61 @@ async fn idle_receive(lab: &Lab, contacts: usize, items: usize) -> TestResult<Co
     .await?;
     assert!(read.applied.is_empty(), "{read:?}");
     Ok(Cost::of(&IDLE_RECEIVE, &span, &calls)?)
+}
+
+const CUT_RECEIVE: Subject = Subject {
+    action: Action {
+        name: "receive_cut_short",
+        what: "the wallet receives one of the messages in its feed while a call waits, with a list to each contact still on its way",
+        window: false,
+        store_bytes_vary: true,
+    },
+    upto: "background_done",
+    single_record: false,
+};
+
+#[tokio::test]
+async fn test_request_counts_cut_receive_makes_the_same_store_calls_with_many_lists_on_their_way(
+) -> TestResult {
+    on_scripted_backend(cut_receives).await
+}
+
+async fn cut_receives(lab: &Lab) -> TestResult {
+    let small = Box::pin(cut_receive(lab, SIZES[0])).await?;
+    let large = Box::pin(cut_receive(lab, SIZES[1])).await?;
+    assert_same_calls(&[small, large], "more lists on their way");
+    Ok(())
+}
+
+/// What a receive costs that ends after its first message for a call that waits, in a wallet
+/// whose list to each of `contacts` contacts is still on its way: they have no app that takes one.
+async fn cut_receive(lab: &Lab, contacts: usize) -> TestResult<Cost> {
+    let own = |number: usize| format!("cut-{contacts}-{number}");
+    let mut owner = Box::pin(lab.enroll(&own(0))).await?;
+    let scopes = AppScopes::new().request().pay().manage_contacts().build()?;
+    let (mut wallet, _) = Box::pin(lab.join(&mut owner, "wallet", scopes)).await?;
+    let offer = || list("btc-lightning-bolt12", "lno1offer");
+    let mut senders = Vec::new();
+    for number in 1..=contacts {
+        let mut owner = Box::pin(lab.enroll(&own(number))).await?;
+        let scopes = AppScopes::new().request().manage_contacts().build()?;
+        let (mut contact, _) = Box::pin(lab.join(&mut owner, "contact", scopes)).await?;
+        Box::pin(admit_each_other(&mut wallet, &mut contact)).await?;
+        Box::pin(wallet.publish_list_to(contact.identity(), offer()?)).await?;
+        senders.push(contact);
+    }
+    Box::pin(read_all(&mut wallet)).await?;
+    for contact in senders.iter_mut().take(SIZES[0]) {
+        Box::pin(contact.publish_list_to(wallet.identity(), offer()?)).await?;
+    }
+    let waiting = WaitingCalls::default();
+    let _call = waiting.add();
+    let (read, span, calls) = Box::pin(lab.measure_unfiled(&CUT_RECEIVE.action, async {
+        Ok(Box::pin(wallet.receive_until_called(&waiting)).await?)
+    }))
+    .await?;
+    assert!(read.report.more && read.applied.len() == 1, "{read:?}");
+    Ok(Cost::of(&CUT_RECEIVE, &span, &calls)?)
 }
 
 /// Count every subject on every axis at both sizes, then check each subject's file and its
