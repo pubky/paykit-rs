@@ -791,11 +791,11 @@ fn looked_for(device: &ReadStore) -> usize {
     sent.collect::<BTreeSet<_>>().len()
 }
 
-/// The lists that arrived since are noted in one commit, however many they are.
+/// The lists that arrived since are noted eight in one commit.
 #[tokio::test]
-async fn test_list_arrivals_are_noted_in_one_commit() {
+async fn test_list_arrivals_are_noted_eight_in_one_commit() {
     let mut commits = Vec::new();
-    for count in [1, 6] {
+    for count in [1, 8, 9] {
         let w = World::new();
         let reads = Arc::new(ReadStore::default());
         let device = Arc::new(FaultStore::new(reads.clone(), StoreFault::None));
@@ -808,15 +808,15 @@ async fn test_list_arrivals_are_noted_in_one_commit() {
         shop.receive(None).await.unwrap();
         assert_eq!(looked_for(&reads), 0, "all {count} are noted");
     }
-    assert_eq!(commits[0], commits[1]);
+    assert_eq!(commits[1..], [commits[0], commits[0] + 1]);
 }
 
-/// Have three lists arrive and the shop's store stop at `fault` in the receive that notes them,
-/// then receive again on what was committed. Returns whether the fault was hit.
+/// Have nine lists arrive and the shop's store stop at `fault` in the receive that notes them in
+/// two commits, then receive again on what was committed. Returns whether the fault was hit.
 async fn stop_while_arrivals_are_noted(fault: StoreFault) -> bool {
     let w = World::new();
     let reads = Arc::new(ReadStore::default());
-    let (shop, lists) = lists_just_arrived(&w, reads.clone(), 3).await;
+    let (shop, lists) = lists_just_arrived(&w, reads.clone(), 9).await;
     let id = shop.app_id();
     drop(shop);
     let faulty = Arc::new(FaultStore::new(reads.clone(), fault));

@@ -322,7 +322,7 @@ async fn test_request_counts_lists_taken_back_in_calls_of_eight() -> TestResult 
 }
 
 /// An app that takes its lists back in calls of eight pays the same for each, however many lists
-/// it holds, and its next receive notes in one commit that all of them arrived.
+/// it holds, and its next receive notes that all of them arrived, eight in one commit.
 async fn calls_of_eight(lab: &Lab) -> TestResult {
     let (few, received_few) = Box::pin(taken_back(lab, 16)).await?;
     let (many, received_many) = Box::pin(taken_back(lab, 56)).await?;
@@ -339,12 +339,11 @@ async fn calls_of_eight(lab: &Lab) -> TestResult {
         assert!(cost.scans("opq/") < 8, "{cost:?}");
     }
     // The feed shows the app its own writes, and the client looks for the certificate of each.
-    // Nothing else is looked through for each list, and what arrived is noted in one commit.
-    let of_receive = |cost: &Cost| {
-        let looks = cost.all_scans() - cost.scans("ocert/");
-        (cost.own, looks, cost.commits)
-    };
+    // Nothing else is looked through for each list.
+    let of_receive = |cost: &Cost| (cost.own, cost.all_scans() - cost.scans("ocert/"));
     assert_eq!(of_receive(&received_few), of_receive(&received_many));
+    let more = (56 - 16) / ENTRIES;
+    assert_eq!(received_many.commits, received_few.commits + more);
     Ok(())
 }
 

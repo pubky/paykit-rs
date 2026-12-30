@@ -16,8 +16,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - For the lists the wallet holds already, a call for many lists uses the listing an earlier
   call made since the wallet was opened, for ten minutes. Taking lists back in calls of
   eight costs the same for each call, however many lists there are.
-- The `receive` after a call for many lists stores in one commit which of them arrived, and
-  a call that waits goes before the rest of that look.
+- The `receive` after a call for many lists stores which of them arrived, eight in one
+  commit, and a call that waits goes before the rest of that look.
 - `queueLists` keeps the answer of each list decided before the wallet closed or the call was cut
   off, whether that list was queued or refused. Only the others have the error `Closed`.
 - A call that takes back eight lists makes about 290 store calls, instead of 550 with 10 contacts

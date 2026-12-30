@@ -1967,9 +1967,10 @@ impl Paykit {
         Ok(left)
     }
 
-    /// Note which of the lists `on_their_way` arrived since the last look, all of them in one
-    /// commit. A stop before it loses nothing: the client keeps the acceptance, and the next
-    /// receive looks again.
+    /// Note which of the lists `on_their_way` arrived since the last look, [`LISTS_A_TURN`] of
+    /// them in one commit: so many are far below what the store takes in one, however large each
+    /// list is. A stop before a commit loses nothing: the client keeps the acceptance, and the
+    /// next receive looks again.
     ///
     /// A call that waits in `calls` goes before the next one, once one was looked for, and the next
     /// receive goes on after that one. Returns whether it left some so.
@@ -1982,7 +1983,7 @@ impl Paykit {
             let looked_for = Some(recipient.recipient) <= self.last_list_looked_for;
             (looked_for, recipient.recipient)
         });
-        let mut arrived = Tx::default();
+        let (mut arrived, mut noted) = (Tx::default(), 0);
         let mut left = false;
         for (at, (mut recipient, issue)) in on_their_way.into_iter().enumerate() {
             left = at > 0 && call_waits(calls);
@@ -1994,6 +1995,10 @@ impl Paykit {
             // The app can have stopped before it stored that this version was reserved.
             if recipient.settle_reserved() || seen {
                 arrived.put(&key::list_recipient(&recipient.recipient), &recipient)?;
+                noted += 1;
+                if noted % LISTS_A_TURN == 0 {
+                    self.local_commit(std::mem::take(&mut arrived)).await?;
+                }
             }
         }
         self.local_commit(arrived).await?;
