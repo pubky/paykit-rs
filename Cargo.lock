@@ -2378,7 +2378,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=f61479db53df42805841457998acb787606d90ca#f61479db53df42805841457998acb787606d90ca"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=630b1fce6a39949c319d9b3f6d80480a74146326#630b1fce6a39949c319d9b3f6d80480a74146326"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2410,7 +2410,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-client"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=f61479db53df42805841457998acb787606d90ca#f61479db53df42805841457998acb787606d90ca"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=630b1fce6a39949c319d9b3f6d80480a74146326#630b1fce6a39949c319d9b3f6d80480a74146326"
 dependencies = [
  "blake3",
  "bytes",
@@ -2439,7 +2439,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-core"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=f61479db53df42805841457998acb787606d90ca#f61479db53df42805841457998acb787606d90ca"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=630b1fce6a39949c319d9b3f6d80480a74146326#630b1fce6a39949c319d9b3f6d80480a74146326"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -2458,7 +2458,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-harness"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=f61479db53df42805841457998acb787606d90ca#f61479db53df42805841457998acb787606d90ca"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=630b1fce6a39949c319d9b3f6d80480a74146326#630b1fce6a39949c319d9b3f6d80480a74146326"
 dependencies = [
  "axum",
  "futures-util",
@@ -2477,7 +2477,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-signer"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=f61479db53df42805841457998acb787606d90ca#f61479db53df42805841457998acb787606d90ca"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=630b1fce6a39949c319d9b3f6d80480a74146326#630b1fce6a39949c319d9b3f6d80480a74146326"
 dependencies = [
  "pubky-dispatch-client",
  "pubky-dispatch-core",
@@ -3560,7 +3560,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "swap-protocol"
 version = "0.1.0"
-source = "git+https://github.com/coreyphillips/pubky-swap?rev=9f570608ca1a1797ee6816445722092678cc2e5f#9f570608ca1a1797ee6816445722092678cc2e5f"
+source = "git+https://github.com/coreyphillips/pubky-swap?rev=272755a9cd203e90b7bffd4a9f6f4df2443256ed#272755a9cd203e90b7bffd4a9f6f4df2443256ed"
 dependencies = [
  "pubky-dispatch-client",
  "pubky-dispatch-core",

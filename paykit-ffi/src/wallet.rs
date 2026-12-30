@@ -1590,8 +1590,8 @@ pub(crate) fn wallet_swap() -> swap_protocol::SwapProtocol {
     swap_protocol::SwapProtocol::owner(paykit_permissions)
 }
 
-/// The Dispatch permissions Paykit's `scopes` need, for the swap protocol's check that a
-/// wallet's certificate holds no permission its scopes don't need.
+/// The Dispatch permissions Paykit's `scopes` need, for the swap protocol's checks that a
+/// wallet's certificate holds each permission its scopes need, and an approval no other.
 fn paykit_permissions(scopes: &[&str]) -> Vec<pubky_dispatch_core::scopes::Permission> {
     let scopes: Vec<String> = scopes.iter().map(|scope| (*scope).to_owned()).collect();
     paykit_lib::scopes::permissions_for(&scopes)

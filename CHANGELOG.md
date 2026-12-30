@@ -36,6 +36,19 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   payment, a call that takes something back or blocks a contact, and closing the wallet wait as
   before. Call `flush` after that answer, not before it: it can put the answer off by a request.
 
+### Swaps
+
+- A wallet that runs swaps takes a renewed certificate that holds more permissions than its scopes
+  need, as one without swaps does. It refused the renewal, and stopped once its earlier certificate
+  closed. An approval with one permission more is refused as before.
+
+### Stores and Dispatch
+
+- Dispatch is pinned to `630b1fce6a39949c319d9b3f6d80480a74146326`, and `pubky-swap` moves with it.
+  The stores keep their versions, and the service needs no update.
+- A wallet that rc17 or older left in the middle of a search for somebody's renewed certificate is
+  opened once with rc18 or rc19 first: this build doesn't read that search any more.
+
 ## [0.2.0-rc19] - 2026-12-30
 
 Nineteenth published build of Paykit v0.2, for integration work. It is not the launch build.
