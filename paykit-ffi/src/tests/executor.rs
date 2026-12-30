@@ -33,7 +33,10 @@ use pubky_dispatch_signer::{CertChange, Signer};
 use std::{
     collections::BTreeMap,
     error::Error,
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 mod ended;
@@ -529,9 +532,10 @@ fn test_allowance_payment_made_while_the_wallet_stops_is_never_an_error() {
 }
 
 /// The user blocks the shop while an automatic payment reads the deny list. The payment reads,
-/// judges and calls the method in one turn of the wallet, so the block is taken up only once
-/// the method was called, and never between the two: it isn't done when the method is entered.
-/// It may be done at any time after that, so the method itself looks.
+/// judges and calls the method in one turn of the wallet, so the block gets no turn between the
+/// two: its turn hasn't ended when the method is entered. It may end at any time after that, so
+/// the method itself looks. The turn may have begun, since the wallet takes up the next call as
+/// soon as it has started the method.
 async fn block_waits_for_the_payments_turn(world: &World) -> TestResult {
     let mut p = Box::pin(Parties::open(world)).await?;
     let record = Box::pin(p.accept()).await?;
@@ -539,19 +543,31 @@ async fn block_waits_for_the_payments_turn(world: &World) -> TestResult {
     let blocking = Arc::new(Mutex::new(None));
     let (wallet, shop) = (p.payer.clone(), p.shop.identity());
     let (runtime, started) = (tokio::runtime::Handle::current(), blocking.clone());
+    let blocked = Arc::new(AtomicBool::new(false));
+    let (peer, applied) = (crate::fixed(shop.to_vec(), "shop")?, blocked.clone());
     world.distort(move |request, _| {
         if request.method == "GET" && request.url().contains("/allow") {
             started.lock().unwrap().get_or_insert_with(|| {
-                let wallet = wallet.clone();
-                runtime.spawn(async move { wallet.block(shop.into()).await })
+                let (wallet, applied) = (wallet.clone(), applied.clone());
+                // As `NativeWallet::block`, and marked before its turn ends.
+                let block = async move {
+                    let turn = wallet.with_wallet(move |app| {
+                        Box::pin(async move {
+                            app.block(&peer).await?;
+                            applied.store(true, Ordering::SeqCst);
+                            Ok(())
+                        })
+                    });
+                    turn.await
+                };
+                runtime.spawn(block)
             });
         }
     });
-    let done_at_entry = Arc::new(Mutex::new(None));
-    let (block, seen) = (blocking.clone(), done_at_entry.clone());
+    let blocked_at_entry = Arc::new(Mutex::new(None));
+    let seen = blocked_at_entry.clone();
     *p.account.at_entry.lock().unwrap() = Some(Box::new(move || {
-        let block = block.lock().unwrap();
-        *seen.lock().unwrap() = block.as_ref().map(tokio::task::JoinHandle::is_finished);
+        *seen.lock().unwrap() = Some(blocked.load(Ordering::SeqCst));
     }));
     p.account.park.store(true, Ordering::SeqCst);
     let payer = p.payer.clone();
@@ -565,9 +581,9 @@ async fn block_waits_for_the_payments_turn(world: &World) -> TestResult {
     let block = blocking.lock().unwrap().take();
     let block: tokio::task::JoinHandle<_> = block.ok_or("the deny list was not read")?;
     assert_eq!(
-        *done_at_entry.lock().unwrap(),
+        *blocked_at_entry.lock().unwrap(),
         Some(false),
-        "the block was done when the method was entered"
+        "the block had its turn before the method was entered"
     );
     p.account.park.store(false, Ordering::SeqCst);
     p.account.finish.notify_one();
