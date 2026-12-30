@@ -12,42 +12,47 @@ use crate::common::{
     btc, draft, endpoint, list_version, received_request, request_from, World, HOUR_MS,
 };
 use crate::request_destination::{lightning_list, public, publish_endpoints, LIGHTNING};
+use crate::unjudged::{Pays, Setup};
 
+/// The wallet holds a copy of bob's `identity.json` that it read as the request came, so the
+/// payment has to read the document again to see that the app was removed since. The host makes
+/// the look-up of bob's Dispatch, and only once the call has ended.
 #[tokio::test]
 async fn test_destinations_from_a_revoked_app_refused() {
-    let w = World::new();
-    let (mut wallet, shop, request) = received_request(&w, "1").await;
+    for pays in [Pays::RequestByHand, Pays::RequestUnderAllowance] {
+        let mut s = Box::pin(Setup::new()).await;
+        // Past the 10 minutes a copy read earlier serves.
+        s.w.clock.advance_ms(11 * 60_000);
+        let (request, _) = pays.request(&mut s).await;
+        s.wallet.send_apart(true);
 
-    // Bob's signer revokes the shop app; its request is still held.
-    let shop_id = shop.app_id();
-    let now = w.clock.now_ms();
-    w.bob
-        .next_doc(|body| {
-            body.apps.retain(|a| a.app_id != shop_id);
-            body.removed.push(RemovedApp {
-                app_id: shop_id,
-                distrust_from: now,
-            });
-        })
-        .unwrap();
-    w.clock.advance_ms(1000);
+        // Bob's signer revokes the shop app; its request is still held.
+        let shop_id = s.shop.app_id();
+        let now = s.w.clock.now_ms();
+        s.w.bob
+            .next_doc(|body| {
+                body.apps.retain(|a| a.app_id != shop_id);
+                body.removed.push(RemovedApp {
+                    app_id: shop_id,
+                    distrust_from: now,
+                });
+            })
+            .unwrap();
+        s.w.clock.advance_ms(1000);
 
-    let refused = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap_err();
-    assert!(
-        matches!(refused.refusal(), Some(Refusal::Destination(_))),
-        "{refused:?}"
-    );
-    // Refused before any write: nothing journaled, no attempt, nothing moved.
-    assert!(w.rail.all_executions().is_empty());
-    assert!(wallet.payments().await.unwrap().is_empty());
-    assert_eq!(
-        wallet.request(&request).await.unwrap().status,
-        RequestStatus::Open
-    );
+        let refused = pays.pay(&mut s, &request).await.unwrap_err();
+        assert!(
+            matches!(refused.refusal(), Some(Refusal::Destination(_))),
+            "{pays:?}: {refused:?}"
+        );
+        // Refused before any write: nothing journaled, no attempt, the method never called.
+        assert!(s.w.rail.all_pay_calls().is_empty(), "{pays:?}");
+        assert!(s.wallet.payments().await.unwrap().is_empty(), "{pays:?}");
+        assert_eq!(
+            s.wallet.request(&request).await.unwrap().status,
+            RequestStatus::Open
+        );
+    }
 }
 
 #[tokio::test]

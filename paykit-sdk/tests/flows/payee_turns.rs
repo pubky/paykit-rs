@@ -193,6 +193,19 @@ impl Payer {
         .await
     }
 
+    /// One that received the request just now, by a copy of bob's `identity.json` read for it at
+    /// his Homeserver. His Dispatch was asked for nothing.
+    async fn just_received() -> Self {
+        let mut p = Self::of_request(async |w, shop, _| {
+            request_from(shop, w.alice_id(), draft("1", w.clock.now_ms())).await
+        })
+        .await;
+        p.wallet.receive(None).await.unwrap();
+        assert_eq!(p.servers.asked(), [IDENTITY_PATH]);
+        p.wallet.send_apart(true);
+        p
+    }
+
     /// One subscribed to a monthly request of the shop, once its second Billing Period began.
     async fn subscribed() -> Self {
         let p = Self::of_request(async |w, shop, wallet| {
@@ -947,6 +960,27 @@ async fn test_payee_turns_waiting_cancellation_refuses_the_payment() {
         });
         assert!(cancelled, "{in_turns}: {:?}", told.report.events);
     }
+}
+
+/// The copy of bob's `identity.json` held is fresh, but doesn't list the till he approved since,
+/// so the till's cancellation of the request waits. The payment by hand reads the document again,
+/// judges the cancellation by it and is refused (Paykit spec 8.1, "Messages not judged yet").
+#[tokio::test]
+async fn test_payee_turns_cancellation_of_a_newly_approved_app_refuses_the_payment() {
+    let mut p = Payer::just_received().await;
+    let scopes = AppScopes::new().request().build().unwrap();
+    let mut till = p.w.join(&p.w.bob, "till", scopes).await;
+    let sale = till.payee_activity().await.unwrap()[0].record;
+    till.cancel_sent_request(&sale, None).await.unwrap();
+    p.wallet.receive(None).await.unwrap();
+    let bob = p.w.bob_id();
+    assert!(p.wallet.has_unjudged_message_from(&bob).await.unwrap());
+    let options = PayOptions::default();
+    let mut by_hand = Waiting::Cancellation.paid(p, options, true).await;
+    let error = by_hand.outcome.unwrap_err();
+    assert_eq!(error.refusal(), Some(&Refusal::Cancelled));
+    by_hand.p.unpaid().await;
+    assert!(by_hand.p.w.rail.all_pay_calls().is_empty());
 }
 
 /// Another request of bob's waits: the payment judges it, with one more read of the feed at
