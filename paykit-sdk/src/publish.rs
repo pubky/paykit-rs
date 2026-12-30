@@ -81,21 +81,25 @@ enum IssueFor {
 /// reads it once ([`Paykit::lists_turn`]). A call for one starts with nothing read.
 #[derive(Default)]
 struct ListRun {
+    /// The endpoints of each choice this turn changes, by its counterparty, none for a
+    /// withdrawal. They count in place of the stored ones: the turn stores its choices in one
+    /// commit after the last ([`Paykit::store_choices`]).
+    changed: BTreeMap<[u8; 32], ChosenEndpoints>,
     /// The one look of this turn at the deny list ([`Paykit::look_at_deny_list`]), or why it
     /// failed. A turn is one batch, so all its lists that need one are judged as at that moment,
     /// also if the copy gets due before the last of them.
     deny: Option<Result<()>>,
-    /// The endpoints of each list this app holds, by its counterparty, once one was compared
-    /// with them in this turn ([`Paykit::refuse_reused_endpoint`]).
+    /// The endpoints of each list stored before this turn, by its counterparty, once one was
+    /// compared with them ([`Paykit::refuse_reused_endpoint`]).
     offers: Option<BTreeMap<[u8; 32], ChosenEndpoints>>,
     /// The messages still queued, once a withdrawal of the turn looked for the lists to its
     /// counterparty. They stay right for each withdrawal of the turn: it names a counterparty
     /// once, so nothing else in it queues or withdraws a list for them, and to withdraw a
     /// message that left the queue meanwhile does nothing.
     queued: Option<Vec<OwedMessage>>,
-    /// The generation of which one listing showed every counter of this app
+    /// The listing that decides the counters of this app in this call
     /// ([`Paykit::list_counters_for`]).
-    listed: Option<u64>,
+    listed: Option<Listed>,
     /// Why no further version can be prepared in this call, whomever it is for: the own
     /// `identity.json` or the Dispatch can't be read now, or the Dispatch takes no write. The
     /// first counterparty waited for it, and no other does.
@@ -104,6 +108,37 @@ struct ListRun {
     /// one is settled. The later ones are kept behind it at once ([`OpBatch::may_wait`]), and no
     /// counter is read for them.
     unanswered: Option<([u8; 16], crate::PaykitError)>,
+}
+
+/// One listing of every counter of this app, in the generation it was made in.
+#[derive(Clone, Copy)]
+pub(crate) struct Listed {
+    generation: u64,
+    /// The last service time told when it was complete.
+    told: u64,
+    /// When it began, by the device clock.
+    at: u64,
+    /// When it began, by the monotonic clock.
+    since: web_time::Instant,
+    /// Made by an earlier call of this handle. It decides only counters this app holds. That one
+    /// isn't there says nothing of now, so a first version needs a listing of its own call or a
+    /// read (Paykit spec 8.4.1 step 2).
+    earlier: bool,
+}
+
+impl Listed {
+    /// How long ago it began, at device time `now`: the longer of the two clocks' times. The device
+    /// clock can be set back, and the monotonic one can stand still while a phone sleeps.
+    fn age_ms(&self, now: u64) -> u64 {
+        let monotonic = u64::try_from(self.since.elapsed().as_millis()).unwrap_or(u64::MAX);
+        now.saturating_sub(self.at).max(monotonic)
+    }
+
+    /// Whether it still decides counters of `generation` at device time `now`: for ten minutes, as
+    /// long as the copy of the deny list counts as fresh.
+    fn serves(&self, generation: u64, now: u64) -> bool {
+        self.generation == generation && self.age_ms(now) < crate::receive::LISTS_REFRESH_MS
+    }
 }
 
 impl ListRun {
@@ -136,11 +171,24 @@ struct SignedVersion {
     applied: Vec<LocalWrite>,
 }
 
+/// What [`Paykit::resolve_publications`] leaves of a counterparty's earlier publications.
+#[derive(Default)]
+struct Unqueued {
+    /// The app's newest version, when its message was never queued.
+    newest: Option<ListVersion>,
+    /// The publications that stay kept until a further version is reserved.
+    originals: Vec<PublicationKey>,
+}
+
 /// The version a counterparty is to get next, and what it follows.
 struct NextVersion {
     recipient: ListRecipient,
-    /// The version whose place it takes.
-    prior: Option<ListReservation>,
+    /// `recipient` holds the arrival of the version before, not stored yet. It has to be stored
+    /// before this version is reserved: from then on only this one is looked at.
+    unstored: bool,
+    /// The version whose place it takes, unless that was taken back before, as a withdrawal takes
+    /// back each one still queued.
+    replaced: Option<ListReservation>,
     signed: SignedVersion,
 }
 
@@ -883,6 +931,8 @@ pub struct ListsCall {
     /// What a refused batch left of each of the next lists: its answer, or `None` for one the
     /// batch held, whose choice is stored and which goes alone.
     refused: VecDeque<Option<ListAnswer>>,
+    /// What the turn under way decided so far of each of its lists, which are the next ones.
+    turn: Vec<Option<ListAnswer>>,
     run: ListRun,
 }
 
@@ -893,8 +943,21 @@ impl ListsCall {
         Self {
             left: lists.into_iter().collect(),
             refused: VecDeque::new(),
+            turn: Vec::new(),
             run: ListRun::default(),
         }
+    }
+
+    /// What is decided of the lists that no turn returned the answer of, in their order: `None`
+    /// for each that isn't decided. Those past the end aren't either. It is for a host that drops
+    /// a turn in the middle, as when it closes the app: a list that this turn or a refused batch
+    /// had decided before has its answer all the same.
+    #[must_use]
+    pub fn decided(&self) -> Vec<Option<ListAnswer>> {
+        let known = |answers: Option<&Option<ListAnswer>>| answers.cloned().flatten();
+        (0..self.refused.len().max(self.turn.len()))
+            .map(|at| known(self.turn.get(at)).or_else(|| known(self.refused.get(at))))
+            .collect()
     }
 
     /// Whether every list has its answer.
@@ -1151,9 +1214,11 @@ impl Paykit {
         let _delivery = self.delivery_operation();
         self.first_read_before_writing().await?;
         self.refresh_own()?;
+        let mut run = ListRun::default();
         let choice = self
-            .choose_recipient(recipient, endpoints, &mut ListRun::default())
+            .choose_recipient(recipient, endpoints, &mut run)
             .await?;
+        self.store_choices([&choice], &run).await?;
         Box::pin(self.publish_recipient(choice, None, PublishedBy::Host)).await?;
         self.refuse_unknown_list(&recipient).await
     }
@@ -1207,6 +1272,9 @@ impl Paykit {
     /// that became due during that turn. If the look failed, that is the answer of each of them,
     /// and nothing of such a list is stored: call again.
     ///
+    /// What a turn changes is stored in one commit, before it asks for a counter. If that fails, it
+    /// is the answer of each list it changed, and none of them is known to be stored: call again.
+    ///
     /// # Errors
     ///
     /// For the turn, with nothing stored and `call` as it was: the first read's failure, and
@@ -1232,8 +1300,10 @@ impl Paykit {
         let count = turn.len();
         // Other calls and the time since the last turn can have changed these. What stopped the
         // call stays, so no later turn waits for a Dispatch that doesn't answer.
+        call.turn = vec![None; count];
         let run = &mut call.run;
         (run.deny, run.offers, run.queued) = (None, None, None);
+        run.changed.clear();
         if let Some((batch, _)) = run.unanswered {
             // Only a batch known to be settled shows that the Dispatch answered since.
             let status = self.app.kept_batch(batch).await;
@@ -1241,17 +1311,19 @@ impl Paykit {
                 run.unanswered = None;
             }
         }
-        let mut answers = Box::pin(self.queue_turn(turn, alone, run)).await;
+        Box::pin(self.queue_turn(turn, alone, run, &mut call.turn)).await;
         let refused = |one: &ListAnswer| one.answer.clone().err().filter(refuses_app);
-        if let Some(error) = answers.iter().flatten().find_map(refused) {
-            // The Dispatch no longer takes this app, for whomever a list is.
+        if let Some(error) = call.turn.iter().flatten().find_map(refused) {
+            // The Dispatch no longer takes this app, for whomever a list is. The answers stay in
+            // the call while this waits: the turn can be dropped here too.
             let told = self.told_if_removed(error).await;
-            let answers = answers.iter_mut().flatten();
+            let answers = call.turn.iter_mut().flatten();
             for one in answers.filter(|one| refused(one).is_some()) {
                 one.answer = Err(told.clone());
             }
             call.run.failed = Some(told);
         }
+        let answers = std::mem::take(&mut call.turn);
         if answers.iter().any(Option::is_none) {
             call.refused = answers.into();
             return Ok(Vec::new());
@@ -1261,22 +1333,22 @@ impl Paykit {
         Ok(answers.into_iter().flatten().collect())
     }
 
-    /// [`Paykit::lists_turn`] for `calls`, each for another counterparty. The answer is `None` for
-    /// each whose version was in a batch that was refused for what it holds: it reserved nothing,
-    /// so each of them is to go `alone`, on a counter read again
-    /// ([`Paykit::resolve_publications`]), and the one that was refused then fails by itself.
+    /// [`Paykit::lists_turn`] for `calls`, each for another counterparty. Their answers go into
+    /// `decided`, each as soon as it is known. The answer stays `None` for each whose version was
+    /// in a batch that was refused for what it holds: it reserved nothing, so each of them is to go
+    /// `alone`, on a counter read again ([`Paykit::resolve_publications`]), and the one that was
+    /// refused then fails by itself.
     async fn queue_turn(
         &mut self,
         calls: Vec<ListCall>,
         alone: bool,
         run: &mut ListRun,
-    ) -> Vec<Option<ListAnswer>> {
-        // What came of each call so far, and whether it reports a list of unknown delivery.
-        // `None` for one that is to go alone.
-        let mut outcomes = Vec::with_capacity(calls.len());
+        decided: &mut [Option<ListAnswer>],
+    ) {
+        let told = |recipient, answer| Some(ListAnswer { recipient, answer });
+        // What each counterparty is owed, and whether its call reports a list of unknown delivery.
         let mut owed = Vec::new();
-        for call in calls {
-            let at = outcomes.len();
+        for (call, decided) in calls.into_iter().zip(decided.iter_mut()) {
             let to = call.recipient();
             let chosen = match call {
                 // Its choice was checked and stored before the batch was refused. A later one that
@@ -1309,56 +1381,64 @@ impl Paykit {
                     confirmed.map(|()| None)
                 }
             };
-            let outcome = chosen.map(|chosen| match chosen {
-                Some((choice, tells_unknown)) => {
-                    owed.push((at, choice));
-                    tells_unknown
-                }
-                None => false,
-            });
-            outcomes.push((to, Some(outcome)));
+            match chosen {
+                Ok(Some((choice, tells_unknown))) => owed.push((decided, choice, tells_unknown)),
+                Ok(None) => *decided = told(to, self.list_message(&to, false).await),
+                Err(error) => *decided = told(to, Err(error)),
+            }
         }
-        self.list_counters_for(&owed, run).await;
-        let mut versions = Vec::new();
-        for (at, choice) in owed {
+        let choices = owed.iter().map(|(_, choice, _)| choice);
+        if let Err(error) = self.store_choices(choices, run).await {
+            // Those stored before this turn are as they were, and go on.
+            owed.retain_mut(|(decided, choice, _)| {
+                let lost = run.changed.contains_key(&choice.recipient);
+                if lost {
+                    **decided = told(choice.recipient, Err(error.clone()));
+                }
+                !lost
+            });
+        }
+        let choices: Vec<_> = owed.iter().map(|(_, choice, _)| choice).collect();
+        self.list_counters_for(&choices, run).await;
+        let (mut places, mut versions) = (Vec::new(), Vec::new());
+        for (decided, choice, tells_unknown) in owed {
+            let to = choice.recipient;
             let prepared = self.prepare_recipient(choice, None, PublishedBy::Pass, run);
             match Box::pin(prepared).await {
-                Ok(Prepared::Visited(_)) => {}
-                Ok(Prepared::Version(version)) => versions.push((at, *version)),
-                Err(error) => outcomes[at].1 = Some(Err(error)),
+                Ok(Prepared::Visited(_)) => {
+                    *decided = told(to, self.list_message(&to, tells_unknown).await);
+                }
+                Ok(Prepared::Version(version)) => {
+                    places.push(decided);
+                    versions.push(*version);
+                }
+                Err(error) => *decided = told(to, Err(error)),
             }
         }
         let mut error = None;
         if !versions.is_empty() {
-            let signed = versions.iter().map(|(_, version)| &version.signed);
-            error = self.reserve_versions(signed, run).await.err();
+            error = self.reserve_versions(&versions, run).await.err();
         }
         // The refusal of a single version on a counter just read is its own.
         if !alone && (versions.len() > 1 || run.listed.is_some()) {
             if let Some(crate::PaykitError::Client(error)) = &error {
                 if refuses_the_batch(error) && !none_goes_now(error) {
-                    for (at, _) in versions.drain(..) {
-                        outcomes[at].1 = None;
-                    }
+                    // Another copy of the app may have moved more of them.
+                    self.counters_listed = None;
+                    return;
                 }
             }
         }
-        for (at, version) in versions {
-            let followed = self.follow_reserved(version, error.as_ref(), PublishedBy::Pass);
-            if let Err(error) = Box::pin(followed).await {
-                outcomes[at].1 = Some(Err(error));
-            }
+        let queued = |version: &NextVersion| {
+            let issue = &version.signed.publication;
+            (issue.recipient, issue.msg_id.clone())
+        };
+        let queued: Vec<_> = versions.iter().map(queued).collect();
+        let followed = self.follow_reserved(versions, error.as_ref(), PublishedBy::Pass);
+        let followed = Box::pin(followed).await;
+        for ((decided, (to, msg_id)), followed) in places.into_iter().zip(queued).zip(followed) {
+            *decided = told(to, followed.map(|()| Some(msg_id)));
         }
-        let mut answers = Vec::with_capacity(outcomes.len());
-        for (recipient, outcome) in outcomes {
-            let answer = match outcome {
-                Some(Ok(tells_unknown)) => Some(self.list_message(&recipient, tells_unknown).await),
-                Some(Err(error)) => Some(Err(error)),
-                None => None,
-            };
-            answers.push(answer.map(|answer| ListAnswer { recipient, answer }));
-        }
-        answers
     }
 
     /// The message of the version that signs what `recipient` is owed now; `None` when nothing
@@ -1384,23 +1464,53 @@ impl Paykit {
             .map(|issue| issue.id))
     }
 
-    /// List this app's counters once in a call, when at least [`LISTED_FROM`] versions of the turn
-    /// need theirs. A listing that stops early, as when another of the identity's apps writes
+    /// List this app's counters once, when at least [`LISTED_FROM`] versions of the turn need
+    /// theirs. A listing that stops early, as when another of the identity's apps writes
     /// meanwhile, decides nothing: the turn's counters are read one by one then, and the next
     /// turn's listing goes on. One that fails ends the call's reads, whatever the error: a read
     /// for each counterparty would get the same answer.
-    async fn list_counters_for(&mut self, owed: &[(usize, ListRecipient)], run: &mut ListRun) {
-        let generation = self.app.own_identity().generation();
-        if run.stopped().is_some() || run.listed == Some(generation) || !self.holds(SCOPE) {
+    ///
+    /// A complete listing serves the later calls of this handle too, for ten minutes
+    /// ([`Listed::serves`]) and for the counters this app holds ([`Listed::earlier`]). It read
+    /// them from the service, and the app's own writes and the feed keep them current. If one
+    /// moved without the app knowing, nothing is written over it: each version is conditioned on
+    /// the write it was built on, so its batch is refused and queues nothing, and its lists then
+    /// go on counters read again (Paykit spec 8.4.1). More may have moved, so that also ends the
+    /// use of the listing. A move, a change of the identity's key and a provider loss each begin
+    /// another generation, and a restored app is loaded anew.
+    ///
+    /// An earlier listing doesn't tell a first version, so it serves a call only until a turn has
+    /// one. The call then lists anew, however few counters the turn needs, and so it does once the
+    /// listing it used has served its time. The new one serves the rest of the call, as one made at
+    /// its start would have. Where that time ends within a turn, the rest of that turn's counters
+    /// are read one by one ([`Paykit::publication_base`]).
+    async fn list_counters_for(&mut self, owed: &[&ListRecipient], run: &mut ListRun) {
+        let (generation, now) = (self.app.own_identity().generation(), self.now());
+        let since = web_time::Instant::now();
+        let serves = |listed: &Listed| listed.serves(generation, now);
+        let used = run.listed.filter(serves);
+        let own = used.is_some_and(|listed| !listed.earlier);
+        if run.stopped().is_some() || own || !self.holds(SCOPE) {
             return;
         }
-        let mut needed = 0;
-        for (_, choice) in owed {
+        let (mut needed, mut first) = (0, false);
+        for choice in owed {
             let at = key::list_reservation(&choice.recipient);
             let held = self.local_get::<ListReservation>(&at).await;
-            needed += usize::from(!matches!(held, Ok(Some(issue)) if issue.signs(choice)));
+            let held = held.as_ref().ok().and_then(Option::as_ref);
+            if held.is_some_and(|issue| issue.signs(choice)) {
+                continue;
+            }
+            needed += 1;
+            first |= held.is_none_or(|issue| issue.generation < generation);
         }
-        if needed < LISTED_FROM {
+        let ended = run.listed.is_some() && (first || used.is_none());
+        let from = if ended { 1 } else { LISTED_FROM };
+        if needed < from {
+            return;
+        }
+        run.listed = self.counters_listed.filter(serves);
+        if run.listed.is_some() && !first {
             return;
         }
         // The generation the counters are of (Paykit spec 8.4.1 step 1).
@@ -1421,18 +1531,31 @@ impl Paykit {
         let listed = self.app.list_collection(&collection()).await;
         let generation = self.app.own_identity().generation();
         match listed {
-            Ok(page) => run.listed = (!page.more).then_some(generation),
+            Ok(page) if page.more => {}
+            Ok(_) => {
+                let told = self.service_time().unwrap_or_default();
+                let listed = |earlier| Listed {
+                    generation,
+                    told,
+                    at: now,
+                    since,
+                    earlier,
+                };
+                self.counters_listed = Some(listed(true));
+                run.listed = Some(listed(false));
+            }
             // As a counter that can't be read now (`Paykit::read_counter`).
             Err(AppError::Transport(_)) => run.failed = Some(counter_unavailable().into()),
             Err(error) => run.failed = Some(error.into()),
         }
     }
 
-    /// The counter at `key` as this call's listing left it, by the checks of a read of its own:
+    /// The counter at `key` as the listing left it, by the checks of a read of its own:
     /// the publisher's write, bound to its key, and no older than one this app holds
-    /// ([`Paykit::publication_at`]); or none, for the `first` version of a generation, when the
-    /// listing covered the key without showing it (Dispatch spec 10.3.1, "Absence") and nothing
-    /// this app holds contradicts that. `None` when it isn't decided: the counter is read then.
+    /// ([`Paykit::publication_at`]); or none, for the `first` version of a generation, when a
+    /// listing of this call covered the key without showing it (Dispatch spec 10.3.1, "Absence")
+    /// and nothing this app holds contradicts that. `None` when it isn't decided: the counter is
+    /// read then.
     /// The write that follows is conditioned on this version, so a counter that changed since
     /// refuses it (Paykit spec 8.4.1).
     async fn listed_base(
@@ -1488,19 +1611,16 @@ impl Paykit {
             // (Paykit spec 8.4, "Blocked counterparties").
             Some(mut prior) if prior.chosen => {
                 prior.endpoints = offered;
-                self.local_put(&at, &prior).await?;
+                run.changed.insert(recipient, prior.endpoints.clone());
                 prior
             }
             prior => {
                 self.refuse_list_while_held(&recipient, run).await?;
                 let chosen = ListRecipient::choose(prior, recipient, offered)?;
-                self.local_put(&at, &chosen).await?;
+                run.changed.insert(recipient, chosen.endpoints.clone());
                 chosen
             }
         };
-        if let Some(offers) = run.offers.as_mut() {
-            offers.insert(recipient, choice.endpoints.clone());
-        }
         Ok(choice)
     }
 
@@ -1536,6 +1656,21 @@ impl Paykit {
         failed.map_or(Ok(()), |_| Err(self.deny_copy_unknown()))
     }
 
+    /// Store those of `choices` that `run` changed, in one commit: all of them, or none.
+    async fn store_choices<'a>(
+        &mut self,
+        choices: impl IntoIterator<Item = &'a ListRecipient>,
+        run: &ListRun,
+    ) -> Result<()> {
+        let mut tx = Tx::default();
+        for choice in choices {
+            if run.changed.contains_key(&choice.recipient) {
+                tx.put(&key::list_recipient(&choice.recipient), choice)?;
+            }
+        }
+        self.local_commit(tx).await
+    }
+
     /// Refuse a changed set that offers a payload twice, or shares one with a set this app
     /// holds, for this counterparty or another, when either mark is single-use: two payers,
     /// or one payer twice, would be offered the same payload, and its payment could be
@@ -1545,7 +1680,7 @@ impl Paykit {
         endpoints: &ChosenEndpoints,
         run: &mut ListRun,
     ) -> Result<()> {
-        let held = match &mut run.offers {
+        let stored = match &mut run.offers {
             Some(held) => held,
             unread => unread.insert(
                 self.local_scan::<ListRecipient>(key::LIST_RECIPIENTS)
@@ -1555,13 +1690,16 @@ impl Paykit {
                     .collect(),
             ),
         };
+        let changed = &run.changed;
+        let kept = stored.iter().filter(|(to, _)| !changed.contains_key(*to));
+        let held = kept.map(|(_, held)| held).chain(changed.values());
         for (id, endpoint) in endpoints {
             let others = endpoints
                 .iter()
                 .filter(|(other, _)| *other != id)
                 .map(|(_, other)| other);
             let reused = others
-                .chain(held.values().flat_map(BTreeMap::values))
+                .chain(held.clone().flat_map(BTreeMap::values))
                 .any(|other| {
                     other.payload == endpoint.payload && (endpoint.single_use || other.single_use)
                 });
@@ -1580,6 +1718,8 @@ impl Paykit {
     /// ever left it (Paykit spec 8.4, "Withdrawing a list").
     /// If the client confirms first non-delivery, later receives can reserve a replacement
     /// after an hour, then hourly for the first day and daily while an earlier offer may be paid.
+    /// Where a call for many lists went by a listing ([`Paykit::lists_turn`]), one can go up to ten
+    /// minutes late, and the hourly ones can end up to ten minutes before the day is over.
     /// Choosing the counterparty again ends this withdrawal.
     ///
     /// # Errors
@@ -1602,6 +1742,7 @@ impl Paykit {
         let Some((choice, again)) = self.leave_recipient(recipient, &mut run).await? else {
             return Ok(());
         };
+        self.store_choices([&choice], &run).await?;
         Box::pin(self.publish_recipient(choice, None, PublishedBy::Host)).await?;
         if again {
             self.refuse_unknown_list(&recipient).await?;
@@ -1625,13 +1766,10 @@ impl Paykit {
             return Ok(Some((prior, true)));
         }
         // The current list's delivery and acceptance settle under the choice it was sent
-        // for. The write erases the endpoints and owes the withdrawal.
+        // for. The choice erases the endpoints and owes the withdrawal.
         self.unknown_issue(&mut prior).await?;
         let left = ListRecipient::choose(Some(prior), recipient, BTreeMap::new())?;
-        self.local_put(&at, &left).await?;
-        if let Some(offers) = run.offers.as_mut() {
-            offers.remove(&recipient);
-        }
+        run.changed.insert(recipient, BTreeMap::new());
         Ok(Some((left, false)))
     }
 
@@ -1754,7 +1892,8 @@ impl Paykit {
         Ok(waiting)
     }
 
-    /// A receive's pass over the lists: bring each counterparty whose list is due
+    /// A receive's pass over the lists: note which of those on their way arrived
+    /// ([`Paykit::note_arrivals`]), bring each other counterparty whose list is due
     /// ([`due::ListDue`]) what it is owed, then renew those due for it. A list with nothing
     /// due costs no store call of its own.
     ///
@@ -1798,16 +1937,16 @@ impl Paykit {
         }
         let reads_on = report.is_some_and(|report| report.more && !report.stopped);
         let mut due = self.due_lists(reads_on).await?;
-        due.sort_unstable_by_key(|due| {
+        let mut left = self.note_arrivals(due.on_their_way, calls).await?;
+        due.visits.sort_unstable_by_key(|due| {
             let visited = Some(due.recipient) <= self.last_list_visited;
             (visited, due.recipient)
         });
         let mut renewals = Vec::new();
         let mut asked = false;
-        let mut left = false;
-        for recipient in due {
-            left = asked && call_waits(calls);
-            if left {
+        for recipient in due.visits {
+            if asked && call_waits(calls) {
+                left = true;
                 break;
             }
             self.last_list_visited = Some(recipient.recipient);
@@ -1822,6 +1961,44 @@ impl Paykit {
         left |= self.renew_lists(renewals, report, calls).await?;
         self.prune_list_offers().await?;
         self.prune_list_notices().await?;
+        Ok(left)
+    }
+
+    /// Note which of the lists `on_their_way` arrived since the last look, [`LISTS_A_TURN`] of
+    /// them in one commit: so many are far below what the store takes in one, however large each
+    /// list is. A stop before a commit loses nothing: the client keeps the acceptance, and the
+    /// next receive looks again.
+    ///
+    /// A call that waits in `calls` goes before the next one, once one was looked for, and the next
+    /// receive goes on after that one. Returns whether it left some so.
+    async fn note_arrivals(
+        &mut self,
+        mut on_their_way: Vec<(ListRecipient, ListReservation)>,
+        calls: Option<&WaitingCalls>,
+    ) -> Result<bool> {
+        on_their_way.sort_unstable_by_key(|(recipient, _)| {
+            let looked_for = Some(recipient.recipient) <= self.last_list_looked_for;
+            (looked_for, recipient.recipient)
+        });
+        let (mut arrived, mut noted) = (Tx::default(), 0);
+        let mut left = false;
+        for (at, (mut recipient, issue)) in on_their_way.into_iter().enumerate() {
+            left = at > 0 && call_waits(calls);
+            if left {
+                break;
+            }
+            self.last_list_looked_for = Some(recipient.recipient);
+            let (_, seen) = self.see_list_acceptance(&mut recipient, &issue).await?;
+            // The app can have stopped before it stored that this version was reserved.
+            if recipient.settle_reserved() || seen {
+                arrived.put(&key::list_recipient(&recipient.recipient), &recipient)?;
+                noted += 1;
+                if noted % LISTS_A_TURN == 0 {
+                    self.local_commit(std::mem::take(&mut arrived)).await?;
+                }
+            }
+        }
+        self.local_commit(arrived).await?;
         Ok(left)
     }
 
@@ -1952,8 +2129,10 @@ impl Paykit {
             Prepared::Visited(visit) => return Ok(visit),
             Prepared::Version(version) => version,
         };
-        let error = self.reserve_versions([&version.signed], run).await.err();
-        Box::pin(self.follow_reserved(*version, error.as_ref(), by)).await?;
+        let versions = vec![*version];
+        let error = self.reserve_versions(&versions, run).await.err();
+        let followed = Box::pin(self.follow_reserved(versions, error.as_ref(), by)).await;
+        followed.into_iter().collect::<Result<()>>()?;
         Ok(Visit::Asked)
     }
 
@@ -1977,8 +2156,10 @@ impl Paykit {
             Box::pin(self.ask_of_list_payments(&mut recipient, prior)).await?;
         }
         let same_list = prior.as_ref().is_some_and(|prior| prior.signs(&recipient));
+        // Whether `recipient` holds an arrival that isn't stored yet ([`NextVersion`]).
+        let mut unstored = false;
         // What isn't signed yet goes whatever version is the newest.
-        let unsent = unqueued.filter(|_| same_list);
+        let unsent = unqueued.newest.filter(|_| same_list);
         let mut reason = unsent.map_or(IssueFor::Change, IssueFor::Unsent);
         if let Some(prior) = prior.as_ref().filter(|_| unsent.is_none()) {
             // A raw receive can settle the conditional publication before Paykit resumes. One
@@ -1992,7 +2173,13 @@ impl Paykit {
             {
                 return Ok(Prepared::Visited(Visit::Asked));
             }
-            let accepted = self.observe_list_acceptance(&mut recipient, prior).await?;
+            let (accepted, seen) = self.see_list_acceptance(&mut recipient, prior).await?;
+            if seen && same_list {
+                self.local_put(&key::list_recipient(&recipient.recipient), &recipient)
+                    .await?;
+            }
+            // The one of an earlier list is stored right before the version that follows it.
+            unstored = seen && !same_list;
             if same_list && prior.confirmed && accepted.is_none() {
                 // The user confirmed another version after this one's delivery ended
                 // unknown (Paykit spec 8.4, 9). It is built on the counter as read now,
@@ -2011,11 +2198,7 @@ impl Paykit {
                         .await?;
                 }
                 if revision.is_none() {
-                    if accepted.is_some()
-                        || !self
-                            .service_time()
-                            .is_some_and(|now| prior.withdrawal_due(now))
-                    {
+                    if accepted.is_some() || !self.withdrawal_due_now(prior) {
                         return Ok(Prepared::Visited(Visit::Nothing));
                     }
                     reason = IssueFor::RetryWithdrawal;
@@ -2090,10 +2273,11 @@ impl Paykit {
             Some(_) => recipient.endpoints()?,
             None => BTreeMap::new(),
         };
+        // After a restore the empty version always goes, and what the backup carried is decided
+        // with the other messages it did (Paykit spec 7.2).
+        let takes_back = recipient.withdraw && !recipient.await_repeat_time;
         if let Some(issue) = prior.as_mut() {
-            // After a restore the empty version always goes, and what the backup carried is
-            // decided with the other messages it did (Paykit spec 7.2).
-            if recipient.withdraw && !recipient.await_repeat_time {
+            if takes_back {
                 self.take_back_lists(issue, None, run).await?;
             }
             if issue.delivery == FirstDelivery::Open
@@ -2114,7 +2298,7 @@ impl Paykit {
             &endpoints,
             reason,
             prior.as_ref(),
-            unqueued,
+            &unqueued,
             report,
             run,
         ))
@@ -2122,7 +2306,7 @@ impl Paykit {
         let Some(signed) = signed else {
             // The app reserved a newer version than the original, which decides nothing more.
             if unsent.is_some() {
-                for (original, _) in self.publication_batches(&recipient.recipient).await? {
+                for original in &unqueued.originals {
                     self.local_delete(&original.key()).await?;
                 }
                 return Box::pin(self.prepare_recipient(recipient, report, by, run)).await;
@@ -2139,13 +2323,19 @@ impl Paykit {
                 return Ok(Prepared::Visited(Visit::Asked));
             }
             if let Some(prior) = prior.filter(|_| reason == IssueFor::RetryWithdrawal) {
+                // The read of its counter told a later time, by which it isn't due: it stays as it
+                // is, and each later receive looks at it again.
+                if !self.withdrawal_due_now(&prior) {
+                    return Ok(Prepared::Visited(Visit::Asked));
+                }
                 self.retire_obsolete_withdrawal(&prior).await?;
             }
             return Err(counter_unavailable().into());
         };
         Ok(Prepared::Version(Box::new(NextVersion {
             recipient,
-            prior,
+            unstored,
+            replaced: prior.filter(|_| !takes_back),
             signed,
         })))
     }
@@ -2154,18 +2344,26 @@ impl Paykit {
     /// messages: the Dispatch applies it for all of them or for none (Paykit spec 8.4.1). Once a
     /// batch of the call is kept without an answer, it is kept behind that one at once, unsent.
     /// It isn't made when the call lost the Dispatch in another way since `versions` were prepared.
-    async fn reserve_versions<'a>(
+    async fn reserve_versions(
         &mut self,
-        versions: impl IntoIterator<Item = &'a SignedVersion>,
+        versions: &[NextVersion],
         run: &mut ListRun,
     ) -> Result<()> {
         self.own_identity_confirmed(false).await??;
         if !self.holds(SCOPE) {
             return Err(Refusal::ScopeMissing(SCOPE.into()).into());
         }
+        let mut arrived = Tx::default();
+        for NextVersion { recipient, .. } in versions.iter().filter(|next| next.unstored) {
+            arrived.put(&key::list_recipient(&recipient.recipient), recipient)?;
+        }
+        self.local_commit(arrived).await?;
         let generation = self.app.own_identity().generation();
         let mut batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME);
-        for version in versions {
+        for NextVersion {
+            signed: version, ..
+        } in versions
+        {
             if version.publication.generation != generation {
                 return Err(counter_unavailable().into());
             }
@@ -2188,42 +2386,67 @@ impl Paykit {
         Ok(reserved.map(drop)?)
     }
 
-    /// What follows once `version` is reserved and its message queued. With the `error` of its
-    /// batch it is that error, unless `version` is this app's newest all the same: the client can
-    /// settle an imported original from a signed conflict answer.
+    /// What follows once `versions` are reserved in one batch and their messages queued: what came
+    /// of each, in their order. With the `error` of the batch it is that error, unless the version
+    /// is this app's newest all the same: the client can settle an imported original from a
+    /// signed conflict answer.
     async fn follow_reserved(
         &mut self,
-        version: NextVersion,
+        mut versions: Vec<NextVersion>,
         error: Option<&crate::PaykitError>,
         by: PublishedBy,
-    ) -> Result<()> {
-        let NextVersion {
-            mut recipient,
-            prior,
-            signed,
-        } = version;
-        let issue = signed.publication;
-        if let Some(error) = error {
-            let at = key::list_reservation(&issue.recipient);
-            let newest = self.local_get::<ListReservation>(&at).await?;
-            if !newest.is_some_and(|newest| newest.matches(&issue)) {
-                return Err(error.clone());
+    ) -> Vec<Result<()>> {
+        let mut followed = Vec::with_capacity(versions.len());
+        let (mut settled, mut settles) = (Tx::default(), Vec::new());
+        for (at, version) in versions.iter_mut().enumerate() {
+            let mut reserved = self.is_reserved(&version.signed.publication, error).await;
+            if reserved.is_ok() && version.recipient.settle_reserved() {
+                let recipient = &version.recipient;
+                let put = settled.put(&key::list_recipient(&recipient.recipient), recipient);
+                reserved = put.map(drop);
+                settles.push(at);
             }
+            followed.push(reserved);
         }
-        if recipient.settle_reserved() {
-            self.local_put(&key::list_recipient(&recipient.recipient), &recipient)
-                .await?;
+        if let Err(error) = self.local_commit(settled).await {
+            for at in settles {
+                followed[at] = Err(error.clone());
+            }
         }
         // The list is recorded and queued: what fails from here on is no failure of the host's
         // call. A replaced version that stays queued is never sent, the next flush makes the
         // try, and the next look at the list sees its acceptance.
-        if let Some(prior) = prior.as_ref() {
-            let _ = self.take_back_replaced(prior, &issue).await;
+        for (version, reserved) in versions.iter_mut().zip(&followed) {
+            if reserved.is_err() {
+                continue;
+            }
+            let issue = &version.signed.publication;
+            if let Some(prior) = version.replaced.as_ref() {
+                let _ = self.take_back_replaced(prior, issue).await;
+            }
+            if by == PublishedBy::Host {
+                let _ = self.try_new_list(&mut version.recipient, issue).await;
+            }
         }
-        if by == PublishedBy::Host {
-            let _ = self.try_new_list(&mut recipient, &issue).await;
+        followed
+    }
+
+    /// Fails with the `error` of its batch, if any, unless `issue` is reserved all the same.
+    async fn is_reserved(
+        &self,
+        issue: &ListPublicationRecord,
+        error: Option<&crate::PaykitError>,
+    ) -> Result<()> {
+        let Some(error) = error else {
+            return Ok(());
+        };
+        let at = key::list_reservation(&issue.recipient);
+        let newest = self.local_get::<ListReservation>(&at).await?;
+        if newest.is_some_and(|newest| newest.matches(issue)) {
+            Ok(())
+        } else {
+            Err(error.clone())
         }
-        Ok(())
     }
 
     /// Try now to deliver `msg_id`, an earlier list or withdrawal whose delivery isn't known
@@ -2273,7 +2496,7 @@ impl Paykit {
         &mut self,
         recipient: &[u8; 32],
         run: &mut ListRun,
-    ) -> Result<Option<ListVersion>> {
+    ) -> Result<Unqueued> {
         let mut waits = false;
         let mut undecided = Vec::new();
         for (original, ids) in self.publication_batches(recipient).await? {
@@ -2296,16 +2519,17 @@ impl Paykit {
         if waits {
             return Err(unresolved().into());
         }
-        let mut unsent = None;
+        let mut unqueued = Unqueued::default();
         for original in undecided {
             let version = self.version_at_counter(&original, run).await?;
             if version.is_some() {
-                unsent = version;
+                unqueued.newest = version;
+                unqueued.originals.push(original);
             } else {
                 self.local_delete(&original.key()).await?;
             }
         }
-        Ok(unsent)
+        Ok(unqueued)
     }
 
     /// The version of `original` while the counter of its generation, read now, names it;
@@ -2386,8 +2610,9 @@ impl Paykit {
     /// Current counter and unknown members for a new list, with the conditions its batch
     /// carries. One that repeats an earlier version additionally names the exact application
     /// of the app's newest, and has no base (`None`) once the app reserved a newer one
-    /// ([`Paykit::repeated_base`]). Once `run` listed every counter, one is read again only if
-    /// the listing doesn't decide it ([`Paykit::listed_base`]).
+    /// ([`Paykit::repeated_base`]). While a listing serves `run`, a counter is read again only if
+    /// that one doesn't decide it ([`Paykit::listed_base`]). The listing that decided it is
+    /// returned too, and `None` for a counter read now.
     async fn publication_base(
         &mut self,
         recipient: &[u8; 32],
@@ -2396,7 +2621,7 @@ impl Paykit {
         reason: IssueFor,
         report: Option<&ReceiveReport>,
         run: &mut ListRun,
-    ) -> Result<Option<(u64, UnknownMembers, Vec<Condition>)>> {
+    ) -> Result<Option<(u64, UnknownMembers, Vec<Condition>, Option<Listed>)>> {
         // A version that repeats what an earlier one offered or withdrew is built on exactly
         // the app's newest: whatever another copy of the app reserved since stays the newest.
         let newest = match reason {
@@ -2415,26 +2640,31 @@ impl Paykit {
             {
                 run.failed = base.as_ref().err().cloned();
             }
-            return base;
+            let read = |(counter, unknown, conditions)| (counter, unknown, conditions, None);
+            return Ok(base?.map(read));
         }
         let target = target(&self.app_id(), recipient, generation);
         let key = self.app.record_key(&target)?;
         let first = previous.is_none_or(|issue| issue.generation < generation);
-        if run.listed == Some(generation) {
-            if let Some((counter, unknown)) = self.listed_base(&key, first).await? {
-                return Ok(Some((counter, unknown, Vec::new())));
+        if let Some(listed) = run.listed {
+            let base = self.listed_base(&key, first && !listed.earlier).await?;
+            // The listing's time can end while the store is read, so it is looked at after that.
+            let served = base.filter(|_| listed.serves(generation, self.now()));
+            if let Some((counter, unknown)) = served {
+                return Ok(Some((counter, unknown, Vec::new(), Some(listed))));
             }
         }
         match self.read_counter(&target, run).await? {
             RecordRead::Fresh(held) => {
                 let current = self.publication_at(&held).await?;
-                Ok(Some((current.counter, current.unknown, Vec::new())))
+                let (counter, unknown) = (current.counter, current.unknown);
+                Ok(Some((counter, unknown, Vec::new(), None)))
             }
             RecordRead::Kept {
                 record: None,
                 reason: KeptReason::NotFound,
             } if first && !self.counter_seen(&key).await? => {
-                Ok(Some((0, UnknownMembers::default(), Vec::new())))
+                Ok(Some((0, UnknownMembers::default(), Vec::new(), None)))
             }
             _ => Err(counter_unavailable().into()),
         }
@@ -2443,8 +2673,8 @@ impl Paykit {
     /// Sign a new version of a Private Payment List for its chosen recipient, with what its batch
     /// holds: the signed message enters the outbox in the same client commit as the applied
     /// counter. `None`, with nothing signed, when it would repeat a version that is no longer the
-    /// app's newest, or withdraw from a counterparty that can hold no version. `unqueued` is the
-    /// version of an original this app never queued ([`Paykit::resolve_publications`]).
+    /// app's newest, or withdraw from a counterparty that can hold no version. `unqueued` is what
+    /// [`Paykit::resolve_publications`] left.
     #[allow(clippy::too_many_arguments)] // What the caller decided, and the reads of its call.
     async fn sign_version(
         &mut self,
@@ -2452,7 +2682,7 @@ impl Paykit {
         endpoints: &BTreeMap<PaymentEndpointIdentifier, ListEndpoint>,
         reason: IssueFor,
         previous: Option<&ListReservation>,
-        unqueued: Option<ListVersion>,
+        unqueued: &Unqueued,
         report: Option<&ReceiveReport>,
         run: &mut ListRun,
     ) -> Result<Option<SignedVersion>> {
@@ -2476,13 +2706,27 @@ impl Paykit {
         let publisher = self.app_id();
         let target = target(&publisher, &recipient, generation);
 
-        let Some((counter, unknown, conditions)) = self
+        let Some((counter, unknown, conditions, listed)) = self
             .publication_base(&recipient, generation, previous, reason, report, run)
             .await?
         else {
             return Ok(None);
         };
+        // The retry was found due by the last time told before the read of its counter. By the one
+        // this read told, the day of hourly tries can be over (Paykit spec 8.4).
+        if reason == IssueFor::RetryWithdrawal
+            && previous.is_none_or(|prior| !self.withdrawal_due_now(prior))
+        {
+            return Ok(None);
+        }
         let now = self.service_time().ok_or_else(counter_unavailable)?;
+        // A listing that decided the counter leaves open when this version is made: between the
+        // last time told, `now`, and the end of the listing's ten minutes. A withdrawal's first day
+        // counts from the earlier end, so it is never over too late. What waits an hour counts from
+        // the later one, so it never goes too early (Paykit spec 8.4).
+        let latest = listed.map_or(now, |listed| {
+            now.max(listed.told.saturating_add(crate::receive::LISTS_REFRESH_MS))
+        });
         let accepted = previous.and_then(|r| choice.answers.first(r));
         // The app's newest version, which `publication_base` read, by generation and counter.
         let mut sent = match (reason, previous) {
@@ -2494,7 +2738,9 @@ impl Paykit {
         // the counterparty holds at most the version before it (Paykit spec 8.4.1,
         // "Single-use payloads"). A restored app can't tell: the installation its backup came
         // from may have sent it.
-        let original = unqueued.map(|version| (version.generation(), version.counter()));
+        let original = unqueued
+            .newest
+            .map(|version| (version.generation(), version.counter()));
         if original == Some(sent) && !choice.await_repeat_time {
             sent.1 = sent.1.saturating_sub(1);
         }
@@ -2508,20 +2754,21 @@ impl Paykit {
         if revision.is_none() && predecessors == Payable::NeverSent && !choice.await_repeat_time {
             // Nothing is written then, so no condition refuses a listed counter that moved since:
             // it is read now, and another copy's version is withdrawn (Paykit spec 8.4.1).
-            let Some(listed) = run.listed.take() else {
+            if listed.is_none() {
                 return Ok(None);
-            };
+            }
+            let listed = run.listed.take();
             let read =
                 self.sign_version(choice, endpoints, reason, previous, unqueued, report, run);
             let read = Box::pin(read).await;
-            run.listed = Some(listed);
+            run.listed = listed;
             return read;
         }
         if choice.await_repeat_time {
-            // A repeat after the backup advances no permanent counter. This covering read
-            // supplies the upper bound on the missing hour independently of fresh issues. It is
-            // kept before the version is recorded: the app can stop then and start hours later.
-            choice.answers.bound_repeat(now);
+            // A repeat after the backup advances no permanent counter. This covering read or
+            // listing supplies the upper bound on the missing hour independently of fresh issues. It
+            // is kept before the version is recorded: the app can stop then and start hours later.
+            choice.answers.bound_repeat(latest);
             self.local_put(&key::list_recipient(&recipient), choice)
                 .await?;
         }
@@ -2581,8 +2828,8 @@ impl Paykit {
             predecessors,
             delivery: FirstDelivery::Open,
             confirmed: false,
-            withdrawal: endpoints.is_empty().then(|| Withdrawal {
-                first: previous
+            withdrawal: endpoints.is_empty().then(|| {
+                let first = previous
                     .and_then(|p| p.withdrawal)
                     .filter(|_| {
                         matches!(
@@ -2590,8 +2837,10 @@ impl Paykit {
                             IssueFor::RetryWithdrawal | IssueFor::Confirmed | IssueFor::Unsent(_)
                         )
                     })
-                    .map_or(now, |w| w.first),
-                issued: now,
+                    .map_or(now, |w| w.first);
+                // The clock of the service the account moved to can be behind the last one's.
+                let issued = latest.max(first);
+                Withdrawal { first, issued }
             }),
             recipient,
             choice: choice.choice,
@@ -2617,7 +2866,7 @@ impl Paykit {
             )?
             .delete(&marker);
         // It is above each original still kept, which then decides nothing more.
-        for (original, _) in self.publication_batches(&recipient).await? {
+        for original in &unqueued.originals {
             applied.delete(&original.key());
         }
         // The new version supersedes an earlier one whose delivery was unknown: its notice
@@ -2694,6 +2943,29 @@ mod tests {
             different_write_at_held_version: false,
             divergent: false,
         }
+    }
+
+    /// A listing made at device time 1,000,000 and service time 5,000,000, `passed` milliseconds
+    /// ago by the monotonic clock.
+    fn listed(passed: u64) -> Listed {
+        Listed {
+            generation: 1,
+            told: 5_000_000,
+            at: 1_000_000,
+            since: web_time::Instant::now() - std::time::Duration::from_millis(passed),
+            earlier: true,
+        }
+    }
+
+    #[test]
+    fn test_listed_serves_for_ten_minutes_by_either_clock() {
+        const TEN: u64 = crate::receive::LISTS_REFRESH_MS;
+        assert!(listed(0).serves(1, 1_000_000 + TEN - 1));
+        assert!(!listed(0).serves(1, 1_000_000 + TEN));
+        // The device clock was set back.
+        assert!(listed(TEN - 60_000).serves(1, 400_000));
+        assert!(!listed(TEN).serves(1, 400_000));
+        assert!(!listed(0).serves(2, 1_000_000));
     }
 
     #[test]

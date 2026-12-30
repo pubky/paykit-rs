@@ -136,6 +136,12 @@ impl ListReservation {
 }
 
 impl Paykit {
+    /// Whether the withdrawal `issue` is to be sent again by the last service time told.
+    pub(super) fn withdrawal_due_now(&self, issue: &ListReservation) -> bool {
+        self.service_time()
+            .is_some_and(|now| issue.withdrawal_due(now))
+    }
+
     /// What a version that repeats what this copy of the app offered or withdrew is built on:
     /// the record of the generation of `newest`, this copy's newest version, read now and still
     /// naming exactly it, with the condition that the batch applies only while it does. After a
@@ -219,27 +225,32 @@ impl Paykit {
         replaced: Option<&ListReservation>,
         run: &mut ListRun,
     ) -> Result<()> {
+        let queued: Vec<String> = if let Some(prior) = replaced {
+            vec![prior.id.clone()]
+        } else {
+            if run.queued.is_none() {
+                run.queued = Some(self.app.owed_messages(BACKUP_NAME).await?);
+            }
+            let queued = run.queued.iter().flatten().filter(|queued| {
+                queued.to == newest.recipient && queued.kind == Kind::PrivatePaymentList.as_str()
+            });
+            queued.map(|queued| queued.msg_id.clone()).collect()
+        };
+        if queued.is_empty() {
+            return Ok(());
+        }
         let pass = self.local_get::<HeldPass>(key::HELD_MESSAGES_OWED).await?;
         if pass == Some(HeldPass::CarriedLists) {
             return Ok(());
         }
         let mut taken = BTreeSet::new();
-        if let Some(prior) = replaced {
-            let id = &prior.id;
-            if self.app.withdraw_unsent_message(BACKUP_NAME, id).await? {
-                taken.insert(id.clone());
-            }
-        } else {
-            if run.queued.is_none() {
-                run.queued = Some(self.app.owed_messages(BACKUP_NAME).await?);
-            }
-            for queued in run.queued.iter().flatten() {
-                let of_recipient = queued.to == newest.recipient
-                    && queued.kind == Kind::PrivatePaymentList.as_str();
-                let id = &queued.msg_id;
-                if of_recipient && self.app.withdraw_message(BACKUP_NAME, id).await? {
-                    taken.insert(id.clone());
-                }
+        for id in queued {
+            let took = match replaced {
+                Some(_) => self.app.withdraw_unsent_message(BACKUP_NAME, &id).await?,
+                None => self.app.withdraw_message(BACKUP_NAME, &id).await?,
+            };
+            if took {
+                taken.insert(id);
             }
         }
         if taken.is_empty() {

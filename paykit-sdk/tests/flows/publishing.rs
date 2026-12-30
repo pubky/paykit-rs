@@ -5352,7 +5352,7 @@ async fn test_withdrawing_a_list_fails_while_no_version_of_it_is_queued() {
         }
         w.clock.advance_ms(crate::common::HOUR_MS);
         let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
-        store.fail_next_outbox_read();
+        store.fail_next_sent_read();
         let withdrawn = shop.withdraw_list_from(payer).await;
         assert_eq!(queued(&shop).await, 0, "taken {taken}");
         assert_eq!(w.record_writes(&w.bob, &key), 2, "taken {taken}");

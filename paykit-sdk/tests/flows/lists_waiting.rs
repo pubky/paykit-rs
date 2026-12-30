@@ -13,7 +13,7 @@ use paykit_lib::bodies::{
     PaymentProof, PrivatePaymentListRequest, RequestDestination, PRIVATE_LIST_MAX_AGE_MS,
 };
 use paykit_sdk::{
-    AppScopes, AttemptId, ListWaitReason, PayOptions, PayOutcome, Paykit, PaykitConfig,
+    AppScopes, AttemptId, ListCall, ListWaitReason, PayOptions, PayOutcome, Paykit, PaykitConfig,
     PaykitError, Refusal, UnrequestedPayment,
 };
 use pubky_dispatch_client::clock::Clock;
@@ -327,6 +327,33 @@ async fn test_lists_waiting_names_a_list_that_did_not_arrive_or_may_not_have() {
         }
         assert_eq!(waiting(&w, &shop).await, [], "{unknown}");
     }
+}
+
+/// The shop first learns that its list arrived when it makes the next one, which doesn't arrive.
+/// The host is told that this one didn't, as it is while the list before is known to have.
+#[tokio::test]
+async fn test_lists_waiting_names_a_list_not_delivered_after_one_seen_to_arrive_with_it() {
+    let w = World::new();
+    let buyer = w.wallet("wallet").await;
+    let payer = buyer.identity();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&payer).await.unwrap();
+    let share = |payload| ListCall::Publish {
+        recipient: payer,
+        endpoints: reserved(payload),
+    };
+    shop.queue_list(share("lno1first")).await.unwrap();
+    shop.flush().await.unwrap();
+    unknown_list(&w, &mut shop, payer, async |shop| {
+        shop.queue_list(share("lno1second")).await.unwrap();
+        shop.flush().await.unwrap();
+    })
+    .await;
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        waiting(&w, &shop).await,
+        [(payer, ListWaitReason::NotDelivered)]
+    );
 }
 
 #[tokio::test]

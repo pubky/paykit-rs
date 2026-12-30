@@ -31,7 +31,8 @@ enum ListDue {
     /// withdrawal is then signed again) or something else is due for it as well.
     NotArrived,
     /// The version signed last was still on its way when the app last looked, and nothing else
-    /// is due: a visit only notes that it arrived, with the time it did.
+    /// is due: a receive only notes that it arrived, with the time it did
+    /// ([`Paykit::note_arrivals`]).
     OnItsWay,
     /// A list request or a used endpoint isn't answered yet, or the list is owed again.
     Asked,
@@ -93,6 +94,15 @@ impl SignedLists {
     }
 }
 
+/// The lists a receive has work for, as one read of the store showed them.
+#[derive(Default)]
+pub(super) struct DueLists {
+    /// Those to visit ([`Paykit::publish_recipient`]).
+    pub(super) visits: Vec<ListRecipient>,
+    /// Those only on their way, each with the version signed last ([`Paykit::note_arrivals`]).
+    pub(super) on_their_way: Vec<(ListRecipient, ListReservation)>,
+}
+
 impl Paykit {
     /// The counterparties whose list is due ([`ListDue`]), from one scan of each list family,
     /// whatever their number. A visit reads its own counterparty's list again, and changes
@@ -101,30 +111,36 @@ impl Paykit {
     /// Those with a list that is only on its way are left to the read that gets to the feed's
     /// end, when this one `reads_on`: noting an arrival can wait, and after a call for many
     /// contacts all of them may be on their way at each of many reads cut short.
-    pub(super) async fn due_lists(&self, reads_on: bool) -> Result<Vec<ListRecipient>> {
+    pub(super) async fn due_lists(&self, reads_on: bool) -> Result<DueLists> {
         let recipients = self
             .local_scan::<ListRecipient>(key::LIST_RECIPIENTS)
             .await?;
         if recipients.is_empty() {
-            return Ok(Vec::new());
+            return Ok(DueLists::default());
         }
         let signed = self
             .local_scan_or_damaged::<ListReservation>(key::LIST_RESERVATIONS)
             .await?;
-        let lists = SignedLists {
+        let mut lists = SignedLists {
             signed: signed.into_iter().collect(),
             unresolved: self.publication_recipients().await?,
         };
         let now = self.service_time();
-        Ok(recipients
-            .into_iter()
-            .filter(|(at, recipient)| {
-                lists
-                    .due(at, recipient, now)
-                    .is_some_and(|due| !(reads_on && due == ListDue::OnItsWay))
-            })
-            .map(|(_, recipient)| recipient)
-            .collect())
+        let mut due = DueLists::default();
+        for (at, recipient) in recipients {
+            match lists.due(&at, &recipient, now) {
+                None => {}
+                Some(ListDue::OnItsWay) if reads_on => {}
+                // A visit judges the proofs kept from its counterparty as well.
+                Some(ListDue::OnItsWay) if !recipient.answers.has_proofs() => {
+                    let signed = lists.signed.remove(&at).flatten();
+                    due.on_their_way
+                        .extend(signed.map(|issue| (recipient, issue)));
+                }
+                Some(_) => due.visits.push(recipient),
+            }
+        }
+        Ok(due)
     }
 }
 

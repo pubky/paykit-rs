@@ -6086,7 +6086,7 @@ async fn test_resume_proof_of_an_outcome_a_kept_batch_wrote_goes_out() {
 pub(crate) struct SilentHomeserver {
     inner: Arc<TestHomeserver>,
     silent: Mutex<Option<[u8; 32]>>,
-    asked: AtomicUsize,
+    pub(crate) asked: AtomicUsize,
 }
 
 impl SilentHomeserver {

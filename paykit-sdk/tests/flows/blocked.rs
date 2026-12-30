@@ -6343,27 +6343,58 @@ async fn test_blocked_held_answer_lost_from_its_record_keeps_its_notice_across_a
     assert_eq!(kept[0].id, notice.id);
 }
 
-/// A store that moves the clock on by the lists' refresh interval at the first commit,
-/// once armed, that puts a key under `at`: the copy of the lists ages inside the call that
-/// makes it.
+/// A store that moves the clock on by the lists' refresh interval, once armed, at the first
+/// commit that puts a key under `at`, or at the second read of one: the copy of the lists ages
+/// inside the call that makes it.
 pub(crate) struct AgingStore {
     inner: pubky_dispatch_client::store::MemoryStore,
     clock: std::sync::Arc<pubky_dispatch_client::clock::TestClock>,
     at: &'static [u8],
+    /// The reads to go until it ages at one; none where it ages at a commit.
+    reads: Option<std::sync::atomic::AtomicUsize>,
     pub(crate) armed: std::sync::atomic::AtomicBool,
 }
 
 impl AgingStore {
     pub(crate) fn new(w: &World, at: &'static [u8]) -> std::sync::Arc<Self> {
+        Self::aging(w, at, None)
+    }
+
+    pub(crate) fn at_second_read(w: &World, at: &'static [u8]) -> std::sync::Arc<Self> {
+        Self::aging(w, at, Some(1.into()))
+    }
+
+    fn aging(
+        w: &World,
+        at: &'static [u8],
+        reads: Option<std::sync::atomic::AtomicUsize>,
+    ) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             inner: pubky_dispatch_client::store::MemoryStore::default(),
             clock: std::sync::Arc::clone(&w.clock),
             at,
+            reads,
             armed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
+    fn age_at_read(&self, key: &[u8]) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(reads) = &self.reads else { return };
+        if !key.starts_with(self.at) || !self.armed.load(SeqCst) {
+            return;
+        }
+        if reads.swap(0, SeqCst) == 0 {
+            reads.store(1, SeqCst);
+            self.armed.store(false, SeqCst);
+            self.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
+        }
+    }
+
     fn age_at_put(&self, batch: &pubky_dispatch_client::store::WriteBatch) {
+        if self.reads.is_some() {
+            return;
+        }
         let puts = batch.writes().iter().any(|write| {
             matches!(write, pubky_dispatch_client::store::Write::Put { key, .. } if key.starts_with(self.at))
         });
@@ -6379,6 +6410,7 @@ impl pubky_dispatch_client::store::StateStore for AgingStore {
         ns: &str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, pubky_dispatch_client::error::StoreError> {
+        self.age_at_read(key);
         self.inner.get(ns, key)
     }
 
