@@ -12,7 +12,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - A call for many lists (`queueLists`, `Paykit::lists_turn`) stores the choices of a turn
   in one commit. Sharing a list with 200 new contacts takes 102 commits instead of 277.
   If that commit fails, each list the turn changed has the error, and none of them is
-  stored: call again.
+  known to be stored: call again.
 - After the first call for many lists since the wallet was opened, the later ones take no
   listing for the lists the wallet holds already. Taking lists back in calls of eight costs
   the same for each call, however many lists there are.

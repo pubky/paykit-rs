@@ -1252,7 +1252,7 @@ impl Paykit {
     /// and nothing of such a list is stored: call again.
     ///
     /// What a turn changes is stored in one commit, before it asks for a counter. If that fails, it
-    /// is the answer of each list it changed, and none of them is stored: call again.
+    /// is the answer of each list it changed, and none of them is known to be stored: call again.
     ///
     /// # Errors
     ///

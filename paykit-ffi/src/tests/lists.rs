@@ -750,10 +750,14 @@ async fn left_while_lists_wait(world: &World) -> TestResult {
         });
     }
     world.hold_back("POST", "/ops");
-    let leaving = async {
+    let held_back = async {
         while world.held_back_now() == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    };
+    let leaving = async {
+        let held_back = tokio::time::timeout(Duration::from_secs(30), held_back).await;
+        assert!(held_back.is_ok(), "the call sent no batch");
         wallet.clone().leave_dispatch(100).await
     };
     let (shared, left) = tokio::join!(wallet.queue_lists(calls), leaving);
