@@ -422,20 +422,25 @@ async fn test_own_identity_past_60s_since_a_periods_record_read_again() {
 #[tokio::test]
 async fn test_own_identity_alarm_beside_a_periods_record_told_before_what_else_refuses() {
     // The own identity.json stopped the wallet: it doesn't ask the user to confirm the hold of a
-    // payment it can't make.
-    let w = World::new();
-    let (mut wallet, request) = held_after_restore(&w).await;
-    publish_another_body(&w, &wallet);
-    let stopped = pay(&mut wallet, &request, true).await.unwrap_err();
-    assert!(
-        matches!(
-            stopped,
-            PaykitError::Client(AppError::Alarm(Alarm::Equivocation { .. }))
-        ),
-        "{stopped:?}"
-    );
-    assert!(wallet.payments().await.unwrap().is_empty());
-    assert!(w.rail.all_pay_calls().is_empty());
+    // payment it can't make, nor say that the period's record can't be read now.
+    for record_fails in [false, true] {
+        let w = World::new();
+        let (mut wallet, request) = held_after_restore(&w).await;
+        publish_another_body(&w, &wallet);
+        if record_fails {
+            unreachable(&w, &period_path(&wallet, &request));
+        }
+        let stopped = pay(&mut wallet, &request, true).await.unwrap_err();
+        assert!(
+            matches!(
+                stopped,
+                PaykitError::Client(AppError::Alarm(Alarm::Equivocation { .. }))
+            ),
+            "record_fails {record_fails}: {stopped:?}"
+        );
+        assert!(wallet.payments().await.unwrap().is_empty());
+        assert!(w.rail.all_pay_calls().is_empty());
+    }
 }
 
 #[tokio::test]

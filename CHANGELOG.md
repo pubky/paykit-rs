@@ -42,7 +42,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   5 instead of 6 under an Allowance. The period's record, its claim and the wallet's own
   `identity.json` are read at the same time.
 - Such a payment ends on an alarm its own `identity.json` or the claim raises before it
-  asks the user to confirm anything. A period that was paid is still told first.
+  asks the user to confirm anything, or says that the period's record can't be read now.
+  A period that was paid is still told first.
 
 ### Stores and Dispatch
 

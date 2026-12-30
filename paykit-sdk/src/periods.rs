@@ -1744,18 +1744,20 @@ impl Paykit {
         let mut claim_asked = None;
         if held_period.is_none() {
             let beside = reads == Reads::Writing && !options.quote_only && !left_by_request;
-            held_period = if beside {
+            let shown = if beside {
                 let at = period_target.record_target();
                 let (read, claim) = Box::pin(self.record_beside_claim(&at, &obligation)).await?;
                 claim_asked = Some(claim);
-                shown_now(self.activity_shown(&period_target, read?)?)?
+                read.and_then(|read| self.activity_shown(&period_target, read))
+                    .and_then(shown_now)
             } else {
-                self.period_payment_base(&period_target, reads).await?
+                self.period_payment_base(&period_target, reads).await
             };
-            if held_period.as_ref().is_some_and(ActivityRecord::shows_paid) {
+            if matches!(&shown, Ok(Some(held)) if held.shows_paid()) {
                 return Err(Refusal::AlreadyPaid.into());
             }
             claim_asked = claim_asked.map(ClaimForPayment::unless_alarm).transpose()?;
+            held_period = shown?;
         }
         if left_by_request
             || automatic

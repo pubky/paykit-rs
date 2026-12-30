@@ -1116,8 +1116,9 @@ pub(crate) struct ClaimForPayment {
 }
 
 impl ClaimForPayment {
-    /// An alarm the reads raised: it stopped the app, so no refusal is told instead of it
-    /// (Dispatch spec 10.1). Any other failure is told where the claim is judged.
+    /// An alarm the reads raised: it stopped the app, so neither a refusal nor a failed read is
+    /// told instead of it (Dispatch spec 10.1). Any other failure is told where the claim is
+    /// judged.
     pub(crate) fn unless_alarm(self) -> Result<Self> {
         match self.read {
             Err(alarm @ PaykitError::Client(AppError::Alarm(_))) => Err(alarm),
