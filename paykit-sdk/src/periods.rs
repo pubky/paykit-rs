@@ -691,21 +691,20 @@ impl Paykit {
         shown_now(self.read_activity_now(target).await?)
     }
 
-    /// Read the parent's or period's record at `target` once for a handoff of a Billing Period,
-    /// before the journal shows the payment starting (Paykit spec 8.2; 14, "Payment checks").
-    /// Whether the copy the app holds is then the Dispatch's and can be judged
-    /// ([`Paykit::judge_handoff`]): not for a record that isn't there, was deleted or doesn't
-    /// read.
+    /// Whether the copy the app holds of the parent's or period's record at `target` is the
+    /// Dispatch's and can be judged ([`Paykit::judge_handoff`]), after `read`, the one read of it
+    /// for a handoff of a Billing Period (Paykit spec 8.2; 14, "Payment checks"): not for a
+    /// record that isn't there, was deleted or doesn't read.
     ///
     /// # Errors
     ///
     /// The read's failure, which shows nothing of the record, and the store's.
-    pub(crate) async fn read_period_for_handoff(
-        &mut self,
+    pub(crate) fn period_shown_for_handoff(
+        &self,
         target: &ActivityTarget,
-        crossing_payee: Option<[u8; 32]>,
+        read: Result<RecordRead>,
     ) -> Result<bool> {
-        match self.read_period_activity(target, crossing_payee).await {
+        match read.and_then(|read| self.activity_shown(target, read)) {
             Ok(Ok(record)) => Ok(record.is_some()),
             Ok(Err(reason)) => Err(read_failure(&reason).unwrap_or_else(period_record_unread)),
             Err(PaykitError::Refused(_)) => Ok(false),
@@ -737,15 +736,30 @@ impl Paykit {
         target: &ActivityTarget,
         crossing_payee: Option<[u8; 32]>,
     ) -> Result<std::result::Result<Option<ActivityRecord>, KeptReason>> {
-        let held = self.app.shared_record(&self.activity_key(target)?).await?;
-        if let Some(held) = held.filter(|held| held.content != RecordContent::Deleted) {
-            let record = self.checked_period_activity(target, &held)?;
-            self.pause_of(&held).await?;
-            if payment_ended(&record, crossing_payee) {
-                return Ok(Ok(Some(record)));
-            }
+        if let Some(record) = self.period_ended_as_held(target, crossing_payee).await? {
+            return Ok(Ok(Some(record)));
         }
         self.read_activity_now(target).await
+    }
+
+    /// The record at `target` as the app holds it, when that copy alone shows the payment ended,
+    /// so that nothing has to be read. `None` for a record to read.
+    ///
+    /// # Errors
+    ///
+    /// A copy held that can't be judged, or that pauses the payment.
+    pub(crate) async fn period_ended_as_held(
+        &mut self,
+        target: &ActivityTarget,
+        crossing_payee: Option<[u8; 32]>,
+    ) -> Result<Option<ActivityRecord>> {
+        let held = self.app.shared_record(&self.activity_key(target)?).await?;
+        let Some(held) = held.filter(|held| held.content != RecordContent::Deleted) else {
+            return Ok(None);
+        };
+        let record = self.checked_period_activity(target, &held)?;
+        self.pause_of(&held).await?;
+        Ok(payment_ended(&record, crossing_payee).then_some(record))
     }
 
     async fn read_activity_now(
@@ -753,6 +767,16 @@ impl Paykit {
         target: &ActivityTarget,
     ) -> Result<std::result::Result<Option<ActivityRecord>, KeptReason>> {
         let read = Box::pin(self.app.read_record_fresh(&target.record_target())).await?;
+        self.activity_shown(target, read)
+    }
+
+    /// What `read`, a fresh read of the record at `target`, shows of it, or the reason of one
+    /// that shows nothing now.
+    fn activity_shown(
+        &self,
+        target: &ActivityTarget,
+        read: RecordRead,
+    ) -> Result<std::result::Result<Option<ActivityRecord>, KeptReason>> {
         if let RecordRead::Kept { reason, .. } = &read {
             if let Some(stop) = crate::pay::kept_read_stop(reason) {
                 return Err(stop);

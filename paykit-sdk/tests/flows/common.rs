@@ -1794,12 +1794,20 @@ impl World {
 /// A hook [`ReadHook`] runs once.
 type Hook = Box<dyn FnOnce() + Send>;
 
-/// A transport that runs a hook once, when the next `GET` whose path holds a part it was
-/// given has its answer, before the app gets the answer: what the hook writes lands after
-/// that read. Every request goes through the world's router.
+/// When a hook of [`ReadHook`] runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Around {
+    Before,
+    After,
+}
+
+/// A transport that runs a hook once, around the answer to the next `GET` whose path holds a
+/// part it was given: before the server answers, so that read shows what the hook writes, or
+/// once it has, before the app gets the answer, so what the hook writes lands after that read.
+/// Every request goes through the world's router.
 pub struct ReadHook {
     pub inner: Arc<Router>,
-    hook: std::sync::Mutex<Option<(String, Hook)>>,
+    hook: std::sync::Mutex<Option<(String, Around, Hook)>>,
     fired: std::sync::atomic::AtomicBool,
 }
 
@@ -1814,12 +1822,22 @@ impl ReadHook {
 
     /// Run `hook` once, right after the next `GET` whose path holds `part` is answered.
     pub fn after_read(&self, part: &str, hook: impl FnOnce() + Send + 'static) {
-        *self.hook.lock().unwrap() = Some((part.to_owned(), Box::new(hook)));
+        *self.hook.lock().unwrap() = Some((part.to_owned(), Around::After, Box::new(hook)));
+    }
+
+    /// Run `hook` once, right before the next `GET` whose path holds `part` is answered.
+    pub fn before_read(&self, part: &str, hook: impl FnOnce() + Send + 'static) {
+        *self.hook.lock().unwrap() = Some((part.to_owned(), Around::Before, Box::new(hook)));
     }
 
     /// Whether the hook ran.
     pub fn fired(&self) -> bool {
         self.fired.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether a hook still waits for its read, one that another armed included.
+    pub fn waits(&self) -> bool {
+        self.hook.lock().unwrap().is_some()
     }
 }
 
@@ -1843,18 +1861,29 @@ impl Transport for ReadHook {
             let due = request.method == "GET"
                 && armed
                     .as_ref()
-                    .is_some_and(|(part, _)| request.path_and_query.contains(part.as_str()));
+                    .is_some_and(|(part, ..)| request.path_and_query.contains(part.as_str()));
             if due {
-                armed.take().map(|(_, hook)| hook)
+                armed.take().map(|(_, around, hook)| (around, hook))
             } else {
                 None
             }
         };
+        let run = |hook: Hook| {
+            hook();
+            self.fired.store(true, std::sync::atomic::Ordering::SeqCst);
+        };
         Box::pin(async move {
+            let after = match hook {
+                Some((Around::Before, hook)) => {
+                    run(hook);
+                    None
+                }
+                Some((Around::After, hook)) => Some(hook),
+                None => None,
+            };
             let answer = self.inner.send(request).await;
-            if let Some(hook) = hook {
-                hook();
-                self.fired.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(hook) = after {
+                run(hook);
             }
             answer
         })

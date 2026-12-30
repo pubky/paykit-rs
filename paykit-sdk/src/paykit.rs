@@ -2262,7 +2262,7 @@ impl Paykit {
         }
         self.sync_continuity();
         // A read that stopped before any page got no response to observe, nor did one that judged
-        // the last page again (Paykit spec 8.1).
+        // the last page again or went on with its rest (Paykit spec 8.1).
         if received
             .as_ref()
             .is_ok_and(|r| (!r.stopped || r.held_cursor.is_some()) && !r.page_kept)

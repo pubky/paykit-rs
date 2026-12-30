@@ -18,6 +18,27 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   of 400. Every other call, such as a payment or a `receive`, goes between two of them,
   and a Dispatch that doesn't answer is waited for once.
 
+### Payments
+
+- The last checks before a payment are read from Dispatch at the same time, no
+  longer one after the other. An automatic payment under an Allowance waits for
+  up to four round trips less, a Billing Period paid by hand for one less.
+
+### Stores and Dispatch
+
+- Dispatch is pinned to `1375e56bd70215db18ff7fc8f1a2ca943be44612`, and
+  `pubky-swap` moves with it. The stores keep their versions, and the service
+  needs no update.
+- A `receive` that stopped for another call, such as a payment, normally goes on
+  with the rest of the page it had instead of downloading it again. On a slow
+  connection that was most of the wait when many requests had arrived.
+- An app approved shortly before another one was removed gets the new keys as it
+  joins. Before, it could neither read nor write with them until the identity's
+  signer answered its request. Joining takes one more request. The signer can't
+  read rc16's record of a removal or renewal of an app that is still under way, so
+  finish it before updating.
+- The wallet uses HTTP/2 to its own Dispatch where the server offers it.
+
 ### Wallet bindings
 
 - `request_lists` (`requestLists` in Kotlin and Swift) answers both lists,

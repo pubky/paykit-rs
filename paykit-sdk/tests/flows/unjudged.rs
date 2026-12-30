@@ -1418,6 +1418,75 @@ async fn test_unread_cancellation_holds_an_automatic_payment_until_the_feed_is_r
     }
 }
 
+/// What ends a payment under the Allowance before it is made.
+#[derive(Clone, Copy, Debug)]
+enum Ends {
+    /// Bob's shop cancels the request.
+    Cancellation,
+    /// Bob's shop ends the Allowance.
+    AllowanceEnd,
+    /// The user blocks bob on another app.
+    Block,
+}
+
+#[tokio::test]
+async fn test_unread_stop_that_comes_between_two_reads_cut_short_is_seen_before_a_payment() {
+    // The page the wallet is handling when a call ends its read was shown before the stop came.
+    // Whatever the wallet still reads of that page, no automatic payment goes until the feed was
+    // read to its end, stop included (Paykit spec 8.1).
+    for stop in [Ends::Cancellation, Ends::AllowanceEnd, Ends::Block] {
+        let mut s = Setup::new().await;
+        let scopes = AppScopes::new().manage_contacts().build().unwrap();
+        let mut contacts = Box::pin(s.w.join(&s.w.alice, "contacts", scopes)).await;
+        let (request, sale) = s.one_time("5").await;
+        s.receive().await;
+        for _ in 0..3 {
+            s.sends_another().await;
+        }
+        s.receive_one().await;
+        match stop {
+            Ends::Cancellation => s.cancel(&sale).await,
+            Ends::AllowanceEnd => s.end_allowance().await,
+            Ends::Block => {
+                let bob = s.w.bob_id();
+                contacts.app_mut().deny(&bob).await.unwrap();
+            }
+        }
+        // The two messages left on the page, each read for a call that waits.
+        let calls = WaitingCalls::default();
+        let call = calls.add();
+        for left in [2, 1, 0] {
+            let error = s.under_allowance(&request).await.unwrap_err();
+            assert!(refused_unread(&error), "{stop:?}, {left} left: {error:?}");
+            if left > 0 {
+                let read = Box::pin(s.wallet.receive_until_called(&calls)).await;
+                assert_eq!(read.unwrap().applied.len(), 1);
+            }
+        }
+        drop(call);
+
+        s.read_on().await;
+        let error = s.under_allowance(&request).await.unwrap_err();
+        let refusal = error.refusal().expect("a refusal");
+        match stop {
+            Ends::Cancellation => assert_eq!(refusal, &Refusal::Cancelled),
+            Ends::AllowanceEnd => {
+                let ended = s.wallet.allowance(&s.allowance).await.unwrap();
+                assert_eq!(ended.status, AllowanceStatus::Ended);
+                assert!(!refused_unread(&error), "{error:?}");
+            }
+            Ends::Block => assert!(
+                matches!(
+                    refusal,
+                    Refusal::HeldForUser(HeldForUserReason::CounterpartyBlocked(_))
+                ),
+                "{error:?}"
+            ),
+        }
+        assert!(s.nothing_paid().await, "{stop:?}");
+    }
+}
+
 #[tokio::test]
 async fn test_unread_feed_holds_no_payment_by_hand_and_ends_with_the_read() {
     for (pays, by_hand) in [
@@ -1506,6 +1575,9 @@ async fn test_reads_on_only_after_a_read_that_ended_well() {
 
     // One that reads a message for a call that waits, leaves the last one, and then fails at
     // the wallet's own store.
+    for _ in 0..2 {
+        s.sends_another().await;
+    }
     s.store.fail_next_scan(b"p/paykit/ob/");
     let calls = WaitingCalls::default();
     let call = calls.add();
