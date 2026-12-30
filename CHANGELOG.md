@@ -38,6 +38,22 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   rotation alike. If the user turned alerts off, call `unregisterPush` until it
   succeeds, whichever call was interrupted.
 
+### Stores and Dispatch
+
+- Dispatch is pinned to `62f2b373c9447728a385de23a35805c76803ef11`, and
+  `pubky-swap` moves with it. The stores keep their versions, and the service
+  needs no update.
+- An app that was away while the signer renewed it and changed the keys, such as one
+  restored from an older backup, finds its renewed certificate and goes on. In some
+  cases it took nothing from its feed any more.
+- An app that is removed no longer asks its Dispatch for the keys that begin with the
+  removal. The request was always refused.
+- The first request after the device slept for more than 90 seconds opens a new
+  connection. It could wait for its whole time limit on one that was dead.
+- A joining app whose first look for its keys is answered with "account not hosted"
+  looks again, and doesn't go on without them. And an erased account that is back is
+  always reported, also when the read of its keys fails.
+
 ## [0.2.0-rc17] - 2026-12-30
 
 Seventeenth published build of Paykit v0.2, for integration work. It is not the launch build.
