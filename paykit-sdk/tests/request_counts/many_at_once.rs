@@ -38,6 +38,8 @@ struct Cost {
     theirs: u64,
     rounds: u64,
     store_calls: u64,
+    /// The commits to the store.
+    commits: u64,
     /// How often the app looked through all entries of a kind, by their key family.
     scans: BTreeMap<String, u64>,
 }
@@ -55,6 +57,7 @@ fn cost(span: &ActionSpan, calls: &[Call]) -> TestResult<Cost> {
         theirs: 0,
         rounds: rounds(end.ms - span.start.ms),
         store_calls: 0,
+        commits: 0,
         scans: BTreeMap::new(),
     };
     for call in calls {
@@ -65,6 +68,8 @@ fn cost(span: &ActionSpan, calls: &[Call]) -> TestResult<Cost> {
             },
             CallKind::Store(store) => {
                 cost.store_calls += 1;
+                let commits = matches!(store.method, StoreMethod::Commit | StoreMethod::CommitIf);
+                cost.commits += u64::from(commits);
                 if store.method == StoreMethod::Scan {
                     *cost.scans.entry(store.family.clone()).or_default() += 1;
                 }
@@ -231,6 +236,9 @@ async fn many_contacts(lab: &Lab) -> TestResult {
             // Every request waits for the one before it, and no contact's server is asked.
             assert_eq!((cost.rounds, cost.theirs), (cost.own, 0));
         }
+        // Each batch is saved, marked as sent and answered, and all messages to its contacts are
+        // queued in one commit: a payment that waits for the turn waits for each commit.
+        assert_eq!(added.commits, 4 * contacts.div_ceil(ENTRIES), "{added:?}");
         // One look for each batch at the lists shared before, or at the queued messages: both
         // grow with the contacts.
         for looks in [shared.scans("p/paykit/lrec/"), withdrawn.scans("out/")] {

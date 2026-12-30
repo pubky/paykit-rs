@@ -10,8 +10,8 @@
 //!
 //! Known limits: 16 contacts added at once whose servers don't answer take half of the places
 //! for messages to contacts that answered, until their requests reach their limit. An ask that
-//! waits takes its place in the outbox like any message, so an outbox full to its limit may
-//! have none for a later one. Two own apps that add the same contact before either read of the
+//! waits takes its place in the outbox like any message, so a store without room for the asks of
+//! one turn queues none of them. Two own apps that add the same contact before either read of the
 //! other's addition each ask once.
 //!
 //! Only this load knows which may still go. The entry kept with the message
@@ -105,29 +105,33 @@ impl Paykit {
         only.ok_or_else(crate::PaykitError::corrupt)?.answer
     }
 
-    /// Queue the asks to `contacts`, none of which was admitted before, once their addition is
-    /// `written`: right after the answer that showed it, whose service time the asks name.
-    pub(crate) async fn ask_once_added(
+    /// Ask the contacts a turn `added`, none of which was admitted before: those of each batch,
+    /// with what became of it. Right after the answers, whose service time the asks name.
+    pub(crate) async fn ask_once_added<'a>(
         &mut self,
-        contacts: &[[u8; 32]],
-        written: &std::result::Result<(), AppError>,
+        added: impl IntoIterator<Item = (&'a [[u8; 32]], &'a std::result::Result<(), AppError>)>,
     ) {
-        for contact in contacts {
-            let unanswered = &mut self.sends.contact_asks.unanswered;
-            match written {
-                Ok(()) => {
-                    unanswered.remove(contact);
-                    // The contact is added, whatever becomes of the ask.
-                    let _ = Box::pin(self.queue_contact_ask(*contact, None)).await;
-                }
-                Err(error) => {
-                    if let Some(batch) = error.kept_batch() {
-                        unanswered.insert(*contact, batch);
+        let unanswered = &mut self.sends.contact_asks.unanswered;
+        let (mut there, mut any_written) = (Vec::new(), false);
+        for (contacts, written) in added {
+            any_written |= written.is_ok();
+            for contact in contacts {
+                match written {
+                    Ok(()) => {
+                        unanswered.remove(contact);
+                        there.push((*contact, None));
+                    }
+                    Err(error) => {
+                        if let Some(batch) = error.kept_batch() {
+                            unanswered.insert(*contact, batch);
+                        }
                     }
                 }
             }
         }
-        if written.is_ok() {
+        // The contacts are added, whatever becomes of the asks.
+        let _ = Box::pin(self.queue_contact_asks(there)).await;
+        if any_written {
             self.tend_contact_asks().await;
         }
     }
@@ -140,6 +144,7 @@ impl Paykit {
         if contact_asks.asks.is_empty() && contact_asks.unanswered.is_empty() {
             return;
         }
+        let mut there = Vec::new();
         for (contact, batch) in self.sends.contact_asks.unanswered.clone() {
             let status = match self.app.kept_batch(batch).await {
                 Ok(Some(KeptBatchStatus::Kept { .. })) | Err(_) => continue,
@@ -151,48 +156,58 @@ impl Paykit {
                 continue;
             };
             if self.admits(&contact).await.unwrap_or(false) {
-                self.observe_service_time();
-                let _ = Box::pin(self.queue_contact_ask(contact, Some(applied_at_ms))).await;
+                there.push((contact, Some(applied_at_ms)));
             }
+        }
+        if !there.is_empty() {
+            self.observe_service_time();
+            let _ = Box::pin(self.queue_contact_asks(there)).await;
         }
         self.settle_contact_asks().await;
         let _ = self.leave_to_the_sends().await;
     }
 
-    /// Queue the ask to `contact`, just added, under the rules of a recovery request (Paykit
-    /// spec 9). It names the service time of the answer that showed the addition, so it selects
-    /// nothing the inbox accepted before. The client doesn't keep that time of an addition it
-    /// saw applied by itself, only when it did by the device clock (`applied_at_ms`): the
-    /// earlier of that and the service time known now stands for it.
-    async fn queue_contact_ask(
-        &mut self,
-        contact: [u8; 32],
-        applied_at_ms: Option<u64>,
-    ) -> Result<()> {
+    /// Queue the asks to the contacts `there` since a moment ago, under the rules of a recovery
+    /// request (Paykit spec 9), all in one commit: a call that waits for the app waits for each
+    /// commit too. An ask names the service time of the answer that showed the addition, so it
+    /// selects nothing the inbox accepted before. The client doesn't keep that time of an
+    /// addition it saw applied by itself, only when it did by the device clock (the time given):
+    /// the earlier of that and the service time known now stands for it.
+    async fn queue_contact_asks(&mut self, there: Vec<([u8; 32], Option<u64>)>) -> Result<()> {
+        if there.is_empty() {
+            return Ok(());
+        }
         self.refresh_own()?;
         let Some(known_ms) = self.service_time() else {
             return Ok(());
         };
-        let at_ms = applied_at_ms.map_or(known_ms, |applied| applied.min(known_ms));
-        if self.sends.contact_asks.asks.contains_key(&contact) || self.asks_held(&contact).await? {
+        let (mut tx, mut messages, mut asks) = (Tx::default(), Vec::new(), Vec::new());
+        for (contact, applied_at_ms) in there {
+            let queued = self.sends.contact_asks.asks.contains_key(&contact);
+            if queued || self.asks_held(&contact).await? {
+                continue;
+            }
+            let at_ms = applied_at_ms.map_or(known_ms, |applied| applied.min(known_ms));
+            let selection = ResendSelection::default()
+                .with_accepted_from_ms(at_ms)
+                .with_accepted_until_ms(at_ms);
+            let signed = self.resend_request_message(contact, selection)?;
+            QueuedStop::put_contact_ask(&mut tx, &signed)?;
+            let ask = Ask {
+                msg_id: signed.msg_id().to_owned(),
+                going: false,
+                out: false,
+            };
+            asks.push((contact, ask));
+            messages.push(signed);
+        }
+        if messages.is_empty() {
             return Ok(());
         }
-        let selection = ResendSelection::default()
-            .with_accepted_from_ms(at_ms)
-            .with_accepted_until_ms(at_ms);
-        let signed = self.resend_request_message(contact, selection)?;
-        let msg_id = signed.msg_id().to_owned();
-        let mut tx = Tx::default();
-        QueuedStop::put_contact_ask(&mut tx, &signed)?;
         self.app
-            .queue_signed_with(BACKUP_NAME, signed, &tx.into_writes())
+            .queue_all_signed_with(BACKUP_NAME, messages, &tx.into_writes())
             .await?;
-        let ask = Ask {
-            msg_id,
-            going: false,
-            out: false,
-        };
-        self.sends.contact_asks.asks.insert(contact, ask);
+        self.sends.contact_asks.asks.extend(asks);
         Ok(())
     }
 

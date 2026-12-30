@@ -252,7 +252,7 @@ impl Paykit {
             }
         }
         call.alone = call.alone.saturating_sub(1);
-        self.ask_once_added(&added, &written).await;
+        self.ask_once_added([(added.as_slice(), &written)]).await;
         let answer = match written {
             Ok(()) => Ok(()),
             Err(error) => Err(self.told_if_removed(error.into()).await),
