@@ -304,8 +304,10 @@ impl Paykit {
             .local_scan::<KeptPaymentOutcome>(key::PAYMENT_OUTCOMES)
             .await?
         {
-            if !kept.acknowledged {
-                let attempt_id = kept.attempt()?;
+            let attempt_id = kept.attempt()?;
+            if let Some(resolved) = self.resolved_open_outcome(attempt_id, &kept).await? {
+                out.push(resolved);
+            } else if !kept.acknowledged {
                 out.push(kept.outcome.into_pay_outcome(attempt_id));
             }
         }
@@ -323,7 +325,57 @@ impl Paykit {
         let kept = self
             .local_get::<KeptPaymentOutcome>(&key::payment_outcome(attempt_id))
             .await?;
-        Ok(kept.map(|kept| kept.outcome.into_pay_outcome(*attempt_id)))
+        let Some(kept) = kept else {
+            return Ok(None);
+        };
+        if let Some(resolved) = self.resolved_open_outcome(*attempt_id, &kept).await? {
+            return Ok(Some(resolved));
+        }
+        Ok(Some(kept.outcome.into_pay_outcome(*attempt_id)))
+    }
+
+    /// When a kept `Pending` or `Uncertain` outcome has already been finished by a user
+    /// resolution batch applied asynchronously (for example via `send_kept` or `receive`),
+    /// derive its terminal outcome from the finished journal entry instead of surfacing stale
+    /// `Pending`/`Uncertain`.
+    async fn resolved_open_outcome(
+        &self,
+        attempt_id: AttemptId,
+        kept: &KeptPaymentOutcome,
+    ) -> Result<Option<PayOutcome>> {
+        if !matches!(
+            kept.outcome,
+            StoredOutcome::Pending | StoredOutcome::Uncertain
+        ) {
+            return Ok(None);
+        }
+        let Some(stored) = self
+            .local_get::<StoredEntry>(&key::journal(&attempt_id))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some((resolved, failed_by_method)) = stored.user_resolved_finished() else {
+            return Ok(None);
+        };
+        let method_failed = failed_by_method
+            || self
+                .attempt_facts(&attempt_id)
+                .await?
+                .is_some_and(|facts| facts.method_failed);
+        Ok(Some(match resolved {
+            crate::journal::UserResolution::Done | crate::journal::UserResolution::Unknown => {
+                PayOutcome::Resolved { attempt_id }
+            }
+            crate::journal::UserResolution::Failed if method_failed => PayOutcome::Failed {
+                attempt_id,
+                reason: "the payment method reported a failure".into(),
+            },
+            crate::journal::UserResolution::Failed => PayOutcome::Failed {
+                attempt_id,
+                reason: "the user resolved it as failed".into(),
+            },
+        }))
     }
 
     /// Record that the host has durably handled `outcome` (Paykit spec 7.2, "Installed wallet
@@ -442,6 +494,25 @@ impl Paykit {
         attempt_id: AttemptId,
         resolved: crate::journal::UserResolution,
     ) -> Result<()> {
+        if let Some(write) = self
+            .user_resolved_outcome_write(attempt_id, resolved)
+            .await?
+        {
+            let mut tx = Tx::default();
+            tx.extend(vec![write]);
+            self.local_commit(tx).await?;
+        }
+        Ok(())
+    }
+
+    /// The local write that retires any stale open outcome when `resolve_attempt` finishes
+    /// `attempt_id`, committed atomically with the journal's `Stage::Finished` write (Paykit
+    /// spec 7.2, 7.3). Returns `None` when a recorded `Paid` outcome already outranks it.
+    pub(crate) async fn user_resolved_outcome_write(
+        &self,
+        attempt_id: AttemptId,
+        resolved: crate::journal::UserResolution,
+    ) -> Result<Option<LocalWrite>> {
         let outcome_key = key::payment_outcome(&attempt_id);
         let existing = self.local_get::<KeptPaymentOutcome>(&outcome_key).await?;
         let outcome = match resolved {
@@ -456,18 +527,16 @@ impl Paykit {
             .as_ref()
             .is_some_and(|kept| kept.outcome.rank() > outcome.rank())
         {
-            return Ok(());
+            return Ok(None);
         }
-        let mut tx = Tx::default();
-        tx.put(
+        Ok(Some(crate::state::local_put(
             &outcome_key,
             &KeptPaymentOutcome {
                 attempt_id: attempt_id.to_text(),
                 outcome,
                 acknowledged: true,
             },
-        )?;
-        self.local_commit(tx).await
+        )?))
     }
 
     /// Record any `Ok(outcome)` durably before returning a [`PayResult`] so cancelled calls

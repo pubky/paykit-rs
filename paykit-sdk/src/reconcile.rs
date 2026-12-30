@@ -1470,17 +1470,34 @@ impl Paykit {
                 entry.ask_method = ask;
                 entry.end_unfunded();
                 entry.finish(paid_off_claim);
+                let outcome_write = self.user_resolved_outcome_write(attempt, resolved).await?;
+                let mut tx = crate::state::Tx::default();
                 if ask {
-                    self.learn(entry, |facts| {
-                        if facts.proof.is_none() && !facts.method_failed {
-                            facts.ask_again = true;
-                        }
-                    })
-                    .await?;
+                    let held = self
+                        .attempt_facts(&attempt)
+                        .await?
+                        .unwrap_or_else(|| crate::journal::AttemptFacts::of(&attempt));
+                    let mut next = held.clone();
+                    if next.proof.is_none() && !next.method_failed {
+                        next.ask_again = true;
+                    }
+                    next.check()?;
+                    if !held.grows_to(&next) {
+                        return Err(PaykitError::corrupt());
+                    }
+                    *entry = entry.clone().with_facts(Some(&next))?;
+                    entry.check_bound(|input| self.app.blind(input))?;
+                    tx.journal(entry)?
+                        .put(&key::attempt_facts(&attempt), &next)?;
                 } else {
-                    self.set_stage(entry, Stage::Finished).await?;
+                    entry.end_before_the_call();
+                    entry.enter_stage(Stage::Finished);
+                    tx.extend(self.journal_write(entry)?);
                 }
-                self.mark_user_resolved_outcome(attempt, resolved).await?;
+                if let Some(write) = outcome_write {
+                    tx.extend(vec![write]);
+                }
+                self.local_commit(tx).await?;
             }
             return Ok(());
         }

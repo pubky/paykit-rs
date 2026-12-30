@@ -4965,3 +4965,71 @@ async fn test_divergent_unrequested_proof_kept_over_its_record_goes_if_its_sende
         assert!(shop.notices().await.unwrap().is_empty(), "{paid}");
     }
 }
+
+#[tokio::test]
+async fn test_divergent_sweep_floor_defers_paused_record_until_confirmed() {
+    // A payer request record waiting for its floor check (`fh/`) becomes divergent before
+    // `sweep_floor` runs: `sweep_floor` must defer instead of overwriting the divergent
+    // record at Dispatch without user confirmation, keeping its `fh/` note until confirmed
+    // (Paykit spec 6, Paykit wire 5.6).
+    let w = World::new();
+    let base = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&base)).await;
+    let mut shop = w.shop().await;
+    let request = crate::common::request_from(
+        &mut shop,
+        w.alice_id(),
+        crate::common::draft("1", w.clock.now_ms()),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    let target = crate::outcome_record::payer_record(&request);
+    let record = wallet.app().record_key(&target).unwrap();
+    let fh_key = format!("fh/{}", pubky_dispatch_core::enc::b64(&record));
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: fh_key.as_bytes().to_vec(),
+                value: b"{\"v\":11,\"d\":true}".to_vec(),
+            }],
+        )
+        .await
+        .unwrap();
+    set_divergent(&base, &wallet, &record, true);
+    wallet.receive(None).await.unwrap();
+    let held = wallet.app().shared_record(&record).await.unwrap().unwrap();
+    assert!(
+        held.divergent,
+        "sweep_floor must not overwrite an unconfirmed divergent record"
+    );
+    let value: serde_json::Value = serde_json::from_slice(held.content.value().unwrap()).unwrap();
+    assert_ne!(
+        value.get("manual_only"),
+        Some(&serde_json::Value::Bool(true))
+    );
+    assert!(
+        wallet
+            .app()
+            .protocol_get("paykit", fh_key.as_bytes())
+            .await
+            .unwrap()
+            .is_some(),
+        "fh/ note must remain while the record is paused"
+    );
+    confirm(&mut wallet, &record).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    let held = wallet.app().shared_record(&record).await.unwrap().unwrap();
+    let value: serde_json::Value = serde_json::from_slice(held.content.value().unwrap()).unwrap();
+    assert_eq!(value["manual_only"], serde_json::Value::Bool(true));
+    assert!(
+        wallet
+            .app()
+            .protocol_get("paykit", fh_key.as_bytes())
+            .await
+            .unwrap()
+            .is_none(),
+        "fh/ note clears once the confirmed record is marked manual_only"
+    );
+}

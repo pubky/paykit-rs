@@ -2175,6 +2175,14 @@ impl StoredEntry {
         self.0.restored
     }
 
+    /// The user resolution and method-failure flag when this entry is already `Stage::Finished`.
+    pub(crate) fn user_resolved_finished(&self) -> Option<(crate::journal::UserResolution, bool)> {
+        if self.0.stage != crate::journal::Stage::Finished {
+            return None;
+        }
+        Some((self.0.user_resolved?, self.0.failed_by_method))
+    }
+
     /// Whether a resume may repeat the entry's handoff: it is `Paying`, not an offline
     /// payment, and no restore brought it back.
     pub(crate) fn repeatable(&self) -> bool {

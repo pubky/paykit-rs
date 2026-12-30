@@ -3505,7 +3505,10 @@ impl Protocol for PaykitProtocol {
                 previous.as_ref(),
                 context,
             )?;
-            if let Some(now) = &now {
+            if let Some(now) = now
+                .as_ref()
+                .filter(|_| !record.flagged && !record.not_taken)
+            {
                 writes.extend(crate::history::observe(&record.key, now, None, context)?);
             }
             return Ok(writes);

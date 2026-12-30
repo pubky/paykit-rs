@@ -1284,3 +1284,70 @@ async fn test_wallets_failed_attempt_of_a_removed_app_beside_a_live_one_is_being
     assert_eq!(w.rail.executions(&live), 1);
     assert_eq!(w.rail.all_executions().len(), 1);
 }
+
+#[tokio::test]
+async fn test_wallets_resolve_attempt_kept_batch_retires_outcome_atomically() {
+    // When `resolve_attempt`'s batch is kept unanswered (`AppError::Kept`) and later applied
+    // by `receive()`, its journal `Stage::Finished` write and `p/po/<attempt>` retirement
+    // commit atomically so no stale unacknowledged `Pending` outcome remains (Paykit spec
+    // 7.2, 7.3).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let pending = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(pending, PayOutcome::Pending { .. }), "{pending:?}");
+    let attempt = pending.attempt_id();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    assert!(
+        wallet
+            .payment_outcomes()
+            .await
+            .unwrap()
+            .iter()
+            .any(|o| o.attempt_id() == attempt && matches!(o, PayOutcome::Pending { .. })),
+        "unacknowledged Pending outcome should exist before resolution"
+    );
+    w.clock.advance_ms(25 * crate::common::HOUR_MS);
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Error {
+            path: "/ops".into(),
+            code: pubky_dispatch_core::http::ErrorCode::RateLimited,
+            current: serde_json::Value::Null,
+        });
+    let kept = wallet
+        .resolve_attempt(
+            &obligation,
+            attempt,
+            paykit_sdk::Resolution::Unknown,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(kept.kept_batch().is_some(), "expected kept batch: {kept:?}");
+    w.clock.advance_ms(crate::common::HOUR_MS);
+    wallet.send_kept().await.unwrap();
+    assert!(!wallet.kept_to_send(), "kept batch should have been sent");
+    let remaining = wallet.payment_outcomes().await.unwrap();
+    assert_eq!(
+        remaining,
+        vec![PayOutcome::resolved(attempt)],
+        "applying the kept resolve_attempt batch must replace stale Pending with Resolved"
+    );
+    assert_eq!(
+        wallet.payment_outcome(&attempt).await.unwrap(),
+        Some(PayOutcome::resolved(attempt)),
+    );
+    wallet
+        .acknowledge_payment_outcome(&PayOutcome::resolved(attempt))
+        .await
+        .unwrap();
+    assert!(wallet.payment_outcomes().await.unwrap().is_empty());
+}
