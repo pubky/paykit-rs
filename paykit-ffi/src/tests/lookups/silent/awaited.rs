@@ -675,14 +675,19 @@ async fn receive_beside_an_answer(world: &World) -> TestResult<AfterReceive> {
     let lists = soon(b.wallet.queue_lists(lists)).await?;
     let list = lists[1].msg_id.clone().ok_or("no list")?;
 
-    // The first step to each writes their reply grant, at which the worker stops.
+    // The first step to each writes their reply grant, at which the worker stops. None goes before
+    // the second stop: it waits behind the flush already when that begins.
     let before = turns(&b.wallet);
+    let first = stop(&b.wallet, &b.stops).await;
+    b.stops.came(1).await;
     let wallet = b.wallet.clone();
     let flushing = queued(async move { wallet.flush().await }).await;
     let mut list = b.asking(list);
     assert!(!ended(&mut list).await);
     let stopped = stop(&b.wallet, &b.stops).await;
-    b.stops.came(1).await;
+    b.stops.go_on();
+    soon(first).await??;
+    b.stops.came(2).await;
     turns_asked(&b.wallet, before + 2).await;
     b.batches.held.store(true, Ordering::SeqCst);
     let wallet = b.wallet.clone();
@@ -696,7 +701,7 @@ async fn receive_beside_an_answer(world: &World) -> TestResult<AfterReceive> {
     let wallet = b.wallet.clone();
     let blocking = queued(async move { wallet.block(blocked.into()).await }).await;
     b.stops.go_on();
-    b.stops.came(2).await;
+    b.stops.came(3).await;
     assert!(b.stops.saw(&awaited));
     b.answer_up_to("", 1).await;
     b.stops.let_go();
