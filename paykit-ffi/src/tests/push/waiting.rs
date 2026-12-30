@@ -2,8 +2,8 @@
 //! what the wallet is told meanwhile decides what becomes of it (Dispatch spec 9).
 
 use super::{
-    delivery_events, pushing_wallet, refused, relay, run, Account, ScriptedRelay, TestResult,
-    RELAY_URL,
+    delivery_events, pushing_wallet, refused, relay, run, Account, Answer, ScriptedRelay,
+    TestResult, RELAY_URL,
 };
 use crate::{
     tests::{
@@ -62,6 +62,10 @@ fn register(wallet: &Arc<NativeWallet>, token: &str) -> Call<WalletPushRegistrat
     tokio::spawn(call)
 }
 
+fn rotate(wallet: &Arc<NativeWallet>) -> Call<WalletPushRegistration> {
+    tokio::spawn(wallet.clone().rotate_push_key(relay()))
+}
+
 /// Whom the registrations of a wallet wait for.
 struct Others<'a> {
     world: &'a World,
@@ -95,18 +99,29 @@ impl<'a> Others<'a> {
         wallet: &Arc<NativeWallet>,
         wait: Wait,
     ) -> Call<WalletPushRegistration> {
+        let begin = |wallet: &_| register(wallet, "device-token");
+        self.waiting(wallet, wait, begin).await
+    }
+
+    /// [`Self::registering`], for the registration or rotation that `begin` makes.
+    async fn waiting(
+        &self,
+        wallet: &Arc<NativeWallet>,
+        wait: Wait,
+        begin: impl Fn(&Arc<NativeWallet>) -> Call<WalletPushRegistration>,
+    ) -> Call<WalletPushRegistration> {
         if matches!(wait, Wait::Look | Wait::Start) {
             match wait {
                 Wait::Look => self.hold("GET", "/directory"),
                 _ => self.hold("PUT", "/push"),
             }
-            let call = register(wallet, "device-token");
+            let call = begin(wallet);
             self.is_held().await;
             return call;
         }
         let asked = self.scripted.calls();
         self.scripted.silent.send_replace(true);
-        let call = register(wallet, "device-token");
+        let call = begin(wallet);
         until(|| self.scripted.calls() > asked).await;
         if wait == Wait::Turn {
             let (wallet, busy) = (wallet.clone(), self.busy.clone());
@@ -261,6 +276,55 @@ fn test_push_removed_while_a_registration_waits_stays_removed_on_postgresql() {
     }
 }
 
+/// Pushes the user turns off while a registration or a rotation waits stay off when the relay then
+/// fails, also once the host has removed them again, as after any call that was interrupted.
+async fn removed_before_the_relay_fails(world: &World, rotates: bool) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
+    let others = Others::new(world, &scripted);
+    let waiting = if rotates {
+        soon(register(&wallet, "device-token")).await??;
+        scripted.answer(Answer::Unavailable);
+        others.waiting(&wallet, Wait::Relay, rotate).await
+    } else {
+        scripted.answer(Answer::Unavailable);
+        others.registering(&wallet, Wait::Relay).await
+    };
+    soon(wallet.clone().unregister_push()).await?;
+    others.go_on();
+    refused(
+        soon(waiting).await?,
+        "retry_later",
+        "push_relay_unavailable",
+    )?;
+    scripted.answer(Answer::Accept);
+
+    let asked = scripted.calls();
+    soon(wallet.clone().unregister_push()).await?;
+    assert!(wallet.clone().reregister_push(relay()).await?.is_none());
+    assert_eq!(scripted.handles.lock().unwrap().last(), Some(&vec![]));
+    assert_eq!(scripted.calls(), asked);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_removed_before_the_relay_fails_stays_removed_on_scripted() {
+    for rotates in [false, true] {
+        run(Backend::Scripted, async move |world| {
+            removed_before_the_relay_fails(world, rotates).await
+        });
+    }
+}
+#[test]
+fn test_push_removed_before_the_relay_fails_stays_removed_on_postgresql() {
+    for rotates in [false, true] {
+        run(Backend::Service, async move |world| {
+            removed_before_the_relay_fails(world, rotates).await
+        });
+    }
+}
+
 /// How the host ends a call that waits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum End {
@@ -270,9 +334,10 @@ enum End {
     Drop,
 }
 
-/// A registration that waits ends with the wallet or its host's wait, and makes no request
-/// after the one under way. Nor does the next start or a receive: only the host goes on with it.
-async fn ended_while_it_waits(world: &World, wait: Wait, end: End) -> TestResult {
+/// A registration or a rotation that waits ends with the wallet or its host's wait, and makes no
+/// request after the one under way. Nor does the next start or a receive: only the host goes on
+/// with it, by a registration with the current device token.
+async fn ended_while_it_waits(world: &World, rotates: bool, wait: Wait, end: End) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let (host, wallet, app_id, _) = Box::pin(enrolled_payer(world, root.path(), account)).await?;
@@ -280,7 +345,12 @@ async fn ended_while_it_waits(world: &World, wait: Wait, end: End) -> TestResult
     let (host, scripted) = ScriptedRelay::on(&host);
     let wallet = host.load(app_id.clone()).await?;
     let others = Others::new(world, &scripted);
-    let registering = others.registering(&wallet, wait).await;
+    let registering = if rotates {
+        soon(register(&wallet, "device-token")).await??;
+        others.waiting(&wallet, wait, rotate).await
+    } else {
+        others.registering(&wallet, wait).await
+    };
     let asked = scripted.calls();
     let made_no_other_request = || {
         assert_eq!(scripted.first_sent("PUT", "/push"), None);
@@ -327,21 +397,15 @@ async fn ended_while_it_waits(world: &World, wait: Wait, end: End) -> TestResult
     let wallet = host.load(app_id).await?;
     delivery_events(&wallet).await?;
     made_no_other_request();
-    let resumed = wallet.clone().reregister_push(relay()).await?;
-    let handles = resumed.map(|registration| registration.handles);
-    if wait == Wait::Look {
-        // It had saved nothing.
-        assert_eq!(handles, None);
-        made_no_other_request();
-        wallet.shutdown().await?;
-        return Ok(());
-    }
-    assert_eq!(handles, Some(1));
+    let resumed = soon(register(&wallet, "device-token")).await??;
+    assert_eq!(resumed.handles, 1);
     let handles = scripted.handles.lock().unwrap().clone();
     assert_eq!(handles.last().map(Vec::len), Some(1));
-    // What the service had set by the end isn't registered again.
-    let again = usize::from(wait != Wait::Set);
-    assert_eq!(scripted.calls(), asked + again);
+    assert_eq!(scripted.calls(), asked + 1);
+    // A rotation is finished under the new push key, unless it had saved nothing yet.
+    let keys = scripted.push_keys();
+    let rotated = keys.first() != keys.last();
+    assert_eq!(rotated, rotates && wait != Wait::Look, "{wait:?} {end:?}");
     wallet.shutdown().await?;
     Ok(())
 }
@@ -350,9 +414,11 @@ async fn ended_while_it_waits(world: &World, wait: Wait, end: End) -> TestResult
 fn test_push_ends_with_the_wallet_while_it_waits() {
     for wait in WAITS {
         for end in [End::Shutdown, End::SignOut] {
-            run(Backend::Scripted, async move |world| {
-                ended_while_it_waits(world, wait, end).await
-            });
+            for rotates in [false, true] {
+                run(Backend::Scripted, async move |world| {
+                    ended_while_it_waits(world, rotates, wait, end).await
+                });
+            }
         }
     }
 }
@@ -360,9 +426,11 @@ fn test_push_ends_with_the_wallet_while_it_waits() {
 #[test]
 fn test_push_ends_with_the_hosts_wait_while_it_waits() {
     for wait in WAITS {
-        run(Backend::Scripted, async move |world| {
-            ended_while_it_waits(world, wait, End::Drop).await
-        });
+        for rotates in [false, true] {
+            run(Backend::Scripted, async move |world| {
+                ended_while_it_waits(world, rotates, wait, End::Drop).await
+            });
+        }
     }
 }
 

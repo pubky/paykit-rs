@@ -317,7 +317,8 @@ pub(crate) const UNBUILT: [(Category, &str); 5] = [
 ];
 
 /// `rotate_push_key` with no push key at the current service, refused before anything is sent:
-/// `register_push` first, which also finishes a registration interrupted before it got one.
+/// `register_push` comes first, if the user still wants alerts. It also finishes a
+/// registration interrupted before it got one.
 pub(crate) const PUSH_NOT_REGISTERED: (Category, &str) = (Category::NotSent, "push_not_registered");
 /// The device's clock is off the Dispatch's, and an approval signs times: the user sets it.
 pub(crate) const DEVICE_CLOCK_OFF: (Category, &str) = (Category::NeedsUser, "device_clock_off");

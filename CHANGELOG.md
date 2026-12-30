@@ -33,10 +33,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - Closing the wallet or signing out ends a push call that waits. A cancelled Kotlin
   coroutine now ends a registration after the step under way. A cancelled Swift task
   doesn't, and a removal goes on in both.
-- If a push call was interrupted, call `registerPush` with the current device token. It
-  finishes a registration and a rotation alike; a rotation that had changed nothing yet
-  isn't made, and the push key stays. Only an interrupted `unregisterPush` is called
-  again itself.
+- If a push call was interrupted or the relay failed, and the user still wants alerts,
+  call `registerPush` with the current device token. It finishes a registration and a
+  rotation alike. If the user turned alerts off, call `unregisterPush` until it
+  succeeds, whichever call was interrupted.
 
 ### Wallet bindings
 

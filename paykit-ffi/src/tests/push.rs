@@ -673,16 +673,26 @@ fn test_push_calls_read_first_after_a_restore_on_postgresql() {
     }
 }
 
-async fn relay_unavailable(world: &World) -> TestResult {
+/// A registration or a rotation that the relay couldn't take now is finished by a registration
+/// with the current device token, under the push key it had got.
+async fn relay_unavailable(world: &World, rotates: bool) -> TestResult {
     let root = tempfile::tempdir()?;
     let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
+    let register = || {
+        wallet
+            .clone()
+            .register_push(relay(), RELAY_URL.into(), "device-token".into())
+    };
+    if rotates {
+        register().await?;
+    }
     scripted.answer(Answer::Unavailable);
-    let error = wallet
-        .clone()
-        .register_push(relay(), RELAY_URL.into(), "device-token".into())
-        .await
-        .err()
-        .ok_or("a registration the relay couldn't take")?;
+    let failed = if rotates {
+        wallet.clone().rotate_push_key(relay()).await
+    } else {
+        register().await
+    };
+    let error = failed.err().ok_or("a call the relay couldn't take")?;
     let (case, failure) = categorized(error).ok_or("expected a categorized failure")?;
     assert_eq!(
         (case, failure.code().as_str(), failure.retry_after_ms()),
@@ -693,23 +703,30 @@ async fn relay_unavailable(world: &World) -> TestResult {
         )
     );
     scripted.answer(Answer::Accept);
-    let resumed = wallet
-        .clone()
-        .reregister_push(relay())
-        .await?
-        .ok_or("the setting the failed registration left")?;
-    assert_eq!(resumed.handles, 1);
+    assert_eq!(register().await?.handles, 1);
+    let keys = scripted.push_keys();
+    let resumed = keys.len() - 1;
+    assert_eq!(keys[resumed - 1], keys[resumed]);
+    assert_eq!(keys[0] != keys[resumed], rotates);
     wallet.shutdown().await?;
     Ok(())
 }
 
 #[test]
 fn test_push_relay_unavailable_retries_later_on_scripted() {
-    run(Backend::Scripted, relay_unavailable);
+    for rotates in [false, true] {
+        run(Backend::Scripted, async move |world| {
+            relay_unavailable(world, rotates).await
+        });
+    }
 }
 #[test]
 fn test_push_relay_unavailable_retries_later_on_postgresql() {
-    run(Backend::Service, relay_unavailable);
+    for rotates in [false, true] {
+        run(Backend::Service, async move |world| {
+            relay_unavailable(world, rotates).await
+        });
+    }
 }
 
 async fn relay_quota(world: &World) -> TestResult {
