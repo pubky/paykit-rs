@@ -301,6 +301,8 @@ async fn ended_while_it_waits(world: &World, wait: Wait, end: End) -> TestResult
     if end == End::Drop {
         registering.abort();
         assert!(soon(registering).await.is_err());
+        // The call goes a moment later, on the bindings' own threads, and lets its place go last.
+        drop(soon(wallet.push_turns.lock()).await);
     } else {
         let ended = soon(registering).await?;
         assert!(matches!(ended, Err(WalletError::Closed)));
