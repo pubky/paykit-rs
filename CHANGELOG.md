@@ -48,11 +48,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   cases it took nothing from its feed any more.
 - An app that is removed no longer asks its Dispatch for the keys that begin with the
   removal. The request was always refused.
-- The first request after the device slept for more than 90 seconds opens a new
-  connection. It could wait for its whole time limit on one that was dead.
+- The first request to the wallet's own Dispatch, or to its push relay, after the device
+  slept for more than 90 seconds opens a new connection. It could wait for its whole time
+  limit on one that was dead. Requests to contacts' servers don't change.
 - A joining app whose first look for its keys is answered with "account not hosted"
-  looks again, and doesn't go on without them. And an erased account that is back is
-  always reported, also when the read of its keys fails.
+  looks again, and doesn't go on without them. And a read that finds an erased account
+  back reports it also when it then fails to read the account's keys.
 
 ## [0.2.0-rc17] - 2026-12-30
 
