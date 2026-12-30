@@ -371,6 +371,28 @@ async fn test_many_lists_listing_of_an_earlier_call_shows_no_first_version() {
     }
 }
 
+/// Known and new counterparties in every turn of a call, with few new ones in each. The first
+/// versions of the whole call count: a few are read one by one, and for four or more one listing
+/// serves all its turns.
+#[tokio::test]
+async fn test_many_lists_with_new_counterparties_in_every_turn_take_one_listing() {
+    for new in [1, 3] {
+        let w = World::new();
+        let mut shop = contacts_shop(&w, store()).await;
+        let payers = payers(&w, 16);
+        let turns = payers.chunks(8);
+        let known: Vec<_> = turns.flat_map(|turn| &turn[new..]).copied().collect();
+        messages(queue(&mut shop, &known, share_all(&known)).await);
+        let from = w.router.log().len();
+        let answers = queue(&mut shop, &payers, change_all(&payers)).await;
+        assert_eq!(messages(answers).len(), 16);
+        let (listings, reads) = if new == 1 { (0, 2) } else { (1, 0) };
+        assert_eq!(asked(&w, from, "records?collection"), listings);
+        assert_eq!(counters_read(&w, from), reads);
+        assert_eq!(asked(&w, from, "/ops"), 2);
+    }
+}
+
 /// A listing serves the later calls for ten minutes. After a longer pause the next call takes one
 /// of its own, which also tells the time. So its withdrawals are dated by when they are made: one
 /// that didn't arrive goes again after an hour, not at once (Paykit spec 8.4, "Withdrawing a

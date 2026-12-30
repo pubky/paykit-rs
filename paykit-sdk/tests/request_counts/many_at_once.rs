@@ -2,8 +2,9 @@
 //! removing, sharing a list with and taking it back from 1, 20 and 70 contacts asks of the own
 //! servers, one request after the other, and how many rounds the lists and the withdrawals then
 //! take to their contacts, each on its own way. Each contact's store work must not grow with the
-//! number of the others. And what an app pays that takes its lists back in calls of eight. Counted
-//! on the scripted backend only, and no file is written.
+//! number of the others. And what an app pays that takes its lists back in calls of eight, or has
+//! a few new contacts among those of a call. Counted on the scripted backend only, and no file is
+//! written.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -344,5 +345,32 @@ async fn calls_of_eight(lab: &Lab) -> TestResult {
         (cost.own, looks, cost.commits)
     };
     assert_eq!(of_receive(&received_few), of_receive(&received_many));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_request_counts_lists_for_known_and_new_contacts_take_one_listing() -> TestResult {
+    on_scripted_backend(known_and_new).await
+}
+
+/// A call that changes the lists of known contacts and shares one with new ones, three among each
+/// eight, reads the counters of all of them at once, however many turns it takes.
+async fn known_and_new(lab: &Lab) -> TestResult {
+    for count in [16, 40] {
+        let name = format!("mixed-{count}");
+        let (mut wallet, contacts) = wallet_and_contacts(lab, &name, count).await?;
+        all_turns(&mut wallet, PeersCall::keep(&contacts)).await?;
+        let turns = contacts.chunks(8);
+        let known: Vec<_> = turns.flat_map(|turn| &turn[3..]).copied().collect();
+        queue(&mut wallet, lists_for(&known)?).await?;
+        send(&mut wallet).await?;
+        let lists = lists_for(&contacts)?;
+        let (messages, cost) = measured(lab, queue(&mut wallet, lists)).await?;
+        println!("{count} known and new: {cost:?}");
+        assert_eq!(messages.len(), count);
+        // One listing reads the counters, after the own directory.
+        let batches = (count as u64).div_ceil(ENTRIES);
+        assert_eq!(cost.own, 2 + batches, "{cost:?}");
+    }
     Ok(())
 }
