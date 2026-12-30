@@ -52,6 +52,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   after the other read every request record twice.
 - `payment` reads one payment by its attempt, as `payments` shows it, without
   reading the others.
+- A call made at the very moment the wallet closes always answers `Closed`. In rare
+  cases it never returned.
 
 ## [0.2.0-rc16] - 2026-12-29
 

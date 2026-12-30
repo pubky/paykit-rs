@@ -1045,6 +1045,14 @@ type Queues = (
     mpsc::UnboundedReceiver<Turn>,
 );
 
+/// Close `queue` and drop what waits in it, by which each caller finds the wallet closed. Dropping
+/// the queue alone misses a command being sent at that moment, whose caller, holding the other end
+/// of the queue itself, would wait for good.
+pub(crate) async fn refuse_waiting<T>(mut queue: mpsc::UnboundedReceiver<T>) {
+    queue.close();
+    while queue.recv().await.is_some() {}
+}
+
 /// The wallet's worker. It stops after a shutdown or a leave, or once every handle is gone and
 /// the calls already sent have run; then it drops the SDK value and releases the store. Once
 /// the time of a leave is over it stops where it is, whatever it is doing: the SDK takes a call
@@ -1054,7 +1062,7 @@ async fn work(
     app: Paykit,
     flights: Flights,
     (own, calls): (mpsc::WeakUnboundedSender<Waiting>, Calls),
-    queues: Queues,
+    (mut queue, turns): Queues,
     senders: Senders,
     cut: watch::Receiver<Option<Instant>>,
     ownership: Option<Arc<crate::LeaseOwner>>,
@@ -1074,13 +1082,16 @@ async fn work(
         })
     };
     flights.open(id, wake.clone());
-    let mut serving = Box::pin(serve(app, id, &flights, &queued, queues, &senders));
+    let mut serving = Box::pin(serve(
+        app, id, &flights, &queued, &mut queue, turns, &senders,
+    ));
     let stopped = tokio::select! {
         biased;
         () = passed(cut) => Stopped::Left(LeaveOutcome::Pending),
         stopped = &mut serving => stopped,
     };
     drop(serving);
+    refuse_waiting(queue).await;
     flights.close(&id, &wake);
     let released = match &ownership {
         Some(owner) => owner.finish().await,
@@ -1124,7 +1135,8 @@ async fn serve(
     id: AppId,
     flights: &Flights,
     queued: &AtomicBool,
-    (mut queue, mut turns): Queues,
+    queue: &mut mpsc::UnboundedReceiver<Waiting>,
+    mut turns: mpsc::UnboundedReceiver<Turn>,
     senders: &Senders,
 ) -> Stopped {
     // Answers that came while no wallet for this App ID was open are settled before the first
@@ -1183,8 +1195,8 @@ async fn serve(
                     (false, None) => Some((Instant::now() + SETTLE_RETRY, SETTLE_RETRY * 2)),
                 };
             }
-            // Returning drops the queue: the calls still in it, and later ones, find the
-            // wallet closed.
+            // The calls still in the queue, and later ones, find the wallet closed
+            // ([`refuse_waiting`]).
             Command::Shutdown(done) => return Stopped::Shutdown(done),
             Command::Leave => {
                 let confirmed = LeaveMode::Immediate(UserConfirmed::new());
