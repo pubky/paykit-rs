@@ -35,8 +35,9 @@ pub struct PeerAnswer {
     pub peer: [u8; 32],
     /// What the same call for this contact alone would answer: `Ok` once it is done, else why it
     /// isn't known to be. An error that names a kept batch ([`crate::PaykitError::kept_batch`]),
-    /// a failure of the store and an alarm can mean that it was applied. With any other it wasn't.
-    /// Call again for the contacts whose change the user still wants.
+    /// a failure of the store and an alarm can mean that it was applied. With any other it wasn't,
+    /// unless an earlier turn of the call was dropped. Call again for the contacts whose change the
+    /// user still wants.
     pub answer: Result<()>,
 }
 
@@ -197,7 +198,8 @@ impl Paykit {
     /// in their turn, and those of a batch the Dispatch refused go one by one in later turns, so one
     /// that can't be written keeps no other from it. If no write goes any more by then, each has the
     /// refusal of its batch. A turn can decide none, and one that is dropped has decided none: the
-    /// next takes the same contacts again. Call again for the contacts whose change the user still
+    /// next takes the same contacts again, also those the Dispatch had done, and refuses these too
+    /// if the app was removed meanwhile. Call again for the contacts whose change the user still
     /// wants. A call that is dropped leaves undone what its turns didn't hold.
     ///
     /// A restored wallet completes its required first read first (Dispatch spec 12.4).

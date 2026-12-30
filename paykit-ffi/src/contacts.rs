@@ -341,14 +341,14 @@ impl NativeWallet {
 
     /// Remove each of `peers` for the user: its `kept` reason and its `reply` grant, as
     /// [`NativeWallet::remove_kept_peer`] and [`NativeWallet::remove_reply`] do together, for all
-    /// of them in one call, as when a profile is deleted. For more than four, the wallet reads the
-    /// Dispatch's lists first and removes what is there, up to eight entries in a request: 200
-    /// contacts take at least 26 requests, and 51 if every contact is there for both reasons. One
-    /// that isn't there is removed as well, and one that is blocked stays blocked.
+    /// of them in one call, as when a profile is deleted. For more than four, the wallet as a rule
+    /// reads the Dispatch's lists first and removes what is there, up to eight entries in a request:
+    /// 200 contacts that are there for one reason take 26 requests, and 51 if each is there for
+    /// both. One that isn't there is removed as well, and one that is blocked stays blocked.
     ///
     /// The answers are as for [`NativeWallet::keep_peers`]. While the Dispatch can't be reached,
-    /// the lists can't be read: the call then fails with nothing removed or kept to go later, with
-    /// an error other than `OutcomeUnknown`, and the host makes it again. Four or fewer are removed
+    /// that first read fails: so does the call then, with nothing removed or kept to go later and an
+    /// error other than `OutcomeUnknown`, and the host makes it again. Four or fewer are removed
     /// without that read, and a removal that got no answer can go later by itself.
     pub async fn remove_peers(&self, peers: Vec<Vec<u8>>) -> Result<Vec<PeerAnswer>, WalletError> {
         self.for_peers(peers, PeersCall::remove).await
