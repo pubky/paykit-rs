@@ -1067,8 +1067,9 @@ type Queues = (
 );
 
 /// Close `queue` and drop what waits in it, by which each caller finds the wallet closed. Dropping
-/// the queue alone misses a command being sent at that moment, whose caller, holding the other end
-/// of the queue itself, would wait for good.
+/// the queue alone misses what is being sent at that moment. The caller of such a command, holding
+/// the other end of the queue itself, would wait for good, and such a turn, which holds that end
+/// too, would stay in memory.
 pub(crate) async fn refuse_waiting<T>(mut queue: mpsc::UnboundedReceiver<T>) {
     queue.close();
     while queue.recv().await.is_some() {}
@@ -1083,7 +1084,7 @@ async fn work(
     app: Paykit,
     flights: Flights,
     (own, calls): (mpsc::WeakUnboundedSender<Waiting>, Calls),
-    (mut queue, turns): Queues,
+    (mut queue, mut turns): Queues,
     senders: Senders,
     cut: watch::Receiver<Option<Instant>>,
     ownership: Option<Arc<crate::LeaseOwner>>,
@@ -1104,7 +1105,7 @@ async fn work(
     };
     flights.open(id, wake.clone());
     let mut serving = Box::pin(serve(
-        app, id, &flights, &queued, &mut queue, turns, &senders,
+        app, id, &flights, &queued, &mut queue, &mut turns, &senders,
     ));
     let stopped = tokio::select! {
         biased;
@@ -1113,6 +1114,7 @@ async fn work(
     };
     drop(serving);
     refuse_waiting(queue).await;
+    refuse_waiting(turns).await;
     flights.close(&id, &wake);
     let released = match &ownership {
         Some(owner) => owner.finish().await,
@@ -1157,7 +1159,7 @@ async fn serve(
     flights: &Flights,
     queued: &AtomicBool,
     queue: &mut mpsc::UnboundedReceiver<Waiting>,
-    mut turns: mpsc::UnboundedReceiver<Turn>,
+    turns: &mut mpsc::UnboundedReceiver<Turn>,
     senders: &Senders,
 ) -> Stopped {
     // Answers that came while no wallet for this App ID was open are settled before the first

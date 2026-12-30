@@ -14,10 +14,11 @@ use paykit_sdk::{
     PeersCall, StepAnswer, LISTS_REFRESH_MS,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, PeerWork, DOC_CACHE_MS};
-use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::error::StoreError;
+use pubky_dispatch_client::clock::{Clock, TestClock};
+use pubky_dispatch_client::error::{StoreError, TransportError};
 use pubky_dispatch_client::store::{client_namespace, Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::Fault;
+use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
 use pubky_dispatch_core::http::ErrorCode;
 use std::sync::Arc;
 
@@ -193,21 +194,115 @@ async fn test_new_contacts_added_one_by_one_are_asked_with_their_own_time() {
     carols.app_mut().keep_peer(&w.bob_id()).await.unwrap();
     w.bob.dispatch().fail_next(Fault::Error {
         path: "/ops".into(),
-        code: ErrorCode::PermissionMissing,
+        code: ErrorCode::QuotaExceeded,
         current: serde_json::Value::Null,
     });
     let from = w.clock.now_ms();
-    let contacts = [w.alice_id(), w.carol_id()];
+    // One turn holds four of them.
+    let mut contacts = vec![w.alice_id()];
+    contacts.extend((0..3).map(|n| nobody(&w, &format!("between{n}"))));
+    contacts.push(w.carol_id());
     let mut call = PeersCall::keep(&contacts);
     while !call.is_done() {
         w.clock.advance_ms(1_000);
         let added = shop.peers_turn(&mut call).await.unwrap();
         assert!(added.iter().all(|one| one.answer.is_ok()));
     }
-    // The batch went after one second, alice after two and carol after three.
-    for (contact, after) in contacts.iter().zip([2_000, 3_000]) {
+    // The batch went after one second, alice with the next three after two, and carol after three.
+    for (contact, after) in [(&contacts[0], 2_000), (&contacts[4], 3_000)] {
         let at = Some(from + after);
         assert_eq!(windows(&shop, contact).await, [(at, at)]);
+    }
+}
+
+/// A Dispatch that takes a second over each write.
+struct Slow {
+    inner: Arc<dyn Transport>,
+    clock: Arc<TestClock>,
+}
+
+impl Transport for Slow {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        if request.path_and_query.contains("/ops") {
+            self.clock.advance_ms(1_000);
+        }
+        self.inner.send(request)
+    }
+}
+
+/// Sixteen contacts, in two batches sent at the same time, with alice in the first and carol in the
+/// second.
+fn two_batches(w: &World) -> Vec<[u8; 32]> {
+    let mut contacts: Vec<_> = (0..14).map(|n| nobody(w, &format!("beside{n}"))).collect();
+    contacts.insert(0, w.alice_id());
+    contacts.push(w.carol_id());
+    contacts
+}
+
+/// Bob's app, and those of alice and carol, which keep bob.
+async fn three(w: &World, kept: Arc<dyn StateStore>) -> (Paykit, Paykit, Paykit) {
+    let mut seller = seller(w).await;
+    seller.app_mut().keep_peer(&w.bob_id()).await.unwrap();
+    let scopes = AppScopes::new().pay().manage_contacts().build().unwrap();
+    let mut carols = w.join(&w.carol, "seller", scopes).await;
+    carols.app_mut().keep_peer(&w.bob_id()).await.unwrap();
+    (contacts_shop(w, kept).await, seller, carols)
+}
+
+/// Each contact is asked with the service time of the answer to its own addition, not of another
+/// one that came by then.
+#[tokio::test]
+async fn test_new_contacts_added_at_the_same_time_are_asked_with_their_own_time() {
+    let w = World::new();
+    let (mut shop, _seller, _carols) = three(&w, store()).await;
+    let slow = Slow {
+        inner: w.bob.dispatch().transport(),
+        clock: Arc::clone(&w.clock),
+    };
+    w.router.add(BOB_ORIGIN, Arc::new(slow));
+    let from = w.clock.now_ms();
+    let mut call = PeersCall::keep(&two_batches(&w));
+    let added = shop.peers_turn(&mut call).await.unwrap();
+    assert!(added.iter().all(|one| one.answer.is_ok()));
+    for (contact, after) in [(w.alice_id(), 1_000), (w.carol_id(), 2_000)] {
+        let at = Some(from + after);
+        assert_eq!(windows(&shop, &contact).await, [(at, at)]);
+    }
+}
+
+/// A contact whose check whether it may be asked fails, or whose ask the store doesn't take, keeps no
+/// other from being asked.
+#[tokio::test]
+async fn test_new_contacts_are_asked_though_the_store_fails_for_one() {
+    let checked = |store: &FaultStore, after| store.fail_get(b"p/paykit/lr", after);
+    let queued = |store: &FaultStore, times| store.refuse_puts_as_too_large_times(b"out/", times);
+    type Failure<'a> = &'a dyn Fn(&FaultStore);
+    let cases: [(&str, Failure<'_>, [usize; 2]); 4] = [
+        ("the first check", &|store| checked(store, 0), [0, 1]),
+        ("the last check", &|store| checked(store, 15), [1, 0]),
+        ("the commit", &|store| queued(store, 1), [1, 1]),
+        (
+            "the commit and the first ask",
+            &|store| queued(store, 2),
+            [0, 1],
+        ),
+    ];
+    for (case, fail, asks) in cases {
+        let w = World::new();
+        let faulty = Arc::new(FaultStore::new(store(), StoreFault::None));
+        let (mut shop, _seller, _carols) = three(&w, faulty.clone()).await;
+        fail(&faulty);
+        let mut call = PeersCall::keep(&two_batches(&w));
+        let added = shop.peers_turn(&mut call).await.unwrap();
+        assert!(added.iter().all(|one| one.answer.is_ok()), "{case}");
+        assert!(!faulty.withdraw_failing_get(), "{case}: made in the turn");
+        for (contact, asks) in [w.alice_id(), w.carol_id()].iter().zip(asks) {
+            assert_eq!(windows(&shop, contact).await.len(), asks, "{case}");
+        }
     }
 }
 

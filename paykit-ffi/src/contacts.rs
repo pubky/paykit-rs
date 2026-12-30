@@ -60,10 +60,20 @@ pub struct PeerAnswer {
     pub error: Option<WalletError>,
 }
 
+/// The error of a contact's answer ([`paykit_sdk::PeerAnswer::answer`]). A request that may have
+/// written the contact is kept, so one that left no batch wrote nothing of it, as the read of the
+/// lists before a removal.
+pub(crate) fn why_not(error: paykit_sdk::PaykitError) -> WalletError {
+    WalletError::from(error).before_the_call_wrote()
+}
+
 impl NativeWallet {
     /// Make the call that `call` returns for `peers` ([`NativeWallet::in_turns`]). What the
     /// earlier turns did keeps its answers when a later one fails: each contact the call didn't
-    /// get to then has that error.
+    /// get to then has that error. A turn that fails wrote nothing ([`Paykit::peers_turn`]), so that
+    /// error never says that a contact may have been written ([`why_not`]).
+    ///
+    /// [`Paykit::peers_turn`]: paykit_sdk::Paykit::peers_turn
     async fn for_peers(
         &self,
         peers: Vec<Vec<u8>>,
@@ -75,8 +85,10 @@ impl NativeWallet {
             .in_turns(call(&valid), PeersCall::is_done, |app, call| {
                 Box::pin(app.peers_turn(call))
             })
-            .await?;
-        let error = |done: paykit_sdk::PeerAnswer| done.answer.err().map(WalletError::from);
+            .await
+            .map_err(WalletError::before_the_call_wrote)?;
+        let stopped = stopped.map(WalletError::before_the_call_wrote);
+        let error = |done: paykit_sdk::PeerAnswer| done.answer.err().map(why_not);
         let done: BTreeMap<_, _> = done.into_iter().map(|one| (one.peer, error(one))).collect();
         let answer = |peer: Vec<u8>| PeerAnswer {
             error: match identity(&peer) {
@@ -306,8 +318,8 @@ impl NativeWallet {
     }
 
     /// Add each of `peers` as a contact, as [`NativeWallet::keep_peer`] adds one: call it once
-    /// for all of them, as after an import. The wallet writes eight in a request, and no contact
-    /// is waited for.
+    /// for all of them, as after an import. The wallet writes eight in a request, sends up to four
+    /// requests at the same time, and waits for no contact.
     ///
     /// Each entry gets its own answer, in the order given. One that can't be added, also one that
     /// names no identity (`InvalidInput`), keeps no other from being added. One named twice is
@@ -318,22 +330,26 @@ impl NativeWallet {
     /// One that may have reached the Dispatch is dropped about 30 days after its first send
     /// (`KeptBatchDropped`).
     ///
-    /// Each request is a turn of its own: another call, such as a payment or a `receive`, waits
-    /// behind at most one turn each time it queues for the wallet. The first turn may send one
-    /// earlier batch again before its own. A cancelled Kotlin coroutine leaves undone what the turn
-    /// under way doesn't hold. A cancelled Swift task doesn't stop the call: the rest goes on,
-    /// until the wallet is closed.
+    /// The requests sent together are one turn: another call, such as a payment or a `receive`,
+    /// waits behind at most one turn each time it queues for the wallet. The first turn may send
+    /// up to four earlier batches again before its own. A cancelled Kotlin coroutine leaves undone
+    /// what the turn under way doesn't hold. A cancelled Swift task doesn't stop the call: the rest
+    /// goes on, until the wallet is closed.
     pub async fn keep_peers(&self, peers: Vec<Vec<u8>>) -> Result<Vec<PeerAnswer>, WalletError> {
         self.for_peers(peers, PeersCall::keep).await
     }
 
     /// Remove each of `peers` for the user: its `kept` reason and its `reply` grant, as
     /// [`NativeWallet::remove_kept_peer`] and [`NativeWallet::remove_reply`] do together, for all
-    /// of them in one call, as when a profile is deleted. The wallet writes four in a request.
-    /// One that isn't there is removed as well, and one that is blocked stays blocked.
+    /// of them in one call, as when a profile is deleted. For more than four, the wallet as a rule
+    /// reads the Dispatch's lists first and removes what is there, up to eight entries in a request:
+    /// 200 contacts that are there for one reason take 26 requests, and 51 if each is there for
+    /// both. One that isn't there is removed as well, and one that is blocked stays blocked.
     ///
-    /// The answers are as for [`NativeWallet::keep_peers`]. A request that removes something that
-    /// isn't there counts against the 60 a minute the Dispatch takes of those (Dispatch wire 9.2).
+    /// The answers are as for [`NativeWallet::keep_peers`]. While the Dispatch can't be reached,
+    /// that first read fails: so does the call then, with nothing removed or kept to go later and an
+    /// error other than `OutcomeUnknown`, and the host makes it again. Four or fewer are removed
+    /// without that read, and a removal that got no answer can go later by itself.
     pub async fn remove_peers(&self, peers: Vec<Vec<u8>>) -> Result<Vec<PeerAnswer>, WalletError> {
         self.for_peers(peers, PeersCall::remove).await
     }

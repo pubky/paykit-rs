@@ -288,7 +288,53 @@ impl Paykit {
             }
         }
         let submitted = Box::pin(self.app.submit_batch(batch)).await;
-        match &submitted {
+        self.note_submitted(&submitted);
+        submitted
+    }
+
+    /// Submit `batches`, which only change entries of the allow list, at the same time
+    /// ([`pubky_dispatch_client::app::App::submit_at_once`]). Returns the answer to each, with its
+    /// service time. One that is empty has nothing to write, and none.
+    pub(crate) async fn submit_at_once(
+        &mut self,
+        batches: Vec<OpBatch>,
+    ) -> Vec<std::result::Result<Option<u64>, AppError>> {
+        let empty: Vec<_> = batches.iter().map(OpBatch::is_empty).collect();
+        let mut batches: Vec<_> = batches.into_iter().filter(|one| !one.is_empty()).collect();
+        let (submitted, all) = if let [only] = batches.as_mut_slice() {
+            // One alone goes as any other does, and takes a cursor move that waits with it.
+            let only = std::mem::take(only);
+            (vec![Box::pin(self.submit(only)).await], None)
+        } else {
+            let may_write = self.require_first_read().and_then(|()| self.begin_write());
+            let submitted = match may_write {
+                Ok(()) => Box::pin(self.app.submit_at_once(batches)).await,
+                Err(error) => Err(error),
+            };
+            // An error that isn't one batch's own is that of each.
+            match submitted {
+                Ok(submitted) => {
+                    submitted.iter().for_each(|one| self.note_submitted(one));
+                    (submitted, None)
+                }
+                Err(error) => (Vec::new(), Some(error)),
+            }
+        };
+        let mut submitted = submitted.into_iter();
+        let answers = empty.into_iter().map(|empty| match (&all, empty) {
+            (Some(error), _) => Err(error.clone()),
+            (None, true) => Ok(None),
+            (None, false) => submitted.next().map_or_else(
+                || Err(AppError::InvalidData("each batch has an answer".into())),
+                |one| one.map(|submitted| Some(submitted.server_time_ms)),
+            ),
+        });
+        answers.collect()
+    }
+
+    /// Note what the answer to a batch says of the service's time and of what is still to send.
+    fn note_submitted(&mut self, submitted: &std::result::Result<Submitted, AppError>) {
+        match submitted {
             Ok(_) => self.observe_service_time(),
             Err(AppError::Kept { error, .. }) => {
                 self.kept_to_send |=
@@ -297,7 +343,6 @@ impl Paykit {
             }
             Err(_) => {}
         }
-        submitted
     }
 
     /// Send the message `msg_id` again (Dispatch spec 11).

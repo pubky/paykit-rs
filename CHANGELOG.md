@@ -7,6 +7,25 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+### Contacts and lists
+
+- Removing more than four contacts in one call as a rule reads the lists first and removes
+  only what is there: 200 contacts that are there for one reason take 26 requests instead of
+  50, and 51 if each is there for both. If that first read fails, nothing is removed or kept
+  for later, and the host makes the call again.
+- A call for many contacts sends up to four requests at the same time, so adding 200 waits
+  for 7 round trips instead of 25, and takes 46 commits of the wallet's store instead of
+  275. As a rule any other call, such as a payment, waits for one such round. Right after a
+  call that was interrupted, it sends up to four of its requests again first.
+- In Rust, `Paykit::peers_turn` no longer answers in the order of the contacts given: match
+  each answer by its `peer`. The bindings answer in that order as before.
+
+### Stores and Dispatch
+
+- Dispatch is pinned to `f61479db53df42805841457998acb787606d90ca`, and
+  `pubky-swap` moves with it. The stores keep their versions, and the service
+  needs no update.
+
 ## [0.2.0-rc18] - 2026-12-30
 
 Eighteenth published build of Paykit v0.2, for integration work. It is not the launch build.

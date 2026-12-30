@@ -4430,7 +4430,7 @@ pub(crate) async fn loss_interrupted_at_upload(
 }
 
 /// The recovery step `app` is at.
-async fn recovery_step(app: &Paykit) -> pubky_dispatch_client::app::RecoveryStep {
+pub(crate) async fn recovery_step(app: &Paykit) -> pubky_dispatch_client::app::RecoveryStep {
     app.app().recovery_info().await.unwrap().unwrap().step
 }
 
