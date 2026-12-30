@@ -8,13 +8,13 @@
 
 use crate::{
     runtime, swap_requests,
-    wallet::{job, Calls, Job},
-    WalletError,
+    wallet::{job, refuse_waiting, Calls, Job},
+    MessageDelivery, WalletError,
 };
 use paykit_sdk::{PayeeAsk, PayeeLookUp, Paykit, WaitingCall};
 use pubky_dispatch_client::{app::PeerWork, transport::BoxFuture};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     future::Future,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -25,13 +25,110 @@ use tokio::{
     time::Instant,
 };
 
-/// A task's turn on the wallet's worker, and its count among the calls that wait.
-pub(crate) type Turn = (Job, WaitingCall);
+/// A task's turn on the wallet's worker.
+pub(crate) struct Turn {
+    job: Job,
+    /// Its count among the calls that wait.
+    waiting: WaitingCall,
+    /// Set for a step of the sends to a contact.
+    step: Option<Step>,
+}
+
+struct Step {
+    contact: [u8; 32],
+    /// It takes an answer of the contact's servers. As a rule it then makes no request itself,
+    /// while the first step to a contact may write their reply grant or read the lists.
+    takes_answer: bool,
+}
+
+impl Turn {
+    pub(crate) async fn run(self, app: &mut Paykit) {
+        // What was taken waits no more.
+        drop(self.waiting);
+        (self.job)(app).await;
+    }
+
+    /// Whether somebody waits for a message to the contact it sends to.
+    fn is_awaited(&self, open: &Open) -> bool {
+        let awaited = |step: &Step| open.awaits(&step.contact);
+        self.step.as_ref().is_some_and(awaited)
+    }
+
+    /// Whether it goes before the calls that can wait too.
+    fn is_short(&self, open: &Open) -> bool {
+        self.step.as_ref().is_some_and(|step| step.takes_answer) && self.is_awaited(open)
+    }
+}
+
+/// The turns that wait for the wallet's worker, in the order they came. A contact has one of its
+/// sends at most, so the messages to one contact keep their order whichever goes first.
+pub(crate) struct Turns {
+    queue: mpsc::UnboundedReceiver<Turn>,
+    waiting: VecDeque<Turn>,
+    calls: Calls,
+    open: Arc<Mutex<Open>>,
+}
+
+impl Turns {
+    /// The next turn: the first of a send somebody waits for, or else the first of all. It waits
+    /// for one while there is none, and loses none where that wait is dropped.
+    pub(crate) async fn next(&mut self) -> Option<Turn> {
+        if self.count() == 0 {
+            let turn = self.queue.recv().await?;
+            self.waiting.push_back(turn);
+        }
+        self.next_waiting()
+    }
+
+    /// [`Self::next`] of those that wait now.
+    pub(crate) fn next_waiting(&mut self) -> Option<Turn> {
+        let at = self.position(Turn::is_awaited).unwrap_or(0);
+        self.waiting.remove(at)
+    }
+
+    /// The first turn that goes before the calls that can wait. None while another call waits,
+    /// such as a payment ([`Calls::first`]).
+    pub(crate) fn next_short(&mut self) -> Option<Turn> {
+        if self.calls.first.any() {
+            return None;
+        }
+        let at = self.position(Turn::is_short)?;
+        self.waiting.remove(at)
+    }
+
+    /// How many wait now.
+    pub(crate) fn count(&mut self) -> usize {
+        while let Ok(turn) = self.queue.try_recv() {
+            self.waiting.push_back(turn);
+        }
+        self.waiting.len()
+    }
+
+    /// How many of those that wait now go before the calls that can wait.
+    pub(crate) fn count_short(&mut self) -> usize {
+        self.count();
+        let open = lock(&self.open);
+        let short = self.waiting.iter().filter(|turn| turn.is_short(&open));
+        short.count()
+    }
+
+    fn position(&mut self, which: fn(&Turn, &Open) -> bool) -> Option<usize> {
+        self.count();
+        let open = lock(&self.open);
+        self.waiting.iter().position(|turn| which(turn, &open))
+    }
+
+    /// Drop those that wait, and every later one ([`refuse_waiting`]).
+    pub(crate) async fn refuse(self) {
+        refuse_waiting(self.queue).await;
+    }
+}
 
 /// Starts the tasks of one wallet, and waits for them.
 #[derive(Clone)]
 pub(crate) struct Senders {
-    /// The tasks' turns. The worker takes one when no call waits.
+    /// The tasks' turns. The worker takes one when no call waits, and one of a send somebody waits
+    /// for sooner ([`Turns`]).
     turns: mpsc::UnboundedSender<Turn>,
     /// Where each turn counts while it waits, so that a read ends for it.
     calls: Calls,
@@ -47,8 +144,28 @@ struct Open {
     tasks: Vec<Task>,
     /// The messages somebody waits for, who is told once none of them is still to be tried.
     waits: Vec<(BTreeSet<String>, oneshot::Sender<()>)>,
+    awaited: Vec<Awaited>,
     /// The pass of swap requests started last for each provider.
     passes: HashMap<[u8; 32], LastPass>,
+}
+
+/// A message whose outcome the host waits for.
+struct Awaited {
+    msg_id: String,
+    /// Its recipient, unless the outbox can't say.
+    to: Option<[u8; 32]>,
+    tell: oneshot::Sender<Delivered>,
+}
+
+/// Where a message stands once its try has ended.
+type Delivered = Result<Option<MessageDelivery>, WalletError>;
+
+impl Open {
+    /// Whether somebody still waits for a message to `contact`.
+    fn awaits(&self, contact: &[u8; 32]) -> bool {
+        let mut awaited = self.awaited.iter();
+        awaited.any(|awaited| awaited.to == Some(*contact) && !awaited.tell.is_closed())
+    }
 }
 
 /// How a pass of swap requests went, once it ended. Loses its sender when the pass ends.
@@ -104,24 +221,27 @@ impl SwapRequests {
 
 impl Senders {
     /// The senders of a wallet, and the turns its worker takes for them.
-    pub(crate) fn new(
-        closing: watch::Receiver<bool>,
-        calls: Calls,
-    ) -> (Self, mpsc::UnboundedReceiver<Turn>) {
+    pub(crate) fn new(closing: watch::Receiver<bool>, calls: Calls) -> (Self, Turns) {
         let (turns, queue) = mpsc::unbounded_channel();
         let senders = Self {
             turns,
-            calls,
+            calls: calls.clone(),
             closing,
             open: Arc::default(),
         };
-        (senders, queue)
+        let turns = Turns {
+            queue,
+            waiting: VecDeque::new(),
+            calls,
+            open: senders.open.clone(),
+        };
+        (senders, turns)
     }
 
     /// Start a task for each contact whose servers are to be asked for something, and one for each
     /// payee's Dispatch that was asked, and end the waits for the messages that were tried. The
     /// worker does it after every use of `app`, before the caller has its answer.
-    pub(crate) fn start(&self, app: &mut Paykit) {
+    pub(crate) async fn start(&self, app: &mut Paykit) {
         for look_up in app.take_look_ups() {
             let senders = self.clone();
             // No flush waits for it.
@@ -147,12 +267,28 @@ impl Senders {
                 let _ = self.spawn(kind, async move { senders.ask(work, kind).await });
             }
         }
-        let mut open = self.open();
-        if !open.waits.is_empty() {
-            let left = app.messages_to_send();
-            open.waits
-                .retain(|(messages, _)| !messages.is_disjoint(&left));
+        for Awaited { msg_id, tell, .. } in self.end_waits(app) {
+            // Read here: a call of its own would wait behind whatever was queued meanwhile.
+            let delivery = app.message_delivery(&msg_id).await;
+            let delivery = delivery.map(|delivery| delivery.map(Into::into));
+            let _ = tell.send(delivery.map_err(Into::into));
         }
+    }
+
+    /// End the waits for the messages that were tried. Returns those whose outcome is to be told.
+    fn end_waits(&self, app: &Paykit) -> Vec<Awaited> {
+        let mut open = self.open();
+        if open.waits.is_empty() && open.awaited.is_empty() {
+            return Vec::new();
+        }
+        let left = app.messages_to_send();
+        open.waits
+            .retain(|(messages, _)| !messages.is_disjoint(&left));
+        let awaited = std::mem::take(&mut open.awaited);
+        let awaited = awaited.into_iter().filter(|one| !one.tell.is_closed());
+        let (still, tried) = awaited.partition(|one| left.contains(&one.msg_id));
+        open.awaited = still;
+        tried
     }
 
     /// Ask the servers of a contact for all that is due there. A step that fails leaves its
@@ -161,7 +297,11 @@ impl Senders {
         let mut answer = None;
         loop {
             let (senders, now) = (self.clone(), work.clone());
-            let step = self.turn(move |app| {
+            let step = (!work.looks_up()).then(|| Step {
+                contact: work.contact(),
+                takes_answer: answer.is_some(),
+            });
+            let step = self.turn_of(step, move |app| {
                 Box::pin(async move {
                     senders.open().starting.remove(&now);
                     Ok(app.peer_step(&now, answer).await?)
@@ -276,6 +416,22 @@ impl Senders {
         tried
     }
 
+    /// What tells where `msg_id` stands once its try has ended, or at once if none is due. For a
+    /// job of the worker, as [`Self::tried`]. Until then the turns of the sends to its recipient
+    /// go before the others ([`Turns`]).
+    pub(crate) async fn awaited(
+        &self,
+        app: &Paykit,
+        msg_id: String,
+    ) -> oneshot::Receiver<Delivered> {
+        // Where this can't be read the message only goes in its usual place.
+        let to = app.app().outbox_delivery(&msg_id).await.ok().flatten();
+        let to = to.map(|delivery| delivery.to);
+        let (tell, told) = oneshot::channel();
+        self.open().awaited.push(Awaited { msg_id, to, tell });
+        told
+    }
+
     /// Wait for `tried` ([`Self::tried`]), or fail with `Closed` once the wallet closes.
     pub(crate) async fn wait_for(&self, tried: oneshot::Receiver<()>) -> Result<(), WalletError> {
         let mut closing = self.closing.clone();
@@ -318,7 +474,7 @@ impl Senders {
     }
 
     fn open(&self) -> MutexGuard<'_, Open> {
-        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.open)
     }
 
     /// Run `call` on the wallet's worker, behind every call that waits there.
@@ -327,10 +483,19 @@ impl Senders {
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
-        let (turn, answered) = job(self.clone(), call, false);
-        self.turns
-            .send((turn, self.calls.add()))
-            .map_err(|_| WalletError::Closed)?;
+        self.turn_of(None, call).await
+    }
+
+    /// [`Self::turn`] for a `step` of the sends to a contact, which can go sooner ([`Turns`]).
+    async fn turn_of<T, F>(&self, step: Option<Step>, call: F) -> Result<T, WalletError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+    {
+        let (job, answered) = job(self.clone(), call, false);
+        let waiting = self.calls.add();
+        let turn = Turn { job, waiting, step };
+        self.turns.send(turn).map_err(|_| WalletError::Closed)?;
         answered.await.map_err(|_| WalletError::Closed)?
     }
 
@@ -373,6 +538,10 @@ impl Senders {
     }
 }
 
+fn lock(open: &Mutex<Open>) -> MutexGuard<'_, Open> {
+    open.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,5 +557,78 @@ mod tests {
         closing.send_replace(true);
         let ended = senders.wait_for(tried).await;
         assert!(matches!(ended, Err(WalletError::Closed)), "{ended:?}");
+    }
+
+    /// Queue a turn of the sends to `contact`, or another one.
+    fn queue(senders: &Senders, contact: Option<u8>, takes_answer: bool) {
+        let step = contact.map(|contact| Step {
+            contact: [contact; 32],
+            takes_answer,
+        });
+        let turn = Turn {
+            job: Box::new(|_| Box::pin(async {})),
+            waiting: senders.calls.add(),
+            step,
+        };
+        assert!(senders.turns.send(turn).is_ok());
+    }
+
+    /// Wait for a message to `contact` until what this returns is dropped.
+    fn wait_for_one_to(senders: &Senders, contact: u8) -> oneshot::Receiver<Delivered> {
+        let (tell, told) = oneshot::channel();
+        senders.open().awaited.push(Awaited {
+            msg_id: contact.to_string(),
+            to: Some([contact; 32]),
+            tell,
+        });
+        told
+    }
+
+    fn contact(turn: Option<Turn>) -> Option<u8> {
+        turn.map(|turn| turn.step.map_or(0, |step| step.contact[0]))
+    }
+
+    #[test]
+    fn test_senders_turns_of_awaited_sends_go_first() {
+        let closing = watch::Sender::new(false);
+        let (senders, mut turns) = Senders::new(closing.subscribe(), Calls::default());
+        assert_eq!(turns.count_short(), 0);
+        assert!(turns.next_short().is_none());
+        queue(&senders, None, false);
+        queue(&senders, Some(1), true);
+        // The first step to a contact may make a request: it goes before no call.
+        queue(&senders, Some(2), false);
+        queue(&senders, Some(3), true);
+        queue(&senders, Some(4), true);
+        let _second = wait_for_one_to(&senders, 2);
+        let _third = wait_for_one_to(&senders, 3);
+        let _fourth = wait_for_one_to(&senders, 4);
+        assert_eq!(turns.count_short(), 2);
+        assert_eq!(contact(turns.next_short()), Some(3));
+        // A payment that comes in between goes before the rest.
+        let payment = senders.calls.first.add();
+        assert!(turns.next_short().is_none());
+        drop(payment);
+        assert_eq!(contact(turns.next_short()), Some(4));
+        assert!(turns.next_short().is_none());
+        assert_eq!(turns.count(), 3);
+        // With no call left, the rest go in their order behind the awaited one.
+        let rest = [2, 0, 1].map(Some);
+        assert_eq!(rest.map(|_| contact(turns.next_waiting())), rest);
+        assert!(turns.next_waiting().is_none());
+    }
+
+    #[test]
+    fn test_senders_turn_goes_in_its_place_once_nobody_waits() {
+        let closing = watch::Sender::new(false);
+        let (senders, mut turns) = Senders::new(closing.subscribe(), Calls::default());
+        queue(&senders, Some(1), true);
+        queue(&senders, Some(2), true);
+        let told = wait_for_one_to(&senders, 2);
+        assert_eq!(turns.count_short(), 1);
+        drop(told);
+        assert_eq!(turns.count_short(), 0);
+        assert!(turns.next_short().is_none());
+        assert_eq!(contact(turns.next_waiting()), Some(1));
     }
 }

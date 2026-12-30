@@ -7,6 +7,7 @@
 use crate::error::{own_failure, SWAP_NOT_FUNDABLE, SWAP_QUOTE_USED, SWAP_RECORD_UNREADABLE};
 use crate::swap_payment::fundable;
 use crate::swap_requests::{deleted, may_lack};
+use crate::wallet::Command;
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::Paykit;
 use pubky_dispatch_client::app::{
@@ -1177,7 +1178,7 @@ impl NativeWallet {
     /// Commit `writes` to swap's local state; with `held`, only while that hash is held, so a
     /// take leaves no slot for a hash nothing holds.
     async fn swap_local(&self, hash: [u8; 32], writes: Vec<LocalWrite>) -> Result<(), WalletError> {
-        self.read_wallet(move |app| {
+        self.read_as(Command::Run, move |app| {
             Box::pin(async move {
                 app.app_mut().pending_duty_events().await?;
                 runs_swap(app)?;

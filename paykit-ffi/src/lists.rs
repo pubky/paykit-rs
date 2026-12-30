@@ -1,5 +1,6 @@
 //! Sharing and receiving Private Payment Lists (Paykit spec 8.4.1).
 
+use crate::wallet::Command;
 use crate::{fixed, NativeWallet, PaymentRefusal, WalletError};
 use paykit_lib::bodies::ListEndpoint as Offered;
 use paykit_lib::records::ListPublicationRecord as Publication;
@@ -426,6 +427,7 @@ impl NativeWallet {
                 ListsCall::is_done,
                 ListsCall::decided,
                 |app, call| Box::pin(app.lists_turn(call)),
+                Command::CanWait,
             )
             .await?;
         let mut made = made.into_iter();
@@ -547,8 +549,10 @@ impl NativeWallet {
 
 impl NativeWallet {
     async fn queue_list(&self, call: SdkCall) -> Result<(), WalletError> {
-        self.with_wallet(move |app| Box::pin(async move { Ok(app.queue_list(call).await?) }))
-            .await
+        self.with_wallet_behind_sends(move |app| {
+            Box::pin(async move { Ok(app.queue_list(call).await?) })
+        })
+        .await
     }
 }
 

@@ -7,6 +7,8 @@ use pubky_dispatch_client::transport::{FirstSend, Request, Response, Transport};
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::sync::watch;
 
+mod awaited;
+
 /// The requests a send makes of a contact's Dispatch, in that order.
 const ROUTES: [&str; 3] = ["peers", "directory", "inbox"];
 

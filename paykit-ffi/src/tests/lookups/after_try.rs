@@ -5,10 +5,10 @@ use super::*;
 use crate::tests::QUEUED;
 use pubky_dispatch_client::app::UNDELIVERABLE_QUICK_MS;
 
-const REQUEST: &str = "paykit.payment_request";
+pub(super) const REQUEST: &str = "paykit.payment_request";
 
 /// Assert that `call` waits, also once the wallet's worker has taken it.
-async fn waits<F: Future + Unpin>(wallet: &NativeWallet, call: &mut F) -> TestResult {
+pub(super) async fn waits<F: Future + Unpin>(wallet: &NativeWallet, call: &mut F) -> TestResult {
     assert!(!ended(call).await);
     // It had its turn once the next call has answered.
     soon(wallet.payments()).await?;
@@ -16,7 +16,7 @@ async fn waits<F: Future + Unpin>(wallet: &NativeWallet, call: &mut F) -> TestRe
     Ok(())
 }
 
-fn is_accepted(told: &Option<MessageDelivery>) -> bool {
+pub(super) fn is_accepted(told: &Option<MessageDelivery>) -> bool {
     matches!(told, Some(MessageDelivery::Accepted { .. }))
 }
 

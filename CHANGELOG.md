@@ -35,6 +35,15 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - A withdrawal sent again after a move to a service whose clock is behind is dated no earlier
   than the first one. The wallet couldn't read its lists any more in that case.
 
+### Messages
+
+- `messageDeliveryAfterTry` answers sooner in a wallet with other work: the message it waits
+  for goes on between two calls that save contacts or share lists, and before other messages.
+  With five contacts saved meanwhile, a first request to a new contact is told as accepted after
+  4 round trips instead of 9, and with a list shared with eight new contacts after 7 instead of
+  15. Payments and closing the wallet wait as before. Call `flush` after that answer, not before
+  it: it can put the answer off by a request.
+
 ### Stores and Dispatch
 
 - Dispatch is pinned to `f61479db53df42805841457998acb787606d90ca`, and

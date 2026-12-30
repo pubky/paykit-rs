@@ -16,7 +16,7 @@
 //! none of them: the wallet takes its other calls in between, and a payment waits for no relay.
 //! Only the first read that a restore owes is made whole in the first turn.
 
-use crate::{runtime, NativeWallet, WalletError};
+use crate::{runtime, wallet::Command, NativeWallet, WalletError};
 use pubky_dispatch_client::app::{
     self, HttpPushRelay, PushCall, PushRegistration, PushTurn, MAX_DEVICE_TOKEN_BYTES,
 };
@@ -143,7 +143,7 @@ impl NativeWallet {
         rotates_at: Option<String>,
     ) -> Result<PushTurn, WalletError> {
         let closing = self.closing.subscribe();
-        self.turn(move |app| {
+        self.turn(Command::Run, move |app| {
             Box::pin(async move {
                 if *closing.borrow() {
                     return Err(WalletError::Closed);
