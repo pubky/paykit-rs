@@ -136,6 +136,12 @@ impl ListReservation {
 }
 
 impl Paykit {
+    /// Whether the withdrawal `issue` is to be sent again by the last service time told.
+    pub(super) fn withdrawal_due_now(&self, issue: &ListReservation) -> bool {
+        self.service_time()
+            .is_some_and(|now| issue.withdrawal_due(now))
+    }
+
     /// What a version that repeats what this copy of the app offered or withdrew is built on:
     /// the record of the generation of `newest`, this copy's newest version, read now and still
     /// naming exactly it, with the condition that the batch applies only while it does. After a

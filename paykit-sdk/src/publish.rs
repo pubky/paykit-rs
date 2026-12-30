@@ -139,13 +139,6 @@ impl Listed {
     fn serves(&self, generation: u64, now: u64) -> bool {
         self.generation == generation && self.age_ms(now) < crate::receive::LISTS_REFRESH_MS
     }
-
-    /// The service time at device time `now`, with `told` as the last one the service told. A turn
-    /// that goes by the listing can ask nothing before it signs, so that one can be as old as the
-    /// listing: the time since the listing counts instead then, never both.
-    fn service_time(&self, told: u64, now: u64) -> u64 {
-        told.max(self.told.saturating_add(self.age_ms(now)))
-    }
 }
 
 impl ListRun {
@@ -1725,6 +1718,8 @@ impl Paykit {
     /// ever left it (Paykit spec 8.4, "Withdrawing a list").
     /// If the client confirms first non-delivery, later receives can reserve a replacement
     /// after an hour, then hourly for the first day and daily while an earlier offer may be paid.
+    /// Where a call for many lists went by a listing ([`Paykit::lists_turn`]), one can go up to ten
+    /// minutes late, and the hourly ones can end up to ten minutes before the day is over.
     /// Choosing the counterparty again ends this withdrawal.
     ///
     /// # Errors
@@ -2203,11 +2198,7 @@ impl Paykit {
                         .await?;
                 }
                 if revision.is_none() {
-                    if accepted.is_some()
-                        || !self
-                            .service_time()
-                            .is_some_and(|now| prior.withdrawal_due(now))
-                    {
+                    if accepted.is_some() || !self.withdrawal_due_now(prior) {
                         return Ok(Prepared::Visited(Visit::Nothing));
                     }
                     reason = IssueFor::RetryWithdrawal;
@@ -2332,6 +2323,11 @@ impl Paykit {
                 return Ok(Prepared::Visited(Visit::Asked));
             }
             if let Some(prior) = prior.filter(|_| reason == IssueFor::RetryWithdrawal) {
+                // The read of its counter told a later time, by which it isn't due: it stays as it
+                // is, and each later receive looks at it again.
+                if !self.withdrawal_due_now(&prior) {
+                    return Ok(Prepared::Visited(Visit::Asked));
+                }
                 self.retire_obsolete_withdrawal(&prior).await?;
             }
             return Err(counter_unavailable().into());
@@ -2715,12 +2711,21 @@ impl Paykit {
         else {
             return Ok(None);
         };
+        // The retry was found due by the last time told before the read of its counter. By the one
+        // this read told, the day of hourly tries can be over (Paykit spec 8.4).
+        if reason == IssueFor::RetryWithdrawal
+            && previous.is_none_or(|prior| !self.withdrawal_due_now(prior))
+        {
+            return Ok(None);
+        }
         let now = self.service_time().ok_or_else(counter_unavailable)?;
-        // When this version is made. The service may have told no time since the listing that
-        // decided the counter, so the time since then counts. What waits an hour counts from here:
-        // a withdrawal's next try and the first repeat after a restore (Paykit spec 8.4).
-        let device = self.now();
-        let made = listed.map_or(now, |listed| listed.service_time(now, device));
+        // A listing that decided the counter leaves open when this version is made: between the
+        // last time told, `now`, and the end of the listing's ten minutes. A withdrawal's first day
+        // counts from the earlier end, so it is never over too late. What waits an hour counts from
+        // the later one, so it never goes too early (Paykit spec 8.4).
+        let latest = listed.map_or(now, |listed| {
+            now.max(listed.told.saturating_add(crate::receive::LISTS_REFRESH_MS))
+        });
         let accepted = previous.and_then(|r| choice.answers.first(r));
         // The app's newest version, which `publication_base` read, by generation and counter.
         let mut sent = match (reason, previous) {
@@ -2759,10 +2764,10 @@ impl Paykit {
             return read;
         }
         if choice.await_repeat_time {
-            // A repeat after the backup advances no permanent counter. The time this version is
-            // made supplies the upper bound on the missing hour independently of fresh issues. It
+            // A repeat after the backup advances no permanent counter. This covering read or
+            // listing supplies the upper bound on the missing hour independently of fresh issues. It
             // is kept before the version is recorded: the app can stop then and start hours later.
-            choice.answers.bound_repeat(made);
+            choice.answers.bound_repeat(latest);
             self.local_put(&key::list_recipient(&recipient), choice)
                 .await?;
         }
@@ -2831,9 +2836,9 @@ impl Paykit {
                             IssueFor::RetryWithdrawal | IssueFor::Confirmed | IssueFor::Unsent(_)
                         )
                     })
-                    .map_or(made, |w| w.first);
+                    .map_or(now, |w| w.first);
                 // The clock of the service the account moved to can be behind the last one's.
-                let issued = made.max(first);
+                let issued = latest.max(first);
                 Withdrawal { first, issued }
             }),
             recipient,
@@ -2949,27 +2954,6 @@ mod tests {
             since: web_time::Instant::now() - std::time::Duration::from_millis(passed),
             earlier: true,
         }
-    }
-
-    #[test]
-    fn test_listed_service_time_goes_on_when_the_device_clock_is_set_back() {
-        // The device clock was set back 30 of the 45 seconds that passed.
-        let time = listed(45_000).service_time(5_000_000, 1_015_000);
-        assert!((5_045_000..5_055_000).contains(&time), "{time}");
-        // It is behind the time of the listing.
-        let time = listed(45_000).service_time(5_000_000, 400_000);
-        assert!((5_045_000..5_055_000).contains(&time), "{time}");
-        // The monotonic clock stood still for nine minutes.
-        assert_eq!(listed(0).service_time(5_000_000, 1_540_000), 5_540_000);
-    }
-
-    #[test]
-    fn test_listed_service_time_counts_a_time_told_since_once() {
-        // Nine minutes after the listing, the service told its time just now, or a minute ago.
-        assert_eq!(listed(0).service_time(5_540_000, 1_540_000), 5_540_000);
-        assert_eq!(listed(0).service_time(5_480_000, 1_540_000), 5_540_000);
-        // Its time went on faster than the device's.
-        assert_eq!(listed(0).service_time(5_600_000, 1_540_000), 5_600_000);
     }
 
     #[test]
