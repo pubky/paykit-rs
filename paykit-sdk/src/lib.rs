@@ -347,6 +347,7 @@ mod tests {
                     proof: Some(ShownProof::new(proof())),
                     manual_only: false,
                     periods: Vec::new(),
+                    payment_open: false,
                 }
             ),
             format!(

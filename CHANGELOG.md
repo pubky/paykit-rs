@@ -12,6 +12,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - A call made at the very moment the wallet closes always answers `Closed`. In rare
   cases it never returned.
 
+### Payments
+
+- A request its payee cancelled while a payment of it was still open shows
+  `RequestStatus::Cancelled` as soon as the wallet has read the cancellation. It could
+  show `BeingPaidHere` until the cancellation was in the request's record.
+
 ## [0.2.0-rc17] - 2026-12-30
 
 Seventeenth published build of Paykit v0.2, for integration work. It is not the launch build.
