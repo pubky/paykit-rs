@@ -1750,7 +1750,10 @@ impl Paykit {
             let beside = reads == Reads::Writing
                 && !options.quote_only
                 && !left_by_request
-                && !stopped_by_user;
+                && !stopped_by_user
+                // Held after a restore until the user confirms it, which is refused where the hold
+                // is passed (Paykit spec 7.2, "What a restore loses").
+                && !(automatic && self.held(&record_key, &record).await?);
             let shown = if beside {
                 let at = period_target.record_target();
                 let (read, claim) = Box::pin(self.record_beside_claim(&at, &obligation)).await?;

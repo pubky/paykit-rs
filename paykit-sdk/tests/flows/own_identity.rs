@@ -477,6 +477,34 @@ async fn test_own_identity_not_read_for_a_period_its_request_leaves_to_the_user(
     }
 }
 
+#[tokio::test]
+async fn test_own_identity_not_read_for_an_automatic_payment_held_after_a_restore() {
+    // The hold lasts until alice confirms it, so each automatic try reads the period's record
+    // alone: that decides first, as her phone may have paid the period since.
+    for paid in [false, true] {
+        let w = World::new();
+        let mut phone = w.wallet("phone").await;
+        let (mut wallet, request) = held_after_restore(&w).await;
+        if paid {
+            phone.receive(None).await.unwrap();
+            pay(&mut phone, &request, true).await.unwrap();
+        }
+        homeserver_silent(&w);
+        let (from, before) = (w.router.log().len(), spent(&w));
+        let refused = by_policy(&mut wallet, &request, january()).await;
+        let refused = refused.unwrap_err();
+        let told = match refused.refusal() {
+            Some(Refusal::AlreadyPaid) => paid,
+            Some(Refusal::HeldAfterRestore { .. }) => !paid,
+            _ => false,
+        };
+        assert!(told, "paid {paid}: {refused:?}");
+        assert_eq!(asked(&w, from, "/records/"), 1, "paid {paid}");
+        // No claim, no wait for the Homeserver.
+        assert_eq!(spent(&w), before, "paid {paid}");
+    }
+}
+
 /// What alice's Homeserver answers for her `identity.json` once bob's was read.
 enum Then {
     /// The copy her wallet holds.
