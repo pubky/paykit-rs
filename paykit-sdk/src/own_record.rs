@@ -1567,6 +1567,8 @@ mod gate_tests {
             ".refresh_own_identity(",
             ".read_claim_and_identity(",
             ".claim_and_own_identity(",
+            ".read_record_claim_and_identity(",
+            ".record_claim_and_own_identity(",
             ".list_collection(",
             ".list_collections(",
             ".flush_message(",
@@ -1594,9 +1596,9 @@ mod gate_tests {
         let expected = std::collections::BTreeMap::from([
             ("hold.rs".to_owned(), 1),
             ("paykit.rs".to_owned(), 2),
-            ("pay.rs".to_owned(), 2),
+            ("pay.rs".to_owned(), 3),
             ("publish.rs".to_owned(), 2),
-            ("reports.rs".to_owned(), 3),
+            ("reports.rs".to_owned(), 4),
             ("sends.rs".to_owned(), 5),
         ]);
         assert_eq!(counts, expected);

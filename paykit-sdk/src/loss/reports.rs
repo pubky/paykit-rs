@@ -5,7 +5,7 @@ use paykit_lib::{
     scopes::{certificate_in_force_at_write, verify_certificate, RECOVERY},
 };
 use pubky_dispatch_client::app::{
-    AppError, ClaimRead, IdentityRefresh, RecordApplication, RecordTarget,
+    AppError, ClaimRead, IdentityRefresh, RecordApplication, RecordRead, RecordTarget,
 };
 use pubky_dispatch_core::{enc::lp, records::IdentityDoc, shared::ApplicationRef};
 
@@ -49,6 +49,12 @@ pub struct RecoveryReport {
     pub dispositions: [u8; 32],
 }
 
+/// What a read of the own `identity.json` beside a claim came to.
+pub(crate) type OwnIdentityRead = std::result::Result<IdentityRefresh, AppError>;
+
+/// A claim read, and the own `identity.json` beside it.
+pub(crate) type ClaimAndIdentity = (Option<ClaimRead>, OwnIdentityRead);
+
 impl RecoveryReport {
     /// Whether the disclosed inputs reproduce the three commitments this original signed.
     /// The caller checks the authority and meaning of the evidence for the item it concerns.
@@ -71,8 +77,8 @@ impl RecoveryReport {
 
 impl Paykit {
     /// Read the own `identity.json` again (`App::refresh_identity`), with
-    /// [`Paykit::claim_and_own_identity`] the one way this app does outside the client's reads
-    /// ([`Paykit::note_own_identity`]).
+    /// [`Paykit::claim_and_own_identity`] and [`Paykit::record_claim_and_own_identity`] the one
+    /// way this app does outside the client's reads ([`Paykit::note_own_identity`]).
     pub(crate) async fn refresh_own_identity(
         &mut self,
     ) -> std::result::Result<IdentityRefresh, AppError> {
@@ -92,11 +98,37 @@ impl Paykit {
     pub(crate) async fn claim_and_own_identity(
         &mut self,
         claim_key: &[u8; 32],
-    ) -> Result<(
-        Option<ClaimRead>,
-        std::result::Result<IdentityRefresh, AppError>,
-    )> {
+    ) -> Result<ClaimAndIdentity> {
         let read = self.app.read_claim_and_identity(claim_key).await;
+        self.note_claim_and_own_identity(claim_key, read).await
+    }
+
+    /// [`Paykit::claim_and_own_identity`] with the record at `target` read at the same time
+    /// (`App::read_record_claim_and_identity`): the first result, which the caller judges before
+    /// the other.
+    ///
+    /// # Errors
+    ///
+    /// What refuses the reads before they are made.
+    pub(crate) async fn record_claim_and_own_identity(
+        &mut self,
+        target: &RecordTarget,
+        claim_key: &[u8; 32],
+    ) -> Result<(Result<RecordRead>, Result<ClaimAndIdentity>)> {
+        let read = self
+            .app
+            .read_record_claim_and_identity(target, claim_key)
+            .await;
+        let (record, read) = read?;
+        let read = self.note_claim_and_own_identity(claim_key, read).await;
+        Ok((record.map_err(Into::into), read))
+    }
+
+    async fn note_claim_and_own_identity(
+        &mut self,
+        claim_key: &[u8; 32],
+        read: std::result::Result<ClaimAndIdentity, AppError>,
+    ) -> Result<ClaimAndIdentity> {
         self.note_own_identity();
         // Without a claim, a store failure can be that of the claim: it holds no edit of the own
         // record.

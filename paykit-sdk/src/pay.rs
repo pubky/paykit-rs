@@ -56,7 +56,8 @@ use pubky_dispatch_client::app::{
     claim_conflict, AppError, ClaimAttempt, ClaimEvidence, ClaimLookup, ClaimOp, ClaimRead,
     Delivery, DispatchAnswer, DispatchCopy, IdentityRefresh, Initiator, KeptBatch, KeptBatchDrop,
     KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch, PeerIdentity, RecordContent,
-    RecordRead, Refusal as ClientRefusal, SignedMessage, UserConfirmed, REVALIDATION_MS,
+    RecordRead, RecordTarget, Refusal as ClientRefusal, SignedMessage, UserConfirmed,
+    REVALIDATION_MS,
 };
 use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::chain::TransitionProof;
@@ -78,6 +79,7 @@ use crate::journal::{
     AttemptFacts, Destination, JournalEntry, KeptAmount, KeptPrice, PaymentView, Stage,
     TransferBound,
 };
+use crate::loss::OwnIdentityRead;
 use crate::notices::NoticeKind;
 use crate::paykit::Paykit;
 use crate::rail::{
@@ -1102,6 +1104,27 @@ pub(crate) struct EarlierAttempts {
     entries: Vec<JournalEntry>,
     /// Those of them a restore left unresolved, in order.
     restored: Vec<AttemptId>,
+}
+
+/// An obligation's claim as a payment reads it, for [`Paykit::payable_claim`] to judge.
+pub(crate) struct ClaimForPayment {
+    /// The mark that it was SETTLED, held before the read.
+    settled: Option<crate::state::SettledObligation>,
+    /// The claim, and what the read of the own `identity.json` beside it came to, `None` where
+    /// that wasn't asked for.
+    read: Result<(Option<ClaimRead>, Option<OwnIdentityRead>)>,
+}
+
+impl ClaimForPayment {
+    /// An alarm the reads raised: it stopped the app, so no refusal is told instead of it
+    /// (Dispatch spec 10.1). Any other failure is told where the claim is judged.
+    pub(crate) fn unless_alarm(self) -> Result<Self> {
+        match self.read {
+            Err(alarm @ PaykitError::Client(AppError::Alarm(_))) => Err(alarm),
+            Ok((_, Some(Err(alarm @ AppError::Alarm(_))))) => Err(alarm.into()),
+            read => Ok(Self { read, ..self }),
+        }
+    }
 }
 
 /// Whether checking a payment's doubt asks the payment method about earlier attempts
@@ -3470,6 +3493,7 @@ impl Paykit {
         options: &PayOptions,
         by: Initiator,
         reads: Reads,
+        asked: Option<ClaimForPayment>,
     ) -> Result<(Option<ClaimView>, Vec<AttemptId>)> {
         if reads == Reads::Writing {
             return self
@@ -3483,6 +3507,7 @@ impl Paykit {
                     earlier,
                     options,
                     by,
+                    asked,
                 )
                 .await;
         }
@@ -3667,6 +3692,7 @@ impl Paykit {
                 &options,
                 by,
                 reads,
+                None,
             )
             .await?;
         let step = claim.as_ref().map_or(0, |view| view.step);
@@ -5618,8 +5644,8 @@ impl Paykit {
 
     /// The claim `claim_key` read now, with its SETTLED mark kept where the answer shows it
     /// SETTLED ([`Paykit::keep_settled_mark`]). Paykit reads an obligation's claim only here, in
-    /// [`Paykit::read_claims`] and in [`Paykit::claim_and_own_identity`], so none it saw SETTLED
-    /// goes without its mark.
+    /// [`Paykit::read_claims`], in [`Paykit::claim_and_own_identity`] and in
+    /// [`Paykit::record_claim_and_own_identity`], so none it saw SETTLED goes without its mark.
     pub(crate) async fn read_claim(&mut self, claim_key: &[u8; 32]) -> Result<Option<ClaimRead>> {
         let read = self.app.read_claim(claim_key).await?;
         if let Some(read) = &read {
@@ -5679,6 +5705,38 @@ impl Paykit {
         state::local_put(&slot, &mark)
     }
 
+    /// The mark that `obligation`'s claim was SETTLED, for the read of the claim that follows. It
+    /// is kept from the client's evidence before that read, so a recreated FREE claim at step >= a
+    /// kept proofless SETTLED tombstone view cannot overwrite that before it is checked (Paykit
+    /// spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8).
+    async fn settled_before_read(
+        &mut self,
+        obligation: &[u8; 32],
+    ) -> Result<Option<crate::state::SettledObligation>> {
+        self.keep_settled_mark(obligation, None).await?;
+        self.local_get(&key::settled_obligation(obligation)).await
+    }
+
+    /// The record at `target` read now, for what decides before the claim, and beside it the claim
+    /// of `obligation` with the own `identity.json` for [`Paykit::payable_claim`] (Paykit spec 14).
+    /// The caller judges the record first, whatever the claim's read came to.
+    ///
+    /// # Errors
+    ///
+    /// What refuses the reads before they are made.
+    pub(crate) async fn record_beside_claim(
+        &mut self,
+        target: &RecordTarget,
+        obligation: &[u8; 32],
+    ) -> Result<(Result<RecordRead>, ClaimForPayment)> {
+        let settled = self.settled_before_read(obligation).await?;
+        let (record, read) = self
+            .record_claim_and_own_identity(target, obligation)
+            .await?;
+        let read = read.map(|(claim, refreshed)| (claim, Some(refreshed)));
+        Ok((record, ClaimForPayment { settled, read }))
+    }
+
     /// The claim to attempt at, after its checks (Paykit spec 7.1, 7.2, 7.3): a
     /// SETTLED claim is paid, including kept SETTLED claim evidence when the service shows
     /// FREE or no claim (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8),
@@ -5698,7 +5756,9 @@ impl Paykit {
     /// in doubt, is told so whatever the Homeserver answers. Then a copy not confirmed in the
     /// last 60 s, or one that shows this app removed, refuses the payment here, and the call
     /// asks for it no second time. A quote ([`PayOptions::quote_only`]) opens no attempt and
-    /// reads the claim alone.
+    /// reads the claim alone. Nothing is asked for a claim already read, `asked`
+    /// ([`Paykit::record_beside_claim`]), a read of it that failed being told here; only its
+    /// `identity.json` is read again, where the confirmation is 60 s old by now.
     ///
     /// With the claim, the earlier attempts of the doubt found here that the user confirmed,
     /// for the attempt opened over it ([`JournalEntry::staged_doubt_confirmed`]): none where
@@ -5715,22 +5775,26 @@ impl Paykit {
         earlier: EarlierAttempts,
         options: &PayOptions,
         by: Initiator,
+        asked: Option<ClaimForPayment>,
     ) -> Result<(Option<ClaimView>, Vec<AttemptId>)> {
         const SETTLED_CLAIM_ROLLBACK: &str =
             "Paykit spec 7.2: claim shown FREE or missing within the retention of its SETTLED mark";
-        // The mark is kept from the client's evidence before the read, so a recreated FREE claim
-        // at step >= a kept proofless SETTLED tombstone view cannot overwrite that before it is
-        // checked (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8).
-        self.keep_settled_mark(obligation, None).await?;
-        let settled = self
-            .local_get::<crate::state::SettledObligation>(&key::settled_obligation(obligation))
-            .await?;
-        let (read, own_identity) = if options.quote_only {
-            (self.read_claim(obligation).await?, None)
-        } else {
-            let (read, refreshed) = self.claim_and_own_identity(obligation).await?;
-            (read, Some(refreshed))
+        let read_ahead = asked.is_some();
+        let ClaimForPayment { settled, read } = match asked {
+            Some(asked) => asked,
+            None => {
+                let settled = self.settled_before_read(obligation).await?;
+                let read = if options.quote_only {
+                    (self.read_claim(obligation).await?, None)
+                } else {
+                    let (read, refreshed) = self.claim_and_own_identity(obligation).await?;
+                    (read, Some(refreshed))
+                };
+                let read = Ok(read);
+                ClaimForPayment { settled, read }
+            }
         };
+        let (read, own_identity) = read?;
         let view = read.map(|read| read.view);
         if view
             .as_ref()
@@ -5778,7 +5842,10 @@ impl Paykit {
             )
             .await?;
         if let Some(refreshed) = own_identity {
-            own_identity_confirms(refreshed)??;
+            if own_identity_confirms(refreshed)?? && read_ahead {
+                // What was judged since may have outlasted the 60 s: only then it is read again.
+                self.own_identity_confirmed(false).await??;
+            }
             self.own_identity_confirmed_lately()?;
             // The copy just read may show this app removed: nothing more is asked for a payment
             // it can't make.

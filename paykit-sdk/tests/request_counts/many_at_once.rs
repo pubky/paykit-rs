@@ -10,7 +10,10 @@ use std::collections::BTreeMap;
 use std::future::Future;
 
 use futures_util::future::join_all;
-use paykit_sdk::{AppScopes, ListCall, ListsCall, MessageDelivery, Paykit, PeersCall};
+use paykit_sdk::{
+    AppScopes, ListCall, ListsCall, MessageDelivery, Paykit, PeerWork, PeersCall, StepAnswer,
+    StepAsk,
+};
 use pubky_dispatch_client::app::PEERS_ASKED_AT_ONCE;
 
 use crate::calls::{ActionSpan, Call, CallKind, Callee, StoreMethod};
@@ -34,6 +37,9 @@ const MANY: Action = Action {
     window: false,
     store_bytes_vary: true,
 };
+
+/// What contacts' servers answered, each with the work it was asked for.
+pub type Answered = Vec<(PeerWork, StepAnswer)>;
 
 /// What a step cost.
 #[derive(Debug)]
@@ -128,24 +134,41 @@ async fn queue(wallet: &mut Paykit, calls: Vec<ListCall>) -> TestResult<Vec<Stri
 /// Send what is queued, all contacts beside each other, as the bindings do.
 async fn send(wallet: &mut Paykit) -> TestResult {
     wallet.flush().await?;
-    let mut answered = Vec::new();
+    send_on(wallet, Vec::new()).await
+}
+
+/// Take what contacts' servers `answered` and go on until nothing is left to send.
+pub async fn send_on(wallet: &mut Paykit, mut answered: Answered) -> TestResult {
     loop {
-        let mut asks = Vec::new();
-        for (work, answer) in std::mem::take(&mut answered) {
-            let ask = Box::pin(wallet.peer_step(&work, Some(answer))).await?;
-            asks.extend(ask.map(|ask| (work, ask)));
-        }
-        for work in wallet.work_due() {
-            let ask = Box::pin(wallet.peer_step(&work, None)).await?;
-            asks.extend(ask.map(|ask| (work, ask)));
-        }
+        let asks = asks_due(wallet, answered).await?;
         if asks.is_empty() {
-            break;
+            return Ok(());
         }
-        let asks = asks.into_iter();
-        answered = join_all(asks.map(|(work, ask)| async move { (work, ask.ask().await) })).await;
+        answered = answers(asks).await;
     }
-    Ok(())
+}
+
+/// What to ask contacts' servers next, once they `answered` what was asked before.
+pub async fn asks_due(
+    wallet: &mut Paykit,
+    answered: Answered,
+) -> TestResult<Vec<(PeerWork, StepAsk)>> {
+    let mut asks = Vec::new();
+    for (work, answer) in answered {
+        let ask = Box::pin(wallet.peer_step(&work, Some(answer))).await?;
+        asks.extend(ask.map(|ask| (work, ask)));
+    }
+    for work in wallet.work_due() {
+        let ask = Box::pin(wallet.peer_step(&work, None)).await?;
+        asks.extend(ask.map(|ask| (work, ask)));
+    }
+    Ok(asks)
+}
+
+/// Ask all of `asks` at the same time, which needs no wallet.
+pub async fn answers(asks: Vec<(PeerWork, StepAsk)>) -> Answered {
+    let asks = asks.into_iter();
+    join_all(asks.map(|(work, ask)| async move { (work, ask.ask().await) })).await
 }
 
 /// Each of `messages` was accepted.

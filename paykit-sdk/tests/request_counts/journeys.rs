@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use futures_util::future::join;
 use paykit_lib::allowances::AllowanceTerms;
 use paykit_lib::bodies::{ListEndpoint, RequestDestination};
 use paykit_lib::history::MOVED_AFTER_MS;
@@ -18,7 +19,7 @@ use paykit_lib::identifiers::{PaymentEndpointIdentifier, PaymentEndpointPayload}
 use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_lib::{Asset, Decimal, PaymentAmount, PaymentReference};
 use paykit_sdk::{
-    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaymentMode, ReceiptsOf,
+    AppScopes, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitConfig, PaymentMode, ReceiptsOf,
     ReconcileFinish, RequestDraft, RequestRef, UnrequestedPayment,
 };
 use pubky_dispatch_client::app::{AppConfig, UserConfirmed};
@@ -29,6 +30,7 @@ use crate::cache_states::warm_up;
 use crate::calls::{Call, CallKind, Callee};
 use crate::decorators::path_identity;
 use crate::lab::{admit_each_other, on_both_backends, Lab, Parties};
+use crate::many_at_once::{answers, asks_due, send_on};
 use crate::report::Action;
 use crate::scenarios::{invoice, paid, read_all, receive_after_load, request_received};
 use crate::targets::{cost_at, Upto};
@@ -138,7 +140,7 @@ const ACCEPT_SUBSCRIPTION: Action = Action {
 };
 const APPROVE_AND_PAY_FIRST_PERIOD: Action = Action {
     name: "approve_and_pay_first_period",
-    what: "one approval of the user accepts an hourly subscription and pays its first Billing Period, as preview_subscription_destination, accept_subscription and then Paykit::pay_period naming the destination shown, one right after the other; clock: at the period's start, right after the wallet received the request",
+    what: "one approval of the user accepts an hourly subscription and pays its first Billing Period, as preview_subscription_destination, accept_subscription and then Paykit::pay_period naming the destination shown, one right after the other; as from the bindings, no call waits for its messages: the acceptance goes to the seller beside the payment, and the proof after it; clock: at the period's start, right after the wallet received the request",
     window: false,
     store_bytes_vary: true,
 };
@@ -975,11 +977,12 @@ async fn approval_steps(lab: &Lab) -> TestResult {
 }
 
 /// The user previews, accepts and pays the first Billing Period of a new subscription with one
-/// approval: the three calls, counted as one action.
+/// approval: the three calls, counted as one action, their messages sent beside them.
 async fn approval(lab: &Lab) -> TestResult {
     let mut checkout = Box::pin(lab.checkout(true)).await?;
     let (wallet, shop) = (&mut checkout.wallet, &mut checkout.shop);
     let (request, first) = Box::pin(subscription_received(lab, wallet, shop)).await?;
+    wallet.send_apart(true);
     Box::pin(lab.measure(&APPROVE_AND_PAY_FIRST_PERIOD, async {
         let shown =
             Box::pin(wallet.period_destination_preview(&request, &first, PayOptions::default()))
@@ -991,13 +994,25 @@ async fn approval(lab: &Lab) -> TestResult {
             .with_endpoint(shown.endpoint_id.clone())
             .with_expected_payload_hash(shown.payload_hash)
             .with_expected_amount(shown.amount.clone());
-        let outcome = Box::pin(wallet.pay_period(&request, &first, options))
-            .await
-            .outcome?;
+        let acceptance = asks_due(wallet, Vec::new()).await?;
+        assert_eq!(acceptance.len(), 1);
+        let payment = Box::pin(wallet.pay_period(&request, &first, options));
+        let (paid, answered) = join(payment, answers(acceptance)).await;
+        let outcome = paid.outcome?;
         assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
-        Ok(())
+        send_on(wallet, answered).await
     }))
-    .await
+    .await?;
+    // Both messages arrived, whichever call they were noted by.
+    Box::pin(shop.receive(None)).await?;
+    let sales = Box::pin(shop.payee_activity()).await?;
+    let sale = sales
+        .iter()
+        .find(|sale| sale.request_hash == Some(request.request_hash))
+        .ok_or("the shop has no record of the subscription")?;
+    assert_eq!(sale.status, PayeeStatus::Accepted, "{sale:?}");
+    assert!(sale.periods.iter().all(|period| period.paid) && sale.periods.len() == 1);
+    Ok(())
 }
 
 /// The wallet pays `period` of the subscription `request`, as its user taps Pay.

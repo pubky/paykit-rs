@@ -46,9 +46,9 @@ use crate::heap::on_heap;
 use crate::history::{note_decides, read_deleted, request_decides, Absent};
 use crate::journal::{JournalEntry, KeptAmount, KeptPeriod, Stage};
 use crate::pay::{
-    request_ended, BlockedPayment, Chosen, CommitOutcome, ExecutionMode, ExecutorAuthorizer,
-    ExecutorContext, ExecutorDecision, Found, Named, PayOptions, PayResult, Plan, Planned, Pricing,
-    Reads, StagedAttempt, StagedCommit,
+    request_ended, BlockedPayment, Chosen, ClaimForPayment, CommitOutcome, ExecutionMode,
+    ExecutorAuthorizer, ExecutorContext, ExecutorDecision, Found, Named, PayOptions, PayResult,
+    Plan, Planned, Pricing, Reads, StagedAttempt, StagedCommit,
 };
 use crate::paykit::Paykit;
 use crate::rail::ShownProof;
@@ -1728,25 +1728,40 @@ impl Paykit {
             ))
             .await?;
         }
+        let funding_id = record
+            .allowance_for(period.start_secs())
+            .filter(|_| payer == PeriodPayer::Executor)
+            .cloned();
+        // Refused by the request's record alone, unless the period's shows it paid.
+        let left_by_request = automatic
+            && (payer == PeriodPayer::Executor && funding_id.is_none()
+                || automatic_period_held(&record, &period, funding_id.as_ref()));
         // A record not held is read only now, so that a turn that stops for the payee leaves
-        // that read to the next one.
+        // that read to the next one. The claim and the own `identity.json` are read at the same
+        // time (Paykit spec 14) and judged where a payment that holds the record reads them, but
+        // for an alarm. They aren't asked for a payment refused already unless the record shows
+        // the period paid, nor for a quote.
+        let mut claim_asked = None;
         if held_period.is_none() {
-            held_period = self.period_payment_base(&period_target, reads).await?;
+            let beside = reads == Reads::Writing && !options.quote_only && !left_by_request;
+            held_period = if beside {
+                let at = period_target.record_target();
+                let (read, claim) = Box::pin(self.record_beside_claim(&at, &obligation)).await?;
+                claim_asked = Some(claim);
+                shown_now(self.activity_shown(&period_target, read?)?)?
+            } else {
+                self.period_payment_base(&period_target, reads).await?
+            };
             if held_period.as_ref().is_some_and(ActivityRecord::shows_paid) {
                 return Err(Refusal::AlreadyPaid.into());
             }
+            claim_asked = claim_asked.map(ClaimForPayment::unless_alarm).transpose()?;
         }
-        let funding_id = if payer == PeriodPayer::Executor {
-            let id = record.allowance_for(period.start_secs());
-            Some(id.ok_or(Refusal::ManualOnly)?.clone())
-        } else {
-            None
-        };
-        if automatic
-            && (automatic_period_held(&record, &period, funding_id.as_ref())
-                || held_period
+        if left_by_request
+            || automatic
+                && held_period
                     .as_ref()
-                    .is_some_and(|held| automatic_period_held(held, &period, funding_id.as_ref())))
+                    .is_some_and(|held| automatic_period_held(held, &period, funding_id.as_ref()))
         {
             return Err(Refusal::ManualOnly.into());
         }
@@ -1884,6 +1899,7 @@ impl Paykit {
                 &options,
                 by,
                 reads,
+                claim_asked,
             )
             .await?;
         let step = claim.as_ref().map_or(0, |c| c.step);
