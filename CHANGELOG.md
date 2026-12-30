@@ -20,6 +20,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   a call that waits goes before the rest of that look.
 - `queueLists` keeps the answer of each list decided before the wallet closed or the call was cut
   off, whether that list was queued or refused. Only the others have the error `Closed`.
+- A call that takes back eight lists makes about 290 store calls, instead of 550 with 10 contacts
+  that have a list and 1200 with 60.
 
 ## [0.2.0-rc17] - 2026-12-30
 

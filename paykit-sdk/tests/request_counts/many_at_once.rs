@@ -332,6 +332,10 @@ async fn calls_of_eight(lab: &Lab) -> TestResult {
         assert_eq!(of_call(cost), of_call(&few[0]), "{cost:?}");
         // The counters were listed when the lists were shared, so only the batch is sent.
         assert_eq!((cost.own, cost.scans("ocert/")), (1, 8), "{cost:?}");
+        // The publications kept for a contact are looked through once, and the batches that wait
+        // for an answer not once for each list.
+        assert_eq!(cost.scans("p/paykit/lp/"), 8, "{cost:?}");
+        assert!(cost.scans("opq/") < 8, "{cost:?}");
     }
     // The feed shows the app its own writes, and the client looks for the certificate of each.
     // Nothing else is looked through for each list, and what arrived is noted in one commit.

@@ -150,14 +150,24 @@ struct SignedVersion {
     applied: Vec<LocalWrite>,
 }
 
+/// What [`Paykit::resolve_publications`] leaves of a counterparty's earlier publications.
+#[derive(Default)]
+struct Unqueued {
+    /// The app's newest version, when its message was never queued.
+    newest: Option<ListVersion>,
+    /// The publications that stay kept until a further version is reserved.
+    originals: Vec<PublicationKey>,
+}
+
 /// The version a counterparty is to get next, and what it follows.
 struct NextVersion {
     recipient: ListRecipient,
     /// `recipient` holds the arrival of the version before, not stored yet. It has to be stored
     /// before this version is reserved: from then on only this one is looked at.
     unstored: bool,
-    /// The version whose place it takes.
-    prior: Option<ListReservation>,
+    /// The version whose place it takes, unless that was taken back before, as a withdrawal takes
+    /// back each one still queued.
+    replaced: Option<ListReservation>,
     signed: SignedVersion,
 }
 
@@ -2108,7 +2118,7 @@ impl Paykit {
         // Whether `recipient` holds an arrival that isn't stored yet ([`NextVersion`]).
         let mut unstored = false;
         // What isn't signed yet goes whatever version is the newest.
-        let unsent = unqueued.filter(|_| same_list);
+        let unsent = unqueued.newest.filter(|_| same_list);
         let mut reason = unsent.map_or(IssueFor::Change, IssueFor::Unsent);
         if let Some(prior) = prior.as_ref().filter(|_| unsent.is_none()) {
             // A raw receive can settle the conditional publication before Paykit resumes. One
@@ -2226,10 +2236,11 @@ impl Paykit {
             Some(_) => recipient.endpoints()?,
             None => BTreeMap::new(),
         };
+        // After a restore the empty version always goes, and what the backup carried is decided
+        // with the other messages it did (Paykit spec 7.2).
+        let takes_back = recipient.withdraw && !recipient.await_repeat_time;
         if let Some(issue) = prior.as_mut() {
-            // After a restore the empty version always goes, and what the backup carried is
-            // decided with the other messages it did (Paykit spec 7.2).
-            if recipient.withdraw && !recipient.await_repeat_time {
+            if takes_back {
                 self.take_back_lists(issue, None, run).await?;
             }
             if issue.delivery == FirstDelivery::Open
@@ -2250,7 +2261,7 @@ impl Paykit {
             &endpoints,
             reason,
             prior.as_ref(),
-            unqueued,
+            &unqueued,
             report,
             run,
         ))
@@ -2258,7 +2269,7 @@ impl Paykit {
         let Some(signed) = signed else {
             // The app reserved a newer version than the original, which decides nothing more.
             if unsent.is_some() {
-                for (original, _) in self.publication_batches(&recipient.recipient).await? {
+                for original in &unqueued.originals {
                     self.local_delete(&original.key()).await?;
                 }
                 return Box::pin(self.prepare_recipient(recipient, report, by, run)).await;
@@ -2282,7 +2293,7 @@ impl Paykit {
         Ok(Prepared::Version(Box::new(NextVersion {
             recipient,
             unstored,
-            prior,
+            replaced: prior.filter(|_| !takes_back),
             signed,
         })))
     }
@@ -2368,7 +2379,7 @@ impl Paykit {
                 continue;
             }
             let issue = &version.signed.publication;
-            if let Some(prior) = version.prior.as_ref() {
+            if let Some(prior) = version.replaced.as_ref() {
                 let _ = self.take_back_replaced(prior, issue).await;
             }
             if by == PublishedBy::Host {
@@ -2443,7 +2454,7 @@ impl Paykit {
         &mut self,
         recipient: &[u8; 32],
         run: &mut ListRun,
-    ) -> Result<Option<ListVersion>> {
+    ) -> Result<Unqueued> {
         let mut waits = false;
         let mut undecided = Vec::new();
         for (original, ids) in self.publication_batches(recipient).await? {
@@ -2466,16 +2477,17 @@ impl Paykit {
         if waits {
             return Err(unresolved().into());
         }
-        let mut unsent = None;
+        let mut unqueued = Unqueued::default();
         for original in undecided {
             let version = self.version_at_counter(&original, run).await?;
             if version.is_some() {
-                unsent = version;
+                unqueued.newest = version;
+                unqueued.originals.push(original);
             } else {
                 self.local_delete(&original.key()).await?;
             }
         }
-        Ok(unsent)
+        Ok(unqueued)
     }
 
     /// The version of `original` while the counter of its generation, read now, names it;
@@ -2614,8 +2626,8 @@ impl Paykit {
     /// Sign a new version of a Private Payment List for its chosen recipient, with what its batch
     /// holds: the signed message enters the outbox in the same client commit as the applied
     /// counter. `None`, with nothing signed, when it would repeat a version that is no longer the
-    /// app's newest, or withdraw from a counterparty that can hold no version. `unqueued` is the
-    /// version of an original this app never queued ([`Paykit::resolve_publications`]).
+    /// app's newest, or withdraw from a counterparty that can hold no version. `unqueued` is what
+    /// [`Paykit::resolve_publications`] left.
     #[allow(clippy::too_many_arguments)] // What the caller decided, and the reads of its call.
     async fn sign_version(
         &mut self,
@@ -2623,7 +2635,7 @@ impl Paykit {
         endpoints: &BTreeMap<PaymentEndpointIdentifier, ListEndpoint>,
         reason: IssueFor,
         previous: Option<&ListReservation>,
-        unqueued: Option<ListVersion>,
+        unqueued: &Unqueued,
         report: Option<&ReceiveReport>,
         run: &mut ListRun,
     ) -> Result<Option<SignedVersion>> {
@@ -2665,7 +2677,9 @@ impl Paykit {
         // the counterparty holds at most the version before it (Paykit spec 8.4.1,
         // "Single-use payloads"). A restored app can't tell: the installation its backup came
         // from may have sent it.
-        let original = unqueued.map(|version| (version.generation(), version.counter()));
+        let original = unqueued
+            .newest
+            .map(|version| (version.generation(), version.counter()));
         if original == Some(sent) && !choice.await_repeat_time {
             sent.1 = sent.1.saturating_sub(1);
         }
@@ -2788,7 +2802,7 @@ impl Paykit {
             )?
             .delete(&marker);
         // It is above each original still kept, which then decides nothing more.
-        for (original, _) in self.publication_batches(&recipient).await? {
+        for original in &unqueued.originals {
             applied.delete(&original.key());
         }
         // The new version supersedes an earlier one whose delivery was unknown: its notice
