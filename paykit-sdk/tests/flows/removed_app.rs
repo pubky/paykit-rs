@@ -879,6 +879,72 @@ async fn test_removed_app_is_told_for_each_of_many_contacts() {
     assert!(wallet.app_removed());
 }
 
+/// Batches sent at the same time are each refused for a reason of their own. If the Dispatch no
+/// longer takes the app, by any of them, the app asks once whether it was removed, and tells that to
+/// the contacts not sent any more too.
+#[tokio::test]
+async fn test_removed_app_is_told_beside_another_refusal() {
+    for published in [true, false] {
+        let w = World::new();
+        let scopes = AppScopes::new().pay().manage_contacts().build().unwrap();
+        let mut wallet = w.join(&w.alice, "wallet", scopes).await;
+        let contacts: Vec<_> = (0..40).map(|n| nobody(&w, &format!("{n}"))).collect();
+        for code in [
+            ErrorCode::PermissionMissing,
+            ErrorCode::NotCurrent,
+            ErrorCode::PermissionMissing,
+            ErrorCode::NotCurrent,
+        ] {
+            w.alice.dispatch().fail_next(DispatchFault::Error {
+                path: "/ops".into(),
+                code,
+                current: serde_json::Value::Null,
+            });
+        }
+        if published {
+            publish_removal(&w, wallet.app_id());
+        }
+        let reads = w.homeserver.identity_reads(&w.alice_id());
+        let mut call = PeersCall::keep(&contacts);
+        let answers = wallet.peers_turn(&mut call).await.unwrap();
+        assert!(call.is_done());
+        assert_eq!(w.homeserver.identity_reads(&w.alice_id()), reads + 1);
+        for (place, one) in answers.into_iter().enumerate() {
+            let code = |code| assert_eq!(one.answer.as_ref().unwrap_err().code(), Some(code));
+            match (place, published) {
+                (0..8 | 16..24, _) => code(ErrorCode::PermissionMissing),
+                (_, true) => assert_removed(one.answer),
+                (_, false) => code(ErrorCode::NotCurrent),
+            }
+        }
+    }
+}
+
+/// A removal of contacts whose read of the lists is refused tells the removal of the app as well.
+#[tokio::test]
+async fn test_removed_app_is_told_by_the_read_before_a_removal_of_contacts() {
+    let w = World::new();
+    let scopes = AppScopes::new().pay().manage_contacts().build().unwrap();
+    let mut wallet = w.join(&w.alice, "wallet", scopes).await;
+    let contacts: Vec<_> = (0..5).map(|n| nobody(&w, &format!("{n}"))).collect();
+    wallet
+        .peers_turn(&mut PeersCall::keep(&contacts))
+        .await
+        .unwrap();
+    remove(&w, wallet.app_id());
+    w.alice.dispatch().fail_next(DispatchFault::Error {
+        path: "/allow".into(),
+        code: ErrorCode::NotCurrent,
+        current: serde_json::Value::Null,
+    });
+    let from = w.router.log().len();
+    let mut call = PeersCall::remove(&contacts);
+    assert_removed(wallet.peers_turn(&mut call).await);
+    assert_eq!(asked(&w, from, "/allow"), 1);
+    assert_eq!(asked(&w, from, "/ops"), 0);
+    assert!(wallet.app_removed());
+}
+
 /// The same for the lists of many counterparties.
 #[tokio::test]
 async fn test_removed_app_is_told_for_each_of_many_lists() {

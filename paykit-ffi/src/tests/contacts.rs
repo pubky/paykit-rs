@@ -10,9 +10,11 @@ use super::{
     TestResult,
 };
 use crate::{
-    KeptPeer, NativeWallet, PeerAnswer, ReplyOrigin, WalletError, WalletHost, WalletScopes,
+    contacts::why_not, KeptPeer, NativeWallet, PeerAnswer, ReplyOrigin, WalletError, WalletHost,
+    WalletScopes,
 };
 use paykit_sdk::AppScopes;
+use pubky_dispatch_client::app::AppError;
 use pubky_dispatch_client::transport::{
     BoxFuture, FirstSend, Request, Response, Transport, TransportError,
 };
@@ -258,24 +260,24 @@ async fn others_go_between_two_turns(world: &World) -> TestResult {
     for n in 0..40 {
         peers.push(world.identity(&format!("between-{n}"))?.public().into());
     }
+    // The wallet waits while its value is lent, so what is noted then is in the wallet's own order,
+    // not in the one in which this thread sees the answers.
     let ended = Mutex::new(Vec::new());
-    let (held, added, read) = tokio::join!(
+    let (held, added, read, noted) = tokio::join!(
         wallet.lend(async |_| ()),
         async {
             let added = wallet.keep_peers(peers.clone()).await;
             ended.lock().unwrap().push("added");
             added
         },
-        async {
-            let read = wallet.receive().await;
-            ended.lock().unwrap().push("read");
-            read
-        },
+        wallet.receive(),
+        wallet.lend(async |_| ended.lock().unwrap().push("others")),
     );
     held?;
     read?;
+    noted?;
     assert!(added?.iter().all(|one| one.error.is_none()));
-    assert_eq!(*ended.lock().unwrap(), ["read", "added"]);
+    assert_eq!(*ended.lock().unwrap(), ["others", "added"]);
 
     let mut twice = peers.clone();
     twice.push(peers[0].clone());
@@ -297,23 +299,21 @@ async fn others_go_between_two_turns(world: &World) -> TestResult {
     let wallet = host.load(app_id).await?;
     fault.fail_on(Some("/ops"));
     ended.lock().unwrap().clear();
-    let (held, added, kept) = tokio::join!(
+    let (held, added, kept, noted) = tokio::join!(
         wallet.lend(async |_| ()),
         async {
             let added = wallet.keep_peers(peers.clone()).await;
             ended.lock().unwrap().push("added");
             added
         },
-        async {
-            let kept = wallet.kept_peer(peers[0].clone()).await;
-            ended.lock().unwrap().push("read");
-            kept
-        },
+        wallet.kept_peer(peers[0].clone()),
+        wallet.lend(async |_| ended.lock().unwrap().push("others")),
     );
     held?;
     kept?;
+    noted?;
     assert!(added?.iter().all(|one| one.error.is_some()));
-    assert_eq!(*ended.lock().unwrap(), ["read", "added"]);
+    assert_eq!(*ended.lock().unwrap(), ["others", "added"]);
     wallet.shutdown().await?;
     Ok(())
 }
@@ -458,6 +458,21 @@ async fn closed_between_two_turns(world: &World) -> TestResult {
 #[test]
 fn test_contacts_many_closed_between_two_turns_keep_what_was_done() {
     run(Backend::Scripted, closed_between_two_turns);
+}
+
+/// The answer for a contact leaves open whether it was written only where a batch is kept for it.
+#[test]
+fn test_contacts_answer_without_a_kept_batch_says_nothing_was_written() {
+    let unanswered = || AppError::Transport(TransportError::Timeout);
+    let kept = AppError::Kept {
+        batch_id: [1; 16],
+        error: Box::new(unanswered()),
+    };
+    for (error, expected) in [(unanswered(), "not_sent"), (kept, "outcome_unknown")] {
+        let (category, failure) = categorized(why_not(error.into())).unwrap();
+        assert_eq!(category, expected);
+        assert_eq!(failure.kept_batch.is_some(), expected == "outcome_unknown");
+    }
 }
 
 /// The read of the lists that a removal begins with gets no answer: the call fails with an error

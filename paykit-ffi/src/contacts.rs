@@ -60,11 +60,18 @@ pub struct PeerAnswer {
     pub error: Option<WalletError>,
 }
 
+/// The error of a contact's answer ([`paykit_sdk::PeerAnswer::answer`]). A request that may have
+/// written the contact is kept, so one that left no batch wrote nothing of it, as the read of the
+/// lists before a removal.
+pub(crate) fn why_not(error: paykit_sdk::PaykitError) -> WalletError {
+    WalletError::from(error).before_the_call_wrote()
+}
+
 impl NativeWallet {
     /// Make the call that `call` returns for `peers` ([`NativeWallet::in_turns`]). What the
     /// earlier turns did keeps its answers when a later one fails: each contact the call didn't
     /// get to then has that error. A turn that fails wrote nothing ([`Paykit::peers_turn`]), so that
-    /// error never says that a contact may have been written.
+    /// error never says that a contact may have been written ([`why_not`]).
     ///
     /// [`Paykit::peers_turn`]: paykit_sdk::Paykit::peers_turn
     async fn for_peers(
@@ -81,7 +88,7 @@ impl NativeWallet {
             .await
             .map_err(WalletError::before_the_call_wrote)?;
         let stopped = stopped.map(WalletError::before_the_call_wrote);
-        let error = |done: paykit_sdk::PeerAnswer| done.answer.err().map(WalletError::from);
+        let error = |done: paykit_sdk::PeerAnswer| done.answer.err().map(why_not);
         let done: BTreeMap<_, _> = done.into_iter().map(|one| (one.peer, error(one))).collect();
         let answer = |peer: Vec<u8>| PeerAnswer {
             error: match identity(&peer) {

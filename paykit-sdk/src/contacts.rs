@@ -17,7 +17,7 @@
 //!   Dispatch that no longer takes this app, it leaves nothing kept, and every contact left has
 //!   the same answer.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use pubky_dispatch_client::app::{AppError, OpBatch, Refusal as ClientRefusal};
 use pubky_dispatch_core::admission::PeerReason;
@@ -69,6 +69,12 @@ const REASONS: [PeerReason; 2] = [PeerReason::Kept, PeerReason::Reply];
 #[derive(Debug)]
 pub struct PeersCall {
     change: Change,
+    /// The contacts whose answers weren't given yet, in the order the call named them.
+    order: VecDeque<[u8; 32]>,
+    /// The answers that came by then. Those of contacts after a refused batch wait here for the
+    /// contacts of that one, which are decided in later turns.
+    answers: BTreeMap<[u8; 32], Result<()>>,
+    /// The contacts without an answer, in the same order.
     left: VecDeque<[u8; 32]>,
     /// How many of the next contacts a refused batch held: each of them goes alone.
     alone: usize,
@@ -106,10 +112,13 @@ impl PeersCall {
         // Each once for the whole call: a second time in a later turn would undo what the user
         // did about the contact in between.
         let mut named = BTreeSet::new();
-        let left = contacts.iter().copied().filter(|one| named.insert(*one));
+        let order = contacts.iter().copied().filter(|one| named.insert(*one));
+        let order: VecDeque<_> = order.collect();
         Self {
             change,
-            left: left.collect(),
+            left: order.clone(),
+            order,
+            answers: BTreeMap::new(),
             alone: 0,
             waits: false,
             listed: false,
@@ -119,7 +128,31 @@ impl PeersCall {
     /// Whether every contact has its answer.
     #[must_use]
     pub fn is_done(&self) -> bool {
-        self.left.is_empty()
+        self.order.is_empty()
+    }
+
+    fn decide(&mut self, contacts: impl IntoIterator<Item = [u8; 32]>, answer: &Result<()>) {
+        let decided = contacts.into_iter().map(|one| (one, answer.clone()));
+        self.answers.extend(decided);
+    }
+
+    /// Decide every contact left with `error`.
+    fn end_with(&mut self, error: crate::PaykitError) {
+        let left = std::mem::take(&mut self.left);
+        self.decide(left, &Err(error));
+    }
+
+    /// Take the answers that no contact before them waits for.
+    fn take_answers(&mut self) -> Vec<PeerAnswer> {
+        let mut taken = Vec::new();
+        while let Some(peer) = self.order.front().copied() {
+            let Some(answer) = self.answers.remove(&peer) else {
+                break;
+            };
+            self.order.pop_front();
+            taken.push(PeerAnswer { peer, answer });
+        }
+        taken
     }
 }
 
@@ -176,11 +209,12 @@ impl Paykit {
     /// # }
     /// ```
     ///
-    /// Returns the answers of the contacts it decided, one for each contact, however often the call
-    /// names it, in the order given but for a batch the Dispatch refused: its contacts are decided
-    /// in the next turns, each in a batch of its own, so one that can't be written keeps no other
-    /// from it. A turn can decide none. Call again for the contacts whose change the user still
-    /// wants. A call that is dropped leaves undone what its turns didn't hold.
+    /// Returns the answers of the contacts it decided, in the order given, one for each contact,
+    /// however often the call names it. It can return none: the contacts of a batch the Dispatch
+    /// refused go one by one in the next turns, so one that can't be written keeps no other from
+    /// it, and the answers of the contacts after them wait for theirs. Call again for the contacts
+    /// whose change the user still wants. A call that is dropped leaves undone what its turns
+    /// didn't hold.
     ///
     /// A restored wallet completes its required first read first (Dispatch spec 12.4).
     ///
@@ -188,7 +222,8 @@ impl Paykit {
     ///
     /// For the turn, with nothing written and `call` as it was: [`crate::Refusal::ScopeMissing`]
     /// without `paykit_manage_contacts`, [`crate::Refusal::AppRemoved`], and the failure of the
-    /// first read or of a removal's read of the lists. For a contact, in its answer: the Dispatch
+    /// first read or of a removal's read of the lists. While answers of earlier turns wait, it is
+    /// instead the answer of every contact left. For a contact, in its answer: the Dispatch
     /// client's, such as a full limit of kept peers. A change without an answer may have been
     /// applied, and otherwise stays kept and goes again by itself
     /// ([`crate::PaykitError::kept_batch`]). Refused then, as a full limit refuses it, it is lost
@@ -197,6 +232,18 @@ impl Paykit {
     pub async fn peers_turn(&mut self, call: &mut PeersCall) -> Result<Vec<PeerAnswer>> {
         // A delivery operation for the whole turn (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
+        if let Err(error) = self.make_peers_turn(call).await {
+            // A caller that stops here would never learn the answers that wait.
+            if call.answers.is_empty() {
+                return Err(error);
+            }
+            call.end_with(error);
+        }
+        Ok(call.take_answers())
+    }
+
+    /// [`Self::peers_turn`], with the answers left in `call`.
+    async fn make_peers_turn(&mut self, call: &mut PeersCall) -> Result<()> {
         // A renewal that comes with the first read may change the scopes.
         Box::pin(self.first_read_before_writing()).await?;
         self.require_manage_contacts()?;
@@ -219,35 +266,38 @@ impl Paykit {
         let written = Box::pin(self.submit_at_once(batches.collect())).await;
         call.left.drain(..placed);
         call.alone = call.alone.saturating_sub(placed);
-        let mut errors = written.iter().filter_map(|one| one.as_ref().err());
-        let ends = errors.find(|error| none_goes_now(error)).cloned();
-        let none_goes = match ends {
-            Some(error) => Some(self.told_if_removed(error.into()).await),
-            None => None,
-        };
         let added = groups.iter().map(|group| group.added.as_slice());
         self.ask_once_added(added.zip(&written)).await;
-        let (mut answers, mut again) = (Vec::with_capacity(placed), Vec::new());
+        // Why no batch of the call goes any more: of a refusal of the whole app before others, as
+        // the app may have been removed.
+        let mut ends = None;
+        let mut again = Vec::new();
         for (group, written) in groups.into_iter().zip(written) {
-            let refused = written.as_ref().is_err_and(|error| {
-                !none_goes_now(error) && refuses_the_batch(error) && group.contacts.len() > 1
-            });
-            if refused {
+            let error = match written {
+                Ok(_) => {
+                    call.decide(group.contacts, &Ok(()));
+                    continue;
+                }
+                Err(error) => error,
+            };
+            let none_goes = none_goes_now(&error);
+            if !none_goes && refuses_the_batch(&error) && group.contacts.len() > 1 {
                 again.extend(group.contacts);
                 continue;
             }
-            let answer = match (written, &none_goes) {
-                (Ok(()), _) => Ok(()),
-                (Err(error), Some(ends)) if none_goes_now(&error) => Err(ends.clone()),
-                (Err(error), _) => {
-                    call.waits |= error.kept_batch().is_some();
-                    Err(self.told_if_removed(error.into()).await)
-                }
+            call.waits |= error.kept_batch().is_some();
+            let error = crate::PaykitError::from(error);
+            let asked = ends.as_ref().is_some_and(refuses_app);
+            let error = if asked && refuses_app(&error) {
+                // The turn asks once whether the app was removed.
+                self.refuse_removed().err().unwrap_or(error)
+            } else {
+                self.told_if_removed(error).await
             };
-            answers.extend(group.contacts.into_iter().map(|peer| PeerAnswer {
-                peer,
-                answer: answer.clone(),
-            }));
+            if none_goes && (ends.is_none() || refuses_app(&error)) {
+                ends = Some(error.clone());
+            }
+            call.decide(group.contacts, &Err(error));
         }
         if !again.is_empty() {
             call.listed = false;
@@ -257,14 +307,10 @@ impl Paykit {
                 .rev()
                 .for_each(|contact| call.left.push_front(contact));
         }
-        if let Some(error) = none_goes {
-            let answer = Err(error);
-            answers.extend(call.left.drain(..).map(|peer| PeerAnswer {
-                peer,
-                answer: answer.clone(),
-            }));
+        if let Some(error) = ends {
+            call.end_with(error);
         }
-        Ok(answers)
+        Ok(())
     }
 
     /// The next batch of `call` after the `placed` contacts that this turn has in others: as many
@@ -325,7 +371,9 @@ impl Paykit {
             return Ok(false);
         }
         if !call.listed && call.left.len() * REASONS.len() > MAX_BATCH_ENTRIES {
-            Box::pin(self.allow_list()).await?;
+            if let Err(error) = Box::pin(self.allow_list()).await {
+                return Err(self.told_if_removed(error).await);
+            }
             call.listed = true;
         }
         Ok(call.listed)

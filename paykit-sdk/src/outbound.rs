@@ -293,12 +293,12 @@ impl Paykit {
     }
 
     /// Submit `batches`, which only change entries of the allow list, at the same time
-    /// ([`pubky_dispatch_client::app::App::submit_at_once`]). Returns the answer to each. One that
-    /// is empty has nothing to write.
+    /// ([`pubky_dispatch_client::app::App::submit_at_once`]). Returns the answer to each, with its
+    /// service time. One that is empty has nothing to write, and none.
     pub(crate) async fn submit_at_once(
         &mut self,
         batches: Vec<OpBatch>,
-    ) -> Vec<std::result::Result<(), AppError>> {
+    ) -> Vec<std::result::Result<Option<u64>, AppError>> {
         let empty: Vec<_> = batches.iter().map(OpBatch::is_empty).collect();
         let mut batches: Vec<_> = batches.into_iter().filter(|one| !one.is_empty()).collect();
         let (submitted, all) = if let [only] = batches.as_mut_slice() {
@@ -323,10 +323,10 @@ impl Paykit {
         let mut submitted = submitted.into_iter();
         let answers = empty.into_iter().map(|empty| match (&all, empty) {
             (Some(error), _) => Err(error.clone()),
-            (None, true) => Ok(()),
+            (None, true) => Ok(None),
             (None, false) => submitted.next().map_or_else(
                 || Err(AppError::InvalidData("each batch has an answer".into())),
-                |one| one.map(drop),
+                |one| one.map(|submitted| Some(submitted.server_time_ms)),
             ),
         });
         answers.collect()
