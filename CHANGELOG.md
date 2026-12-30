@@ -16,6 +16,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - After the first call for many lists since the wallet was opened, the later ones take no
   listing for the lists the wallet holds already. Taking lists back in calls of eight costs
   the same for each call, however many lists there are.
+- The `receive` after a call for many lists stores in one commit which of them arrived, and
+  a call that waits goes before the rest of that look.
 
 ## [0.2.0-rc17] - 2026-12-30
 

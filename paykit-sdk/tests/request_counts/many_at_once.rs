@@ -292,8 +292,9 @@ async fn many_contacts(lab: &Lab) -> TestResult {
     Ok(())
 }
 
-/// What taking back the lists of `count` contacts costs, each call for eight of them.
-async fn taken_back(lab: &Lab, count: usize) -> TestResult<Vec<Cost>> {
+/// What taking back the lists of `count` contacts costs, each call for eight of them, and the first
+/// receive after those.
+async fn taken_back(lab: &Lab, count: usize) -> TestResult<(Vec<Cost>, Cost)> {
     let name = format!("back-{count}");
     let (mut wallet, contacts) = wallet_and_contacts(lab, &name, count).await?;
     all_turns(&mut wallet, PeersCall::keep(&contacts)).await?;
@@ -305,7 +306,13 @@ async fn taken_back(lab: &Lab, count: usize) -> TestResult<Vec<Cost>> {
         let lists = withdrawals_from(eight);
         calls.push(measured(lab, queue(&mut wallet, lists)).await?.1);
     }
-    Ok(calls)
+    send(&mut wallet).await?;
+    let receive = async {
+        Box::pin(wallet.receive(None)).await?;
+        Ok(())
+    };
+    let ((), received) = measured(lab, receive).await?;
+    Ok((calls, received))
 }
 
 #[tokio::test]
@@ -314,16 +321,24 @@ async fn test_request_counts_lists_taken_back_in_calls_of_eight() -> TestResult 
 }
 
 /// An app that takes its lists back in calls of eight pays the same for each, however many lists
-/// it holds.
+/// it holds, and its next receive notes in one commit that all of them arrived.
 async fn calls_of_eight(lab: &Lab) -> TestResult {
-    let few = Box::pin(taken_back(lab, 16)).await?;
-    let many = Box::pin(taken_back(lab, 56)).await?;
+    let (few, received_few) = Box::pin(taken_back(lab, 16)).await?;
+    let (many, received_many) = Box::pin(taken_back(lab, 56)).await?;
     println!("a call: {:?}", few[0]);
+    println!("receives: {received_few:?} {received_many:?}");
     let of_call = |cost: &Cost| (cost.own, cost.gets, cost.all_scans(), cost.commits);
     for cost in few.iter().chain(&many) {
         assert_eq!(of_call(cost), of_call(&few[0]), "{cost:?}");
         // The counters were listed when the lists were shared, so only the batch is sent.
         assert_eq!((cost.own, cost.scans("ocert/")), (1, 8), "{cost:?}");
     }
+    // The feed shows the app its own writes, and the client looks for the certificate of each.
+    // Nothing else is looked through for each list, and what arrived is noted in one commit.
+    let of_receive = |cost: &Cost| {
+        let looks = cost.all_scans() - cost.scans("ocert/");
+        (cost.own, looks, cost.commits)
+    };
+    assert_eq!(of_receive(&received_few), of_receive(&received_many));
     Ok(())
 }

@@ -1837,7 +1837,8 @@ impl Paykit {
         Ok(waiting)
     }
 
-    /// A receive's pass over the lists: bring each counterparty whose list is due
+    /// A receive's pass over the lists: note which of those on their way arrived
+    /// ([`Paykit::note_arrivals`]), bring each other counterparty whose list is due
     /// ([`due::ListDue`]) what it is owed, then renew those due for it. A list with nothing
     /// due costs no store call of its own.
     ///
@@ -1881,16 +1882,16 @@ impl Paykit {
         }
         let reads_on = report.is_some_and(|report| report.more && !report.stopped);
         let mut due = self.due_lists(reads_on).await?;
-        due.sort_unstable_by_key(|due| {
+        let mut left = self.note_arrivals(due.on_their_way, calls).await?;
+        due.visits.sort_unstable_by_key(|due| {
             let visited = Some(due.recipient) <= self.last_list_visited;
             (visited, due.recipient)
         });
         let mut renewals = Vec::new();
         let mut asked = false;
-        let mut left = false;
-        for recipient in due {
-            left = asked && call_waits(calls);
-            if left {
+        for recipient in due.visits {
+            if asked && call_waits(calls) {
+                left = true;
                 break;
             }
             self.last_list_visited = Some(recipient.recipient);
@@ -1905,6 +1906,39 @@ impl Paykit {
         left |= self.renew_lists(renewals, report, calls).await?;
         self.prune_list_offers().await?;
         self.prune_list_notices().await?;
+        Ok(left)
+    }
+
+    /// Note which of the lists `on_their_way` arrived since the last look, all of them in one
+    /// commit. A stop before it loses nothing: the client keeps the acceptance, and the next
+    /// receive looks again.
+    ///
+    /// A call that waits in `calls` goes before the next one, once one was looked for, and the next
+    /// receive goes on after that one. Returns whether it left some so.
+    async fn note_arrivals(
+        &mut self,
+        mut on_their_way: Vec<(ListRecipient, ListReservation)>,
+        calls: Option<&WaitingCalls>,
+    ) -> Result<bool> {
+        on_their_way.sort_unstable_by_key(|(recipient, _)| {
+            let looked_for = Some(recipient.recipient) <= self.last_list_looked_for;
+            (looked_for, recipient.recipient)
+        });
+        let mut arrived = Tx::default();
+        let mut left = false;
+        for (at, (mut recipient, issue)) in on_their_way.into_iter().enumerate() {
+            left = at > 0 && call_waits(calls);
+            if left {
+                break;
+            }
+            self.last_list_looked_for = Some(recipient.recipient);
+            let (_, seen) = self.see_list_acceptance(&mut recipient, &issue).await?;
+            // The app can have stopped before it stored that this version was reserved.
+            if recipient.settle_reserved() || seen {
+                arrived.put(&key::list_recipient(&recipient.recipient), &recipient)?;
+            }
+        }
+        self.local_commit(arrived).await?;
         Ok(left)
     }
 

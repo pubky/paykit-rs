@@ -6,10 +6,13 @@ use crate::common::{
     draft, endpoint, inject_raw_value, receive_and_send, request_from, share_keys, store,
     FailingRecordReads, World, BOB_ORIGIN, HOUR_MS,
 };
+use crate::crash::{every_commit, load};
+use crate::list_delivery::share;
+use crate::list_reads::ReadStore;
 use crate::publishing::{
-    ask_shop, give_up_withdrawal, lists_signed_to, offered, pays, proof_naming, published,
-    request_list, reusable, send_list_request, target, two_recipients, unknown_list, version,
-    HALF_LIFETIME_MS, RENEWALS_PER_RECEIVE,
+    ask_shop, contacts_shop, give_up_withdrawal, lists_signed_to, offered, pays, proof_naming,
+    published, request_list, reusable, send_list_request, target, two_recipients, unknown_list,
+    version, HALF_LIFETIME_MS, RENEWALS_PER_RECEIVE,
 };
 use paykit_lib::bodies::{ListEndpoint, PRIVATE_LIST_MAX_AGE_MS};
 use paykit_lib::records::ListPublicationRecord;
@@ -21,12 +24,14 @@ use paykit_sdk::{
 use pubky_dispatch_client::app::{AppError, AppEvent, RecordApplication};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::{StoreError, TransportError};
+use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::{Fault, Router, ScriptedDispatch};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::json::MAX_INT;
 use pubky_dispatch_core::ops::{Condition, OpKind};
 use pubky_dispatch_core::records::Inbox;
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 /// Bob's account moved from `service` to its next service, in `generation`.
@@ -756,6 +761,131 @@ async fn receive_while_called(app: &mut Paykit) -> bool {
     assert!(!read.report.stopped);
     assert_eq!(app.reads_on(), read.report.more);
     read.report.more
+}
+
+/// A shop on `device` that hasn't noted yet that its lists reached `count` contacts, with the
+/// record key of each list.
+async fn lists_just_arrived(
+    w: &World,
+    device: Arc<dyn StateStore>,
+    count: usize,
+) -> (Paykit, Vec<[u8; 32]>) {
+    let mut shop = contacts_shop(w, device).await;
+    let mut lists = Vec::new();
+    for n in 0..count {
+        let to = contact(w, &mut shop, &format!("contact{n}")).await;
+        lists.push(shop.app().record_key(&target(&shop, &to, 1)).unwrap());
+        let list = share(to, &format!("lno1contact{n}"));
+        shop.queue_list(list).await.unwrap();
+    }
+    shop.receive(None).await.unwrap();
+    shop.flush().await.unwrap();
+    (shop, lists)
+}
+
+/// How many lists the shop on `device` looked for among the messages it sent, since the last
+/// call.
+fn looked_for(device: &ReadStore) -> usize {
+    let reads = device.take();
+    let sent = reads.iter().filter(|key| key.starts_with("sent/"));
+    sent.collect::<BTreeSet<_>>().len()
+}
+
+/// The lists that arrived since are noted in one commit, however many they are.
+#[tokio::test]
+async fn test_list_arrivals_are_noted_in_one_commit() {
+    let mut commits = Vec::new();
+    for count in [1, 6] {
+        let w = World::new();
+        let reads = Arc::new(ReadStore::default());
+        let device = Arc::new(FaultStore::new(reads.clone(), StoreFault::None));
+        let (mut shop, _) = lists_just_arrived(&w, device.clone(), count).await;
+        let before = device.commits();
+        looked_for(&reads);
+        shop.receive(None).await.unwrap();
+        commits.push(device.commits() - before);
+        assert_eq!(looked_for(&reads), count);
+        shop.receive(None).await.unwrap();
+        assert_eq!(looked_for(&reads), 0, "all {count} are noted");
+    }
+    assert_eq!(commits[0], commits[1]);
+}
+
+/// Have three lists arrive and the shop's store stop at `fault` in the receive that notes them,
+/// then receive again on what was committed. Returns whether the fault was hit.
+async fn stop_while_arrivals_are_noted(fault: StoreFault) -> bool {
+    let w = World::new();
+    let reads = Arc::new(ReadStore::default());
+    let (shop, lists) = lists_just_arrived(&w, reads.clone(), 3).await;
+    let id = shop.app_id();
+    drop(shop);
+    let faulty = Arc::new(FaultStore::new(reads.clone(), fault));
+    let mut stopping = load(&w, &w.bob, faulty.clone(), id).await;
+    let _ = stopping.receive(None).await;
+    let hit = faulty.stopped();
+    drop(stopping);
+
+    let mut shop = load(&w, &w.bob, reads.clone(), id).await;
+    shop.receive(None).await.unwrap();
+    looked_for(&reads);
+    shop.receive(None).await.unwrap();
+    assert_eq!(looked_for(&reads), 0, "all are noted");
+    for list in &lists {
+        assert_eq!(w.record_writes(&w.bob, list), 1);
+    }
+    hit
+}
+
+/// The app stops before or after each commit of the receive that notes the lists that arrived: the
+/// next receive looks for them again, and none is signed anew.
+#[tokio::test]
+async fn test_list_arrivals_are_noted_after_a_crash_at_every_commit() {
+    let points = every_commit(stop_while_arrivals_are_noted).await;
+    assert!(points > 1, "what arrived: {points}");
+}
+
+/// A call that waits all the time goes after one list was looked for, and the next receive looks for
+/// the next one, so each is noted in its turn.
+#[tokio::test]
+async fn test_list_arrivals_let_a_waiting_call_go_after_one() {
+    let w = World::new();
+    let reads = Arc::new(ReadStore::default());
+    let (mut shop, lists) = lists_just_arrived(&w, reads.clone(), 4).await;
+    looked_for(&reads);
+    for left in (0..lists.len()).rev() {
+        assert_eq!(receive_while_called(&mut shop).await, left > 0);
+        assert_eq!(looked_for(&reads), 1, "{left} left");
+    }
+    shop.receive(None).await.unwrap();
+    assert_eq!(looked_for(&reads), 0, "all are noted");
+}
+
+/// Lists still on their way to contacts that can't be reached keep no renewal from its turn while
+/// calls wait all the time.
+#[tokio::test]
+async fn test_list_arrivals_looked_for_keep_no_renewal_from_its_turn() {
+    let w = World::new();
+    let reads = Arc::new(ReadStore::default());
+    let (mut shop, lists) = lists_just_arrived(&w, reads.clone(), 1).await;
+    shop.receive(None).await.unwrap();
+    w.clock.advance_ms(HALF_LIFETIME_MS - HOUR_MS);
+    for name in ["away0", "away1", "away2"] {
+        let away = contact(&w, &mut shop, name).await;
+        w.router.remove(&format!("https://{name}.example"));
+        let list = share(away, &format!("lno1{name}"));
+        shop.queue_list(list).await.unwrap();
+    }
+    shop.flush().await.unwrap();
+    assert!(!shop.receive(None).await.unwrap().report.more);
+    w.clock.advance_ms(2 * HOUR_MS);
+    reads.take();
+    assert!(receive_while_called(&mut shop).await);
+    assert_eq!(w.record_writes(&w.bob, &lists[0]), 2);
+    // Each of the others is looked for in its turn, once the feed is read to its end again.
+    for _ in 0..4 {
+        receive_while_called(&mut shop).await;
+    }
+    assert!(looked_for(&reads) >= 3);
 }
 
 #[tokio::test]

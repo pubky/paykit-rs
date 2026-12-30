@@ -218,6 +218,11 @@ impl Answers {
         !self.hints.is_empty()
     }
 
+    /// Whether a proof is kept that decides, or may, whether a newer version goes.
+    pub(super) fn has_proofs(&self) -> bool {
+        !self.proofs.is_empty()
+    }
+
     /// Whether a repeat of the list was begun and isn't known to have ended.
     pub(super) fn owes_repeat(&self) -> bool {
         self.repeat.is_some()
@@ -763,12 +768,8 @@ impl Paykit {
         if let Some(first) = recipient.answers.first(issue) {
             return Ok((Some(first), false));
         }
-        if !matches!(
-            self.app.delivery(&issue.id).await?,
-            Some(Delivery::Accepted { .. })
-        ) {
-            return Ok((None, false));
-        }
+        // The client keeps the copy of a message from its first acceptance on, also while it is
+        // sent again.
         let accepted = self
             .app
             .sent_message(&issue.id)
