@@ -23,8 +23,8 @@ use paykit_lib::records::{
 };
 use paykit_lib::Label;
 use pubky_dispatch_client::app::{
-    LocalWrite, OpBatch, OutgoingMessage, ReceivedMessage, RecordTarget, SharedRecord,
-    SignedMessage,
+    AppError, LocalWrite, OpBatch, OutgoingMessage, ReceivedMessage, RecordTarget,
+    ReplyGrantOnRelease, SharedRecord, SignedMessage,
 };
 use pubky_dispatch_core::enc::{serde_b64, serde_b64_vec};
 use pubky_dispatch_core::http::ErrorCode;
@@ -845,11 +845,18 @@ impl Paykit {
     /// once the money has moved, when the caller has nothing left to shorten. Its stored copy
     /// still has to pass the size rule.
     ///
+    /// Whether the message asks for a push is set here too, by its kind (Paykit spec 5). An
+    /// extension's message keeps what it has.
+    ///
     /// # Errors
     ///
     /// [`Refusal::MessageTooLarge`], and the client's errors.
-    pub(crate) fn sign_message(&self, message: OutgoingMessage) -> Result<SignedMessage> {
-        if message.kind == Kind::PaymentProof.as_str() {
+    pub(crate) fn sign_message(&self, mut message: OutgoingMessage) -> Result<SignedMessage> {
+        let kind = Kind::from_kind(&message.kind);
+        if let Some(kind) = kind {
+            message.notify = kind.is_pushed();
+        }
+        if kind == Some(Kind::PaymentProof) {
             return Ok(self.app.sign_message(message)?);
         }
         let check = |kind: &str, len: usize| {
@@ -861,7 +868,7 @@ impl Paykit {
         // The body alone first: the client refuses to sign what fits in no envelope, with an
         // error that doesn't say the caller's input is too long. Other kinds have no limit of
         // their own.
-        if Kind::from_kind(&message.kind).is_some_and(Kind::is_recorded_in_activity) {
+        if kind.is_some_and(Kind::is_recorded_in_activity) {
             let body = serde_json::to_vec(&message.body)
                 .map_err(|_| Refusal::Usage("the message body doesn't serialize".into()))?;
             check(&message.kind, body.len())?;
@@ -869,6 +876,26 @@ impl Paykit {
         let signed = self.app.sign_message(message)?;
         check(signed.kind(), signed.plaintext().json().len())?;
         Ok(signed)
+    }
+
+    /// Queue `stored`, a message this app signed that a record stores, again with its signed
+    /// plaintext (`App::queue_stored`). Every message queued from a record goes through here:
+    /// like a new one it asks for a push by its kind (Paykit spec 5), which its signed
+    /// plaintext doesn't tell. `reply_grant` says whether its delivery may write the
+    /// recipient's reply grant.
+    ///
+    /// # Errors
+    ///
+    /// The client's errors.
+    pub(crate) async fn queue_from_record(
+        &mut self,
+        stored: &StoredMessage,
+        reply_grant: ReplyGrantOnRelease,
+    ) -> std::result::Result<String, AppError> {
+        let push = stored.body().kind().is_pushed();
+        (self.app)
+            .queue_stored(stored.plaintext(), reply_grant, push)
+            .await
     }
 
     /// Sign a payee follow-up under the authenticated sale's policy (Paykit spec 3.4).
@@ -1605,6 +1632,11 @@ mod own_message_tests {
             named(&[("records.rs", 2)]),
             "a message is signed past the size check of `Paykit::sign_message`"
         );
+        assert_eq!(
+            count(".queue_stored("),
+            named(&[("records.rs", 1)]),
+            "a stored message is queued past the push rule of `Paykit::queue_from_record`"
+        );
         // Every stored message is built in one of these: a received message kept
         // (`KeptMessage::stored`) or parked by the client (`parked_message`), an own message's
         // copy (`own_copy`), an acceptance journaled (`acceptance_message`), and the unit
@@ -1692,7 +1724,7 @@ mod own_message_tests {
         );
         let (_, capture) = recovery.split_once("self.capture_loss_deletion(").unwrap();
         let (_, release) = capture.split_once("&[protected]").unwrap();
-        assert!(release.contains("queue_stored(msg.plaintext(), ReplyGrantOnRelease::IfOwed)"));
+        assert!(release.contains("self.queue_from_record(&msg, ReplyGrantOnRelease::IfOwed)"));
         let withdrawal = body(
             text("allowances/original/withdrawal.rs"),
             "withdraw_rejected_proposal<'a>",

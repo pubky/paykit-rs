@@ -232,6 +232,28 @@ impl Kind {
         )
     }
 
+    /// Whether a new message of the kind asks the recipient's Dispatch for a push (Paykit
+    /// spec 5): with it the other side asks the user for something, or ends it.
+    pub fn is_pushed(self) -> bool {
+        match self {
+            Self::PaymentRequest
+            | Self::PaymentRequestCancellation
+            | Self::AllowanceProposal
+            | Self::AllowanceEnd => true,
+            Self::PaymentRequestAcceptance
+            | Self::PaymentRequestRejection
+            | Self::PaymentPeriodDetails
+            | Self::PaymentProof
+            | Self::PaymentReceipt
+            | Self::ResendRequest
+            | Self::PrivatePaymentList
+            | Self::PrivatePaymentListRequest
+            | Self::AllowanceAcceptance
+            | Self::AllowanceRejection
+            | Self::ExecutorNotice => false,
+        }
+    }
+
     /// Whether the kind is sent between apps of one identity (Paykit wire 4.3): only
     /// `executor_notice`; every other kind goes between identities.
     pub fn sent_between_own_apps(self) -> bool {

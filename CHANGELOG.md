@@ -18,6 +18,54 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `RequestStatus::Cancelled` as soon as the wallet has read the cancellation. It could
   show `BeingPaidHere` until the cancellation was in the request's record.
 
+### Messages
+
+- Only a Payment Request, an Allowance proposal, a cancellation and the end of an
+  Allowance ask the recipient's Dispatch for a push (Paykit spec 5). Every message
+  did, so a phone could show an alert for lists, acceptances, proofs and receipts
+  too. A Dispatch also takes only 20 messages to push a minute from one sender, so
+  after a burst of payments acceptances and proofs arrived up to a minute late.
+  A message queued again from the copy a record keeps follows the same rule.
+
+### Push notifications
+
+- `registerPush`, `reregisterPush` and `rotatePushKey` no longer hold up the wallet
+  while the push relay answers, up to its time limit when it doesn't: a payment made
+  meanwhile goes on at once. While one of them waits for Dispatch, another call waits
+  for the step under way, and no longer for the whole registration. A step is at most
+  one write, with a look at the wallet's own entry right before it where it needs one.
+  A payment needs the wallet more than once, so it can wait for more than one step.
+  Only the first read that a restore owes is still made whole before the other call
+  goes on.
+- Of two push calls the later one stands, in the order the app makes them. So
+  `unregisterPush`, or another registration, made while a registration waits for the
+  relay goes ahead of it. The earlier call is then refused with `client_not_now`, or
+  fails as the relay does: the host guide says when not to repeat it.
+- Closing the wallet or signing out ends a push call that waits. A cancelled Kotlin
+  coroutine now ends a registration after the step under way. A cancelled Swift task
+  doesn't, and a removal goes on in both.
+- If a push call was interrupted or the relay failed, and the user still wants alerts,
+  call `registerPush` with the current device token. It finishes a registration and a
+  rotation alike. If the user turned alerts off, call `unregisterPush` until it
+  succeeds, whichever call was interrupted.
+
+### Stores and Dispatch
+
+- Dispatch is pinned to `62f2b373c9447728a385de23a35805c76803ef11`, and
+  `pubky-swap` moves with it. The stores keep their versions, and the service
+  needs no update.
+- An app that was away while the signer renewed it and changed the keys, such as one
+  restored from an older backup, finds its renewed certificate and goes on. In some
+  cases it took nothing from its feed any more.
+- An app that is removed no longer asks its Dispatch for the keys that begin with the
+  removal. The request was always refused.
+- The first request to the wallet's own Dispatch, or to its push relay, after the device
+  slept for more than 90 seconds opens a new connection. It could wait for its whole time
+  limit on one that was dead. Requests to contacts' servers don't change.
+- A joining app whose first look for its keys is answered with "account not hosted"
+  looks again, and doesn't go on without them. And a read that finds an erased account
+  back reports it also when it then fails to read the account's keys.
+
 ## [0.2.0-rc17] - 2026-12-30
 
 Seventeenth published build of Paykit v0.2, for integration work. It is not the launch build.

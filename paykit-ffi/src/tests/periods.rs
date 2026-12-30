@@ -73,7 +73,7 @@ pub(super) async fn receive(wallet: &NativeWallet) -> TestResult {
     Err("wallet did not finish listing its records".into())
 }
 
-fn paid(result: PaymentResult) -> TestResult<String> {
+pub(super) fn paid(result: PaymentResult) -> TestResult<String> {
     let PaymentOutcome::Paid {
         attempt_id,
         proof_message_id,

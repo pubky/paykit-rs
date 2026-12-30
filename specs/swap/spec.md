@@ -4,14 +4,14 @@
 [pubky/paykit-rs#302](https://github.com/pubky/paykit-rs/issues/302). It builds on
 [coreyphillips/pubky-swap#142](https://github.com/coreyphillips/pubky-swap/pull/142)
 and runs on Pubky Dispatch at
-[`1375e56`](https://github.com/pubky/pubky-dispatch/tree/1375e56bd70215db18ff7fc8f1a2ca943be44612),
+[`62f2b37`](https://github.com/pubky/pubky-dispatch/tree/62f2b373c9447728a385de23a35805c76803ef11),
 the revision `paykit-rs` pins. It is outside
 Paykit v0.2 conformance: `swap` is a sibling protocol of Paykit on the Dispatch, not part of Paykit.
 How a swap pays a Paykit request is Paykit's, in
 [`../v0.2/capabilities-and-routing.md`](../v0.2/capabilities-and-routing.md) Section 4.2.
 
 It cites the Pubky Dispatch spec as "Dispatch spec N" and its wire format as "Dispatch wire N", both at
-`1375e56`.
+`62f2b37`.
 
 ## Decisions
 
