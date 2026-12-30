@@ -213,18 +213,18 @@ async fn many_contacts(lab: &Lab) -> TestResult {
     for count in SIZES {
         let costs = Box::pin(journey(lab, count)).await?;
         println!("{count} contacts: {costs:?}");
-        let [added, shared, _, withdrawn, withdrawals_sent, removed] = &costs;
+        let [added, shared, lists_sent, withdrawn, withdrawals_sent, removed] = &costs;
         let contacts = count as u64;
-        // One listing reads the counters, and may read the own directory first; a few are read
-        // one by one.
+        // One listing reads the counters, after the own directory; a few are read one by one.
         let counters = if count < 4 { contacts } else { 2 };
         let lists = counters + contacts.div_ceil(ENTRIES);
         // Adding and removing contacts read nothing.
         assert_eq!(added.own, contacts.div_ceil(ENTRIES), "{count} contacts");
         let removals = contacts.div_ceil(ENTRIES / 2);
         assert_eq!(removed.own, removals, "{count} contacts");
-        for (cost, most) in [(shared, lists + 1), (withdrawn, lists)] {
-            assert!(cost.own <= most, "{count} contacts: {} of {most}", cost.own);
+        // Sharing looks at the deny list first.
+        for (cost, expected) in [(shared, lists + 1), (withdrawn, lists)] {
+            assert_eq!(cost.own, expected, "{count} contacts");
         }
         for cost in [added, shared, withdrawn, removed] {
             // Every request waits for the one before it, and no contact's server is asked.
@@ -238,10 +238,13 @@ async fn many_contacts(lab: &Lab) -> TestResult {
                 "{shared:?} {withdrawn:?}"
             );
         }
-        // One request to each contact, as many at the same time as there are places.
-        assert_eq!(withdrawals_sent.theirs, contacts);
+        // One request to each contact, as many at the same time as there are places. Before the
+        // first message to a contact, four more look its service up.
         let turns = contacts.div_ceil(PEERS_ASKED_AT_ONCE as u64);
-        assert!(withdrawals_sent.rounds <= turns, "{withdrawals_sent:?}");
+        for (cost, each) in [(lists_sent, 5), (withdrawals_sent, 1)] {
+            assert_eq!((cost.own, cost.theirs), (0, each * contacts));
+            assert!(cost.rounds <= each * turns, "{count} contacts: {cost:?}");
+        }
         of_each.push(costs.map(|cost| cost.store_calls / contacts));
     }
     let [_, some, many] = &of_each[..] else {
