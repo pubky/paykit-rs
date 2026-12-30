@@ -21,6 +21,7 @@ use paykit_sdk::{
     PaykitConfig, PaykitError, Refusal, UserConfirmed, LISTS_REFRESH_MS,
 };
 use pubky_dispatch_client::app::HomeserverReader;
+use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
@@ -393,37 +394,70 @@ async fn test_many_lists_with_new_counterparties_in_every_turn_take_one_listing(
     }
 }
 
-/// A listing serves the later calls for ten minutes. After a longer pause the next call takes one
-/// of its own, which also tells the time. So its withdrawals are dated by when they are made: one
-/// that didn't arrive goes again after an hour, not at once (Paykit spec 8.4, "Withdrawing a
-/// list").
+/// A listing serves the later calls for ten minutes, and after a longer pause the next call takes
+/// one of its own. Either way its withdrawals are dated by when they are made: one that didn't
+/// arrive goes again once an hour is over, not before (Paykit spec 8.4, "Withdrawing a list").
 #[tokio::test]
 async fn test_many_lists_withdrawn_after_a_pause_are_dated_by_when_they_are_made() {
-    let w = World::new();
-    let mut shop = contacts_shop(&w, store()).await;
-    let mut to = Vec::new();
-    for n in 0..4 {
-        to.push(contact(&w, &mut shop, &format!("contact{n}")).await);
-    }
-    messages(queue(&mut shop, &to, share_all(&to)).await);
-    w.clock.advance_ms(LISTS_REFRESH_MS - 1);
-    let from = w.router.log().len();
-    messages(queue(&mut shop, &to, change_all(&to)).await);
-    assert_eq!(asked(&w, from, "records?collection"), 0);
-    shop.flush().await.unwrap();
+    const MINUTE_MS: u64 = HOUR_MS / 60;
+    for (pause, listings) in [
+        (9 * MINUTE_MS, 0),
+        (LISTS_REFRESH_MS - 1, 0),
+        (LISTS_REFRESH_MS, 1),
+        (3 * HOUR_MS, 1),
+    ] {
+        let w = World::new();
+        let mut shop = contacts_shop(&w, store()).await;
+        let mut to = Vec::new();
+        for n in 0..4 {
+            to.push(contact(&w, &mut shop, &format!("contact{n}")).await);
+        }
+        messages(queue(&mut shop, &to, share_all(&to)).await);
+        shop.flush().await.unwrap();
 
-    w.clock.advance_ms(3 * HOUR_MS);
-    let from = w.router.log().len();
-    let sent = messages(queue(&mut shop, &to, withdraw_all(&to)).await);
-    let listings = asked(&w, from, "records?collection");
-    let undelivered = shop.app_mut().withdraw_message("paykit", &sent[0]);
-    assert!(undelivered.await.unwrap());
-    for (wait, newest) in [(0, 3), (HOUR_MS - 1, 3), (1, 4)] {
-        w.clock.advance_ms(wait);
-        shop.receive(None).await.unwrap();
-        assert_eq!(counter(&w, &shop, &to[0]).await, newest, "{wait}");
+        w.clock.advance_ms(pause);
+        let from = w.router.log().len();
+        let sent = messages(queue(&mut shop, &to, withdraw_all(&to)).await);
+        let listed = asked(&w, from, "records?collection");
+        let undelivered = shop.app_mut().withdraw_message("paykit", &sent[0]);
+        assert!(undelivered.await.unwrap());
+        let mut newest = Vec::new();
+        for wait in [0, 51 * MINUTE_MS, 9 * MINUTE_MS - 1, 1, 0] {
+            w.clock.advance_ms(wait);
+            shop.receive(None).await.unwrap();
+            newest.push(counter(&w, &shop, &to[0]).await);
+        }
+        assert_eq!(newest, [2, 2, 2, 3, 3], "after {pause} ms");
+        assert_eq!(listed, listings, "after {pause} ms");
     }
-    assert_eq!(listings, 1);
+}
+
+/// The user has a withdrawal of unknown delivery sent again, after the account moved to a service
+/// whose clock is a second behind. It keeps the time of the first one and is dated no earlier.
+#[tokio::test]
+async fn test_many_lists_withdrawal_sent_again_is_dated_no_earlier_than_the_first() {
+    let w = World::new();
+    let _buyer = w.wallet("wallet").await;
+    let mut shop = contacts_shop(&w, store()).await;
+    let alice = w.alice_id();
+    shop.app_mut().invite(&alice).await.unwrap();
+    let first = shop.publish_list_to(alice, offered("lno1first"));
+    first.await.unwrap();
+    unknown_list(&w, &mut shop, alice, async |shop| {
+        shop.withdraw_list_from(alice).await.unwrap();
+    })
+    .await;
+    let unknown = shop.withdraw_list_from(alice).await.unwrap_err();
+    let _next = moved(&w, w.bob.dispatch(), 2);
+    w.clock.set_ms(w.clock.now_ms() - 1_000);
+    follow(&mut shop).await;
+    let again = ListCall::SendAgain {
+        shown: unknown_shown(unknown),
+        confirmed: UserConfirmed::new(),
+    };
+    shop.queue_list(again).await.unwrap();
+    let withdraw = ListCall::Withdraw { recipient: alice };
+    shop.queue_list(withdraw).await.unwrap();
 }
 
 /// A listing counts for the generation it was made in: after the account moved, the first call

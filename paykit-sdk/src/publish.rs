@@ -125,9 +125,8 @@ pub(crate) struct Listed {
 impl Listed {
     /// Whether it still decides counters of `generation` at `now`: for ten minutes, as long as the
     /// copy of the deny list counts as fresh. A turn that reads no counter can ask nothing before
-    /// it signs, and then dates its versions by the last time the service told, which is the
-    /// listing's or a later one. After a longer pause that would be too old: a withdrawal that
-    /// didn't arrive would go again too early (Paykit spec 8.4, "Withdrawing a list").
+    /// it signs, and then goes by the last time the service told, which is the listing's or a
+    /// later one.
     fn serves(&self, generation: u64, now: u64) -> bool {
         self.generation == generation && crate::receive::lists_read_is_fresh(self.at, now)
     }
@@ -2788,6 +2787,11 @@ impl Paykit {
             .record_op(&target, Some(&publication.to_json()?), conditions)
             .await?;
         let at = key::list_reservation(&recipient);
+        // With a listing in use, the service may have told nothing since, so `now` can be behind by
+        // the listing's age on the device clock. A withdrawal is dated with that added: its next
+        // try goes an hour after it at the earliest (Paykit spec 8.4, "Withdrawing a list").
+        let age = |listed: Listed| self.now().saturating_sub(listed.at);
+        let made = now.saturating_add(run.listed.map_or(0, age));
         // The host's next set in place of a single-use one answers what the counterparty
         // asked, as an answer the app signs does (Paykit spec 8.4, "Answering a list request").
         // A withdrawal offers nothing to pay, so no version waits on it.
@@ -2810,8 +2814,8 @@ impl Paykit {
             predecessors,
             delivery: FirstDelivery::Open,
             confirmed: false,
-            withdrawal: endpoints.is_empty().then(|| Withdrawal {
-                first: previous
+            withdrawal: endpoints.is_empty().then(|| {
+                let first = previous
                     .and_then(|p| p.withdrawal)
                     .filter(|_| {
                         matches!(
@@ -2819,8 +2823,10 @@ impl Paykit {
                             IssueFor::RetryWithdrawal | IssueFor::Confirmed | IssueFor::Unsent(_)
                         )
                     })
-                    .map_or(now, |w| w.first),
-                issued: now,
+                    .map_or(now, |w| w.first);
+                // The clock of the service the account moved to can be behind the last one's.
+                let issued = made.max(first);
+                Withdrawal { first, issued }
             }),
             recipient,
             choice: choice.choice,
