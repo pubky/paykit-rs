@@ -397,7 +397,7 @@ impl NativeWallet {
     /// already isn't signed again. What refuses the whole call, such as `app_removed`, fails it.
     /// When the wallet can't go on, as when it is closed, each list decided before, also one with
     /// invalid input, keeps its answer, and each of the others has that error. With none decided,
-    /// or closed before the call, the whole call fails.
+    /// or closed before the first lists were begun, the whole call fails.
     ///
     /// Eight lists are a turn of their own, so every other call, such as a payment or a `receive`,
     /// waits for the ones under way and goes before the rest. A cancelled Kotlin coroutine leaves
