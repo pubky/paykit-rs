@@ -896,3 +896,28 @@ async fn test_removed_app_is_told_for_each_of_many_lists() {
     }
     assert!(wallet.app_removed());
 }
+
+/// The Dispatch no longer takes the app, and its signer publishes the removal a moment later. A
+/// call for many lists looks for the removal once, so its other turns have the first answer. The
+/// next call is told.
+#[tokio::test]
+async fn test_removed_app_is_looked_for_once_in_a_call_for_many_lists() {
+    let w = World::new();
+    let mut wallet = wallet_on(&w, "wallet", store()).await;
+    let share = |n| crate::list_delivery::share(nobody(&w, &format!("{n}")), &format!("lno1{n}"));
+    let mut call = ListsCall::new((0..20).map(share));
+    w.alice.dispatch().revoke(wallet.app_id()).unwrap();
+    let mut refused = wallet.lists_turn(&mut call).await.unwrap();
+    publish_removal(&w, wallet.app_id());
+    while !call.is_done() {
+        refused.extend(wallet.lists_turn(&mut call).await.unwrap());
+    }
+    assert_eq!(refused.len(), 20);
+    for one in refused {
+        let error = one.answer.unwrap_err();
+        let not_current = Some(pubky_dispatch_core::http::ErrorCode::NotCurrent);
+        assert_eq!(error.code(), not_current, "{error:?}");
+    }
+    let next = wallet.lists_turn(&mut ListsCall::new([share(0)])).await;
+    assert_removed(next.unwrap().remove(0).answer);
+}

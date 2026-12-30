@@ -957,12 +957,13 @@ async fn test_many_lists_with_one_to_send_again_wait_once() {
     let w = World::new();
     let mut shop = shop_with_alice(&w, store()).await;
     let to = payers(&w, 3);
-    messages(queue(&mut shop, &to[..1], share_all(&to[..1])).await);
     let again = || vec![share(w.alice_id(), "lno1second")];
     messages(queue(&mut shop, &[w.alice_id()], again()).await);
     shop.flush().await.unwrap();
     ask_shop(&w, &shop, Some(version(1)));
     shop.app_mut().receive(None).await.unwrap();
+    // It reads the deny list, which is due after that receive.
+    messages(queue(&mut shop, &to[..1], share_all(&to[..1])).await);
     w.router.remove(BOB_ORIGIN);
     for (new, after) in to[1..].iter().zip([0, LISTS_REFRESH_MS]) {
         w.clock.advance_ms(after);
@@ -972,7 +973,8 @@ async fn test_many_lists_with_one_to_send_again_wait_once() {
             let from = w.router.log().len();
             let refused = errors(shop.lists_turn(&mut ListsCall::new(calls)).await.unwrap());
             assert_eq!(refused.len(), 2);
-            assert_eq!(w.router.log().len(), from + 1, "{refused:?}");
+            let part = if after == 0 { "/records/" } else { "/allow" };
+            assert_eq!((w.router.log().len(), asked(&w, from, part)), (from + 1, 1));
         }
     }
     w.router.add_dispatch(BOB_ORIGIN, w.bob.dispatch());
