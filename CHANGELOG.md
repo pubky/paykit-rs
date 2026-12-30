@@ -13,9 +13,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   in one commit. Sharing a list with 200 new contacts takes 102 commits instead of 277.
   If that commit fails, each list the turn changed has the error, and none of them is
   known to be stored: call again.
-- After the first call for many lists since the wallet was opened, the later ones take no
-  listing for the lists the wallet holds already. Taking lists back in calls of eight costs
-  the same for each call, however many lists there are.
+- For the lists the wallet holds already, a call for many lists uses the listing an earlier
+  call made since the wallet was opened, for ten minutes. Taking lists back in calls of
+  eight costs the same for each call, however many lists there are.
 - The `receive` after a call for many lists stores in one commit which of them arrived, and
   a call that waits goes before the rest of that look.
 - `queueLists` keeps the answer of each list decided before the wallet closed or the call was cut

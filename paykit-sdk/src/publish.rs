@@ -112,12 +112,25 @@ struct ListRun {
 
 /// One listing of every counter of this app, in the generation it was made in.
 #[derive(Clone, Copy)]
-struct Listed {
+pub(crate) struct Listed {
     generation: u64,
+    /// When it began, by the device clock.
+    at: u64,
     /// Made by an earlier call of this handle. It decides only counters this app holds. That one
     /// isn't there says nothing of now, so a first version needs a listing of its own call or a
     /// read (Paykit spec 8.4.1 step 2).
     earlier: bool,
+}
+
+impl Listed {
+    /// Whether it still decides counters of `generation` at `now`: for ten minutes, as long as the
+    /// copy of the deny list counts as fresh. A turn that reads no counter can ask nothing before
+    /// it signs, and then dates its versions by the last time the service told, which is the
+    /// listing's or a later one. After a longer pause that would be too old: a withdrawal that
+    /// didn't arrive would go again too early (Paykit spec 8.4, "Withdrawing a list").
+    fn serves(&self, generation: u64, now: u64) -> bool {
+        self.generation == generation && crate::receive::lists_read_is_fresh(self.at, now)
+    }
 }
 
 impl ListRun {
@@ -1449,18 +1462,19 @@ impl Paykit {
     /// turn's listing goes on. One that fails ends the call's reads, whatever the error: a read
     /// for each counterparty would get the same answer.
     ///
-    /// A complete listing serves the later calls of this handle too, in its generation, for the
-    /// counters this app holds ([`Listed::earlier`]). It read them from the service, and the app's
-    /// own writes and the feed keep them current. If one moved without the app knowing, nothing is
-    /// written over it: each version is conditioned on the write it was built on, so its batch is
-    /// refused and queues nothing, and its lists then go on counters read again (Paykit spec
-    /// 8.4.1). More may have moved, so that also ends the use of the listing. A move, a change of
-    /// the identity's key and a provider loss each begin another generation, and a restored app is
-    /// loaded anew.
+    /// A complete listing serves the later calls of this handle too, for ten minutes
+    /// ([`Listed::serves`]) and for the counters this app holds ([`Listed::earlier`]). It read
+    /// them from the service, and the app's own writes and the feed keep them current. If one
+    /// moved without the app knowing, nothing is written over it: each version is conditioned on
+    /// the write it was built on, so its batch is refused and queues nothing, and its lists then
+    /// go on counters read again (Paykit spec 8.4.1). More may have moved, so that also ends the
+    /// use of the listing. A move, a change of the identity's key and a provider loss each begin
+    /// another generation, and a restored app is loaded anew.
     async fn list_counters_for(&mut self, owed: &[&ListRecipient], run: &mut ListRun) {
-        let generation = self.app.own_identity().generation();
-        let listed = |listed: Listed| listed.generation == generation && !listed.earlier;
-        if run.stopped().is_some() || run.listed.is_some_and(listed) || !self.holds(SCOPE) {
+        let (generation, now) = (self.app.own_identity().generation(), self.now());
+        run.listed = run.listed.filter(|listed| listed.serves(generation, now));
+        let listed = run.listed.is_some_and(|listed| !listed.earlier);
+        if run.stopped().is_some() || listed || !self.holds(SCOPE) {
             return;
         }
         let (mut needed, mut first) = (0, 0);
@@ -1477,12 +1491,8 @@ impl Paykit {
         if needed < LISTED_FROM {
             return;
         }
-        let earlier = self.counters_listed == Some(generation);
-        run.listed = earlier.then_some(Listed {
-            generation,
-            earlier,
-        });
-        if earlier && first < LISTED_FROM {
+        run.listed = (self.counters_listed).filter(|listed| listed.serves(generation, now));
+        if run.listed.is_some() && first < LISTED_FROM {
             return;
         }
         // The generation the counters are of (Paykit spec 8.4.1 step 1).
@@ -1505,11 +1515,13 @@ impl Paykit {
         match listed {
             Ok(page) if page.more => {}
             Ok(_) => {
-                self.counters_listed = Some(generation);
-                run.listed = Some(Listed {
+                let listed = |earlier| Listed {
                     generation,
-                    earlier: false,
-                });
+                    at: now,
+                    earlier,
+                };
+                self.counters_listed = Some(listed(true));
+                run.listed = Some(listed(false));
             }
             // As a counter that can't be read now (`Paykit::read_counter`).
             Err(AppError::Transport(_)) => run.failed = Some(counter_unavailable().into()),

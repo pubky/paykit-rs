@@ -673,7 +673,7 @@ impl Transport for UnreachableRecords {
 
 /// A contact of its own for the shop, `n`th of its name: its identity and its wallet's
 /// admission of the shop.
-async fn contact(w: &World, shop: &mut Paykit, name: &str) -> [u8; 32] {
+pub(crate) async fn contact(w: &World, shop: &mut Paykit, name: &str) -> [u8; 32] {
     let signer = w.signer(name, &format!("https://{name}.example"));
     let to = signer.identity().public();
     let scopes = AppScopes::new().pay().build().unwrap();

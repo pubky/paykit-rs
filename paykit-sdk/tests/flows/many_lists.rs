@@ -7,7 +7,7 @@ use crate::common::{
 };
 use crate::crash::{every_commit, load};
 use crate::list_delivery::share;
-use crate::list_renewals::{break_counter, follow, moved};
+use crate::list_renewals::{break_counter, contact, follow, moved};
 use crate::many_contacts::send_kept;
 use crate::publishing::{
     ask_shop, contacts_shop, give_up_withdrawal, lists_signed_to, offered, target, unknown_list,
@@ -369,6 +369,39 @@ async fn test_many_lists_listing_of_an_earlier_call_shows_no_first_version() {
         assert_eq!(asked(&w, from, "/ops"), 1);
         each_reserved_once(&w, &shop, &payers, None, answers).await;
     }
+}
+
+/// A listing serves the later calls for ten minutes. After a longer pause the next call takes one
+/// of its own, which also tells the time. So its withdrawals are dated by when they are made: one
+/// that didn't arrive goes again after an hour, not at once (Paykit spec 8.4, "Withdrawing a
+/// list").
+#[tokio::test]
+async fn test_many_lists_withdrawn_after_a_pause_are_dated_by_when_they_are_made() {
+    let w = World::new();
+    let mut shop = contacts_shop(&w, store()).await;
+    let mut to = Vec::new();
+    for n in 0..4 {
+        to.push(contact(&w, &mut shop, &format!("contact{n}")).await);
+    }
+    messages(queue(&mut shop, &to, share_all(&to)).await);
+    w.clock.advance_ms(LISTS_REFRESH_MS - 1);
+    let from = w.router.log().len();
+    messages(queue(&mut shop, &to, change_all(&to)).await);
+    assert_eq!(asked(&w, from, "records?collection"), 0);
+    shop.flush().await.unwrap();
+
+    w.clock.advance_ms(3 * HOUR_MS);
+    let from = w.router.log().len();
+    let sent = messages(queue(&mut shop, &to, withdraw_all(&to)).await);
+    let listings = asked(&w, from, "records?collection");
+    let undelivered = shop.app_mut().withdraw_message("paykit", &sent[0]);
+    assert!(undelivered.await.unwrap());
+    for (wait, newest) in [(0, 3), (HOUR_MS - 1, 3), (1, 4)] {
+        w.clock.advance_ms(wait);
+        shop.receive(None).await.unwrap();
+        assert_eq!(counter(&w, &shop, &to[0]).await, newest, "{wait}");
+    }
+    assert_eq!(listings, 1);
 }
 
 /// A listing counts for the generation it was made in: after the account moved, the first call

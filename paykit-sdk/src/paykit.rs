@@ -898,10 +898,10 @@ pub struct Paykit {
     /// The counterparty whose list, then on its way, a receive looked for last, as
     /// `last_list_visited` (`Paykit::note_arrivals`).
     pub(crate) last_list_looked_for: Option<[u8; 32]>,
-    /// The generation in which a call for many lists last listed every counter of this app, until
-    /// one of them turned out to have moved (`Paykit::list_counters_for`). Held in memory only: a
-    /// load lists them again.
-    pub(crate) counters_listed: Option<u64>,
+    /// The last listing of every counter of this app, which a call for many lists made, until one
+    /// of them turned out to have moved (`Paykit::list_counters_for`). Held in memory only: a load
+    /// lists them again.
+    pub(crate) counters_listed: Option<crate::publish::Listed>,
     /// Whether the last read ended well and left more to do now ([`Paykit::reads_on`]).
     pub(crate) reads_on: bool,
     /// When, in service time, this handle last dropped the list offers it no longer keeps:
