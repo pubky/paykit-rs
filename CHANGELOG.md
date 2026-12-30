@@ -22,13 +22,14 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `identity.json` are read at the same time.
 - Such a payment ends on an alarm its own `identity.json` or the claim raises before it
   asks the user to confirm anything, or says that the period's record can't be read now.
-  A period that was paid is still told first.
+  A period that its record shows paid is still told first. While the wallet's own Homeserver
+  doesn't answer, that takes up to ten seconds longer where another app of the user paid it.
 
 ### Messages
 
 - After a message arrived, the wallet's wait for the feed no longer ends for what the wallet itself
-  wrote about it. A received request takes one `receive` until a wait is quiet, instead of three,
-  and 4 requests instead of 9.
+  wrote about it. In a wallet with nothing else to catch up on, a received request takes one
+  `receive` until a wait is quiet, instead of three, and 4 requests instead of 9.
 - `messageDeliveryAfterTry` answers sooner in a wallet with other work: the message it waits
   for goes on between two calls that save contacts, and before other messages. With five
   contacts saved meanwhile, a first request to a new contact is told as accepted after 4 round
@@ -40,14 +41,16 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 - A wallet that runs swaps takes a renewed certificate that holds more permissions than its scopes
   need, as one without swaps does. It refused the renewal, and stopped once its earlier certificate
-  closed. An approval with one permission more is refused as before.
+  closed. An approval with one permission more is refused as before. A Rust host that registers
+  `SwapProtocol::owner` itself asks its `check_approval` before it joins.
 
 ### Stores and Dispatch
 
 - Dispatch is pinned to `630b1fce6a39949c319d9b3f6d80480a74146326`, and `pubky-swap` moves with it.
   The stores keep their versions, and the service needs no update.
-- A wallet that rc17 or older left in the middle of a search for somebody's renewed certificate is
-  opened once with rc18 or rc19 first: this build doesn't read that search any more.
+- What rc17 or older stored of an unfinished search for the app's own renewed certificate isn't
+  read any more: the next such search fails on it. Opening the wallet once with rc18 or rc19 isn't
+  enough, one of them has to have gone on with the search. A test wallet left so is set up anew.
 
 ## [0.2.0-rc19] - 2026-12-30
 
