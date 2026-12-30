@@ -88,6 +88,9 @@ pub(super) struct Account {
     /// call lists it first in a `biased` select, so a stored notification wins when both are
     /// ready, as when the test task gets no time until the wallet's wait has passed.
     pub entered: Notify,
+    /// Run once, as `pay` is entered and before it does anything, so a test can record what
+    /// stood at that moment.
+    pub at_entry: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub finish: Notify,
     /// Raw JSON members every proof carries after its `payment`, as written, such as
     /// `,"fee":1.50`.
@@ -154,6 +157,7 @@ impl Account {
             flights: Default::default(),
             answers_in_lookup: std::sync::Mutex::new(None),
             entered: Notify::new(),
+            at_entry: std::sync::Mutex::new(None),
             finish: Notify::new(),
             proof_members: std::sync::Mutex::new(String::new()),
             coverage: std::sync::Mutex::new(Coverage::Complete),
@@ -354,6 +358,9 @@ impl PaymentMethod for Account {
         Ok(MethodTransfer::new(Some(other.unwrap_or(amount))).unwrap())
     }
     async fn pay(&self, p: MethodPayment) -> Result<MethodOutcome, MethodError> {
+        if let Some(look) = self.at_entry.lock().unwrap().take() {
+            look();
+        }
         self.calls.fetch_add(1, Ordering::SeqCst);
         *self.last_context.lock().unwrap() = (p.user_started, p.allowance_record_key);
         *self.paid_parties.lock().unwrap() = Some((p.payer, p.payee));
