@@ -7,12 +7,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc19] - 2026-12-30
+
+Nineteenth published build of Paykit v0.2, for integration work. It is not the launch build.
+
 ### Contacts and lists
 
 - Removing more than four contacts in one call as a rule reads the lists first and removes
   only what is there: 200 contacts that are there for one reason take 26 requests instead of
   50, and 51 if each is there for both. If that first read fails, nothing is removed or kept
-  for later, and the host makes the call again.
+  for later, and the host makes the call again. It also no longer meets the Dispatch's limit
+  of 60 such requests a minute, which counted what a contact wasn't there for: rc18 stopped
+  at about 230 contacts in a minute with `dispatch_rate_limited`.
 - A call for many contacts sends up to four requests at the same time, so adding 200 waits
   for 7 round trips instead of 25, and takes 46 commits of the wallet's store instead of
   275. As a rule any other call, such as a payment, waits for one such round. Right after a
@@ -28,8 +34,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   costs the same for each call, however many lists there are.
 - The `receive` after a call for many lists stores which of them arrived, eight in one
   commit, and a call that waits goes before the rest of that look.
-- `queueLists` keeps the answer of each list decided before the wallet closed or the call was cut
-  off, whether that list was queued or refused. Only the others have the error `Closed`.
+- As a rule `queueLists` keeps the answer of each list decided before the wallet closed or the
+  call was cut off, whether that list was queued or refused. The others have the error
+  `Closed`: calling again with the same choice queues nothing twice.
 - A call that takes back eight lists makes about 290 store calls, instead of 550 with 10 contacts
   that have a list and 1200 with 60.
 - A withdrawal sent again after a move to a service whose clock is behind is dated no earlier
@@ -53,12 +60,13 @@ Eighteenth published build of Paykit v0.2, for integration work. It is not the l
 
 ### Messages
 
-- Only a Payment Request, an Allowance proposal, a cancellation and the end of an
-  Allowance ask the recipient's Dispatch for a push (Paykit spec 5). Every message
-  did, so a phone could show an alert for lists, acceptances, proofs and receipts
-  too. A Dispatch also takes only 20 messages to push a minute from one sender, so
-  after a burst of payments acceptances and proofs arrived up to a minute late.
-  A message queued again from the copy a record keeps follows the same rule.
+- Of Paykit's own messages, only a Payment Request, an Allowance proposal, a cancellation
+  and the end of an Allowance ask the recipient's Dispatch for a push (Paykit spec 5). Every
+  message did, so a phone could show an alert for lists, acceptances, proofs and receipts
+  too. An extension's message can still ask for one. A Dispatch also takes only 20 messages
+  to push a minute from one sender, so after a burst of payments acceptances and proofs
+  arrived up to a minute late. A message queued again from the copy a record keeps follows
+  the same rule.
 
 ### Push notifications
 
@@ -73,19 +81,21 @@ Eighteenth published build of Paykit v0.2, for integration work. It is not the l
 - Of two push calls the later one stands, in the order the app makes them. So
   `unregisterPush`, or another registration, made while a registration waits for the
   relay goes ahead of it. The earlier call is then refused with `client_not_now`, or
-  fails as the relay does: the host guide says when not to repeat it.
+  fails as the relay does: the host guide says when not to repeat it. An earlier
+  registration also succeeds when a later one for the same token finished first.
 - Closing the wallet or signing out ends a push call that waits. A cancelled Kotlin
   coroutine now ends a registration after the step under way. A cancelled Swift task
   doesn't, and a removal goes on in both.
 - If a push call was interrupted or the relay failed, and the user still wants alerts,
   call `registerPush` with the current device token. It finishes a registration and a
   rotation alike. If the user turned alerts off, call `unregisterPush` until it
-  succeeds, whichever call was interrupted.
+  succeeds, whichever call was interrupted. After `push_relay_quota_exceeded`, call
+  `rotatePushKey` instead of registering again.
 
 ### Wallet bindings
 
 - A call made at the very moment the wallet closes always answers `Closed`. In rare
-  cases it never returned.
+  cases it never returned. `appId` and `identity` still answer after that.
 
 ### Stores and Dispatch
 
