@@ -18,9 +18,10 @@ use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
 
 use crate::common::{
-    draft, list_version, pay_hanging, received_request, request_from, store, FinishRestore, World,
-    HOUR_MS,
+    as_listed, draft, list_version, pay_hanging, received_request, request_from, store,
+    FinishRestore, World, HOUR_MS,
 };
+use crate::one_time::{is_cancelled_in_its_record, refuse_batches};
 use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 
 /// Restore with an unknown held cursor to exercise the confirmation paths.
@@ -925,6 +926,33 @@ async fn test_restore_hold_missed_item_asks_the_payee_of_an_open_request_another
     let asked = crate::common::asked(&wallet, &w.bob_id()).await;
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert!(asked[0].0.is_some(), "{asked:?}");
+}
+
+#[tokio::test]
+async fn test_restore_hold_missed_item_asks_the_payee_of_a_cancelled_request_being_paid() {
+    // The phone's payment of bob's request is open when his cancellation comes, and the wallet
+    // can't record that yet. It shows the request cancelled, but the payment isn't over: after
+    // a `missed` item it asks bob to send again all the same (Paykit spec 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+    pay_hanging(&w, &mut phone, &request).await;
+    wallet.receive(None).await.unwrap();
+    let shown = as_listed(&wallet, &request).await.status;
+    assert_eq!(shown, RequestStatus::BeingHandledByOtherWallet);
+    let record = shop.payee_activity().await.unwrap()[0].record;
+    shop.cancel_sent_request(&record, None).await.unwrap();
+    missed(&w);
+    refuse_batches(&w, 1);
+    wallet.receive(None).await.unwrap();
+    assert!(!is_cancelled_in_its_record(&wallet, &request).await);
+    let shown = as_listed(&wallet, &request).await.status;
+    assert_eq!(shown, RequestStatus::Cancelled);
+    assert_eq!(asks_to(&wallet, &w.bob_id()).await, 1);
 }
 
 #[tokio::test]

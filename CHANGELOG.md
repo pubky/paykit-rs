@@ -7,6 +7,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+### Payments
+
+- A request its payee cancelled while a payment of it was still open shows
+  `RequestStatus::Cancelled` as soon as the wallet has read the cancellation. It could
+  show `BeingPaidHere` until the cancellation was in the request's record.
+
 ### Contacts and lists
 
 - A call for many lists (`queueLists`, `Paykit::lists_turn`) stores the choices of a turn
@@ -22,6 +28,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   off, whether that list was queued or refused. Only the others have the error `Closed`.
 - A call that takes back eight lists makes about 290 store calls, instead of 550 with 10 contacts
   that have a list and 1200 with 60.
+- A withdrawal sent again after a move to a service whose clock is behind is dated no earlier
+  than the first one. The wallet couldn't read its lists any more in that case.
 
 ## [0.2.0-rc17] - 2026-12-30
 
