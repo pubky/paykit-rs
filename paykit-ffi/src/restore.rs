@@ -191,7 +191,7 @@ impl NativeWallet {
 
     /// Inspect the installed state before or after a foreground read, including after reopening.
     pub async fn restore_state(&self) -> Result<WalletRestoreState, WalletError> {
-        self.read_wallet(move |wallet| {
+        self.tidy_wallet(move |wallet| {
             Box::pin(async move {
                 let app = wallet.app_mut();
                 // Local inspection reloads a failed commit without handing duties to the host.

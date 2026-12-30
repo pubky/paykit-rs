@@ -77,26 +77,12 @@ impl Turns {
             let turn = self.queue.recv().await?;
             self.waiting.push_back(turn);
         }
-        self.next_waiting()
+        let mut waiting = self.count();
+        self.next_of(&mut waiting)
     }
 
-    /// [`Self::next`] of those that wait now.
-    pub(crate) fn next_waiting(&mut self) -> Option<Turn> {
-        let at = self.position(Turn::is_awaited).unwrap_or(0);
-        self.waiting.remove(at)
-    }
-
-    /// The first turn that goes before the calls that can wait. None while another call waits,
-    /// such as a payment ([`Calls::first`]).
-    pub(crate) fn next_short(&mut self) -> Option<Turn> {
-        if self.calls.first.any() {
-            return None;
-        }
-        let at = self.position(Turn::is_short)?;
-        self.waiting.remove(at)
-    }
-
-    /// How many wait now.
+    /// How many wait now. Each later one stands behind them, so with this count
+    /// [`Self::next_of`] and [`Self::next_short`] take none that came since.
     pub(crate) fn count(&mut self) -> usize {
         while let Ok(turn) = self.queue.try_recv() {
             self.waiting.push_back(turn);
@@ -104,18 +90,28 @@ impl Turns {
         self.waiting.len()
     }
 
-    /// How many of those that wait now go before the calls that can wait.
-    pub(crate) fn count_short(&mut self) -> usize {
-        self.count();
-        let open = lock(&self.open);
-        let short = self.waiting.iter().filter(|turn| turn.is_short(&open));
-        short.count()
+    /// Take the next of the first `left` turns, which it counts down: one of a send somebody
+    /// waits for, or else the first.
+    pub(crate) fn next_of(&mut self, left: &mut usize) -> Option<Turn> {
+        self.take(left, Turn::is_awaited)
+            .or_else(|| self.take(left, |_, _| true))
     }
 
-    fn position(&mut self, which: fn(&Turn, &Open) -> bool) -> Option<usize> {
-        self.count();
+    /// As [`Self::next_of`], only one that goes before the calls that can wait. None while another
+    /// call waits, such as a payment ([`Calls::first`]).
+    pub(crate) fn next_short(&mut self, left: &mut usize) -> Option<Turn> {
+        if self.calls.first.any() {
+            return None;
+        }
+        self.take(left, Turn::is_short)
+    }
+
+    fn take(&mut self, left: &mut usize, which: fn(&Turn, &Open) -> bool) -> Option<Turn> {
         let open = lock(&self.open);
-        self.waiting.iter().position(|turn| which(turn, &open))
+        let mut waiting = self.waiting.iter().take(*left);
+        let at = waiting.position(|turn| which(turn, &open))?;
+        *left -= 1;
+        self.waiting.remove(at)
     }
 
     /// Drop those that wait, and every later one ([`refuse_waiting`]).
@@ -135,6 +131,9 @@ pub(crate) struct Senders {
     /// Set, or left by its sender, once the wallet closes: every task and every wait ends then.
     closing: watch::Receiver<bool>,
     open: Arc<Mutex<Open>>,
+    /// How many turns the tasks asked for so far.
+    #[cfg(test)]
+    pub(crate) turns_asked: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -228,6 +227,8 @@ impl Senders {
             calls: calls.clone(),
             closing,
             open: Arc::default(),
+            #[cfg(test)]
+            turns_asked: Arc::default(),
         };
         let turns = Turns {
             queue,
@@ -496,6 +497,9 @@ impl Senders {
         let waiting = self.calls.add();
         let turn = Turn { job, waiting, step };
         self.turns.send(turn).map_err(|_| WalletError::Closed)?;
+        #[cfg(test)]
+        self.turns_asked
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         answered.await.map_err(|_| WalletError::Closed)?
     }
 
@@ -592,30 +596,31 @@ mod tests {
     fn test_senders_turns_of_awaited_sends_go_first() {
         let closing = watch::Sender::new(false);
         let (senders, mut turns) = Senders::new(closing.subscribe(), Calls::default());
-        assert_eq!(turns.count_short(), 0);
-        assert!(turns.next_short().is_none());
+        assert!(turns.next_short(&mut 0).is_none());
         queue(&senders, None, false);
         queue(&senders, Some(1), true);
         // The first step to a contact may make a request: it goes before no call.
         queue(&senders, Some(2), false);
         queue(&senders, Some(3), true);
         queue(&senders, Some(4), true);
-        let _second = wait_for_one_to(&senders, 2);
-        let _third = wait_for_one_to(&senders, 3);
-        let _fourth = wait_for_one_to(&senders, 4);
-        assert_eq!(turns.count_short(), 2);
-        assert_eq!(contact(turns.next_short()), Some(3));
+        let _awaited = [2, 3, 4, 5].map(|contact| wait_for_one_to(&senders, contact));
+        let mut left = turns.count();
+        assert_eq!(contact(turns.next_short(&mut left)), Some(3));
+        // One that comes in between isn't among them.
+        queue(&senders, Some(5), true);
         // A payment that comes in between goes before the rest.
         let payment = senders.calls.first.add();
-        assert!(turns.next_short().is_none());
+        assert!(turns.next_short(&mut left).is_none());
         drop(payment);
-        assert_eq!(contact(turns.next_short()), Some(4));
-        assert!(turns.next_short().is_none());
-        assert_eq!(turns.count(), 3);
-        // With no call left, the rest go in their order behind the awaited one.
-        let rest = [2, 0, 1].map(Some);
-        assert_eq!(rest.map(|_| contact(turns.next_waiting())), rest);
-        assert!(turns.next_waiting().is_none());
+        assert_eq!(contact(turns.next_short(&mut left)), Some(4));
+        assert!(turns.next_short(&mut left).is_none());
+
+        // A receive takes those that wait as it begins, the awaited one first.
+        assert_eq!((left, turns.count()), (3, 4));
+        for expected in [Some(2), Some(0), Some(1), None] {
+            assert_eq!(contact(turns.next_of(&mut left)), expected);
+        }
+        assert_eq!(turns.count(), 1);
     }
 
     #[test]
@@ -624,11 +629,9 @@ mod tests {
         let (senders, mut turns) = Senders::new(closing.subscribe(), Calls::default());
         queue(&senders, Some(1), true);
         queue(&senders, Some(2), true);
-        let told = wait_for_one_to(&senders, 2);
-        assert_eq!(turns.count_short(), 1);
-        drop(told);
-        assert_eq!(turns.count_short(), 0);
-        assert!(turns.next_short().is_none());
-        assert_eq!(contact(turns.next_waiting()), Some(1));
+        drop(wait_for_one_to(&senders, 2));
+        let mut left = turns.count();
+        assert!(turns.next_short(&mut left).is_none());
+        assert_eq!(contact(turns.next_of(&mut left)), Some(1));
     }
 }

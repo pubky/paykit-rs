@@ -286,7 +286,7 @@ impl NativeWallet {
         counterparty: Vec<u8>,
     ) -> Result<bool, WalletError> {
         let identity = fixed(counterparty, "counterparty identity")?;
-        self.read_wallet(move |app| {
+        self.tidy_wallet(move |app| {
             Box::pin(async move { Ok(app.has_unjudged_message_from(&identity).await?) })
         })
         .await

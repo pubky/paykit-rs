@@ -427,7 +427,7 @@ impl NativeWallet {
                 ListsCall::is_done,
                 ListsCall::decided,
                 |app, call| Box::pin(app.lists_turn(call)),
-                Command::CanWait,
+                Command::Run,
             )
             .await?;
         let mut made = made.into_iter();
@@ -519,7 +519,7 @@ impl NativeWallet {
         conflict: ListPublicationConflict,
     ) -> Result<(), WalletError> {
         let report = conflict.try_into()?;
-        self.read_wallet(move |app| {
+        self.tidy_wallet(move |app| {
             Box::pin(async move { Ok(app.acknowledge_publication_conflict(&report).await?) })
         })
         .await
@@ -549,10 +549,8 @@ impl NativeWallet {
 
 impl NativeWallet {
     async fn queue_list(&self, call: SdkCall) -> Result<(), WalletError> {
-        self.with_wallet_behind_sends(move |app| {
-            Box::pin(async move { Ok(app.queue_list(call).await?) })
-        })
-        .await
+        self.with_wallet(move |app| Box::pin(async move { Ok(app.queue_list(call).await?) }))
+            .await
     }
 }
 

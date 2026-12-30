@@ -32,9 +32,10 @@ pub(crate) type Job = Box<dyn for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, ()
 pub(crate) enum Command {
     Run(Job),
     /// [`Command::Run`] for a call that can wait: the short turns of a send somebody waits for go
-    /// before it, unless another command waits too ([`Calls::first`]). For a call that makes
-    /// requests, but moves no money, ends nothing and blocks nobody; and for a read of what the
-    /// wallet holds, which behind such calls would keep the turns from going before them.
+    /// before it, unless another command waits too ([`Calls::first`]). Only for a call that
+    /// a message sent sooner takes nothing from: one that saves contacts, a flush, or a read. One
+    /// that takes back a message, blocks, pays, or changes what the wallet holds is a
+    /// [`Command::Run`].
     CanWait(Job),
     /// Resume the payments, to record the late answers kept for this wallet.
     Settle,
@@ -106,7 +107,7 @@ enum UnderWay {
     /// None, or one the host can't end.
     #[default]
     None,
-    /// One that asks no server ([`NativeWallet::read_wallet`]).
+    /// One that asks no server ([`NativeWallet::tidy_wallet`]).
     Reads,
     /// One the host can end ([`endable`]).
     Waits,
@@ -267,8 +268,8 @@ type SeenRecords = HashMap<([u8; 32], [u8; 16]), (u64, [u8; 32])>;
 /// A call queues its messages, and each contact's go on their own, so a contact that can't be
 /// reached holds up neither the call nor a message to another ([`NativeWallet::flush`]). A
 /// message the host waits for ([`NativeWallet::message_delivery_after_try`]) goes on between two
-/// calls that can wait, such as those that save contacts or share lists. A preview or a payment
-/// asks the payee's servers while the worker is free for other calls.
+/// calls that can wait, such as those that save contacts. A preview or a payment asks the
+/// payee's servers while the worker is free for other calls.
 #[derive(uniffi::Object)]
 pub struct NativeWallet {
     /// Fixed while the wallet is open, so read once, at the opening.
@@ -365,7 +366,7 @@ impl NativeWallet {
     /// whether or not the caller still waits. In a removed app it doesn't run: it answers
     /// `app_removed` (`Paykit::refuse_removed`), as does a call the Dispatch or its client
     /// refused because the signer removed this app (`Paykit::confirm_removed`), also one made
-    /// on the client itself. A call that needs no approval is a [`Self::read_wallet`].
+    /// on the client itself. A call that needs no approval is a [`Self::tidy_wallet`].
     pub(crate) async fn with_wallet<T, F>(&self, call: F) -> Result<T, WalletError>
     where
         T: Send + 'static,
@@ -612,8 +613,8 @@ impl NativeWallet {
         let paid = ended.await.ok().flatten()?;
         let attempt = AttemptId::parse(&attempt_id).ok()?;
         let mut stop = ends.map(|ends| ends.listen(&ends.recorded));
-        // It is the payment's, so no turn of the sends goes before it.
-        let recorded = self.read_as(Command::Run, move |app| {
+        // No `read_wallet`: it is the payment's, so no turn of the sends goes before it.
+        let recorded = self.tidy_wallet(move |app| {
             Box::pin(async move { Ok(app.payment_outcome(&attempt).await?) })
         });
         // It waits behind the settle that records the answer and whatever else is queued, each of
@@ -633,22 +634,26 @@ impl NativeWallet {
     /// [`Self::with_wallet`] for a call that only reads or tidies what the wallet holds, and
     /// changes nothing at the Dispatch: it runs in a removed app too. While it runs the host doesn't
     /// end a call that waits for its turn ([`NativeWallet::stop_waiting_for_dispatch`]). So a call
-    /// that asks a server must not go through this: a stop would be dropped behind it. It can wait
-    /// ([`Command::CanWait`]).
-    pub(crate) async fn read_wallet<T, F>(&self, call: F) -> Result<T, WalletError>
+    /// that asks a server must not go through this: a stop would be dropped behind it.
+    pub(crate) async fn tidy_wallet<T, F>(&self, call: F) -> Result<T, WalletError>
     where
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
-        self.read_as(Command::CanWait, call).await
+        self.on_held(Command::Run, call).await
     }
 
-    /// [`Self::read_wallet`], as another `command`: that of a payment or a swap can't wait.
-    pub(crate) async fn read_as<T, F>(
-        &self,
-        command: fn(Job) -> Command,
-        call: F,
-    ) -> Result<T, WalletError>
+    /// [`Self::tidy_wallet`] for a call that changes nothing. So it can wait
+    /// ([`Command::CanWait`]).
+    pub(crate) async fn read_wallet<T, F>(&self, call: F) -> Result<T, WalletError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+    {
+        self.on_held(Command::CanWait, |app| call(app)).await
+    }
+
+    async fn on_held<T, F>(&self, command: fn(Job) -> Command, call: F) -> Result<T, WalletError>
     where
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
@@ -815,12 +820,6 @@ impl NativeWallet {
             _ = closing.wait_for(|closing| *closing) => Err(WalletError::Closed),
             done = work => done,
         }
-    }
-
-    /// Whether a call or a turn of the sends waits for the worker.
-    #[cfg(test)]
-    pub(crate) fn any_waits(&self) -> bool {
-        self.commands.calls.waiting.any()
     }
 
     /// Lend the SDK value to a test that needs it with borrowed state of its own.
@@ -1244,10 +1243,8 @@ async fn serve(
         senders.start(&mut app).await;
         // Those that wait now, whatever comes meanwhile. A contact has one at most, so the next
         // call waits for a short turn of each contact somebody waits for, and no longer.
-        for _ in 0..turns.count_short() {
-            let Some(turn) = turns.next_short() else {
-                break;
-            };
+        let mut waiting = turns.count();
+        while let Some(turn) = turns.next_short(&mut waiting) {
             turn.run(&mut app).await;
         }
         let settle_at = async move {
@@ -1279,11 +1276,10 @@ async fn serve(
             Command::Run(job) | Command::CanWait(job) => job(&mut app).await,
             Command::Receive(job) => {
                 // The turns that wait now go first: the read would end for them, and the host's
-                // next read could come before them each time.
-                for _ in 0..turns.count() {
-                    let Some(turn) = turns.next_waiting() else {
-                        break;
-                    };
+                // next read could come before them each time. One that comes meanwhile stays
+                // behind the calls after this one, such as a block of its contact.
+                let mut waiting = turns.count();
+                while let Some(turn) = turns.next_of(&mut waiting) {
                     turn.run(&mut app).await;
                 }
                 job(&mut app).await;
@@ -1494,7 +1490,7 @@ impl NativeWallet {
     /// The bytes are UTF-8 text, which the host may store as a string. Give `restore` the same
     /// bytes back; what the text says is the SDK's own.
     pub async fn backup(&self) -> Result<Vec<u8>, WalletError> {
-        // No `read_wallet`, since this can ask the Dispatch. It runs in a removed app too.
+        // No `tidy_wallet`, since this can ask the Dispatch. It runs in a removed app too.
         self.run(
             |app| Box::pin(async move { Ok(app.backup().await?.to_bytes()?) }),
             false,
