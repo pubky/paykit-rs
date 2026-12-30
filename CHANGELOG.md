@@ -14,21 +14,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   grants. In the SDK that is a `PeersCall`, made in turns with `Paykit::peers_turn`.
   Each contact gets its own answer (`PeerAnswer`), and one that fails keeps no other
   from being done. The calls for one contact stay as they are.
-- Adding 200 contacts takes 25 requests instead of 200, and removing them 50 instead
-  of 400. Every other call, such as a payment or a `receive`, goes between two of them,
-  and a Dispatch that doesn't answer is waited for once.
 - One call for many lists: `NativeWallet.queueLists` (`ListsCall` and
   `Paykit::lists_turn` in the SDK) shares a Private Payment List with each contact or
   withdraws it, for one `flush` afterwards. A `ListAnswer` has the `msgId` of the list
   or withdrawal, so `messageDelivery` tells after the `flush` which contacts got it. The
   host guide says how to read it ("When the user signs out").
-- Sharing a list with 200 contacts, or withdrawing it, takes fewer than 30 requests
-  instead of 400.
-- Sending to many contacts right after they were added takes about 180 store calls
-  for each of them. It took more for each, the more there were.
-- While other calls keep cutting a `receive` short, a list that is still on its way
-  takes no store call of its own. Right after lists to many contacts were queued, each
-  of those reads looked at every one of them.
+- For 200 contacts, adding them takes 25 requests instead of 200, removing them 50
+  instead of 400, and sharing a list with each or withdrawing it fewer than 30 instead
+  of 400. Any other call, such as a payment or a `receive`, waits for eight of them at
+  most. As a rule, a Dispatch that doesn't answer is waited for once in the whole call.
+- Sending to many contacts right after they were added takes about 180 store calls for
+  each of them. It took more for each, the more there were. And a `receive` that another
+  call cuts short no longer looks at every list that is still on its way.
 
 ### Wallet bindings
 
