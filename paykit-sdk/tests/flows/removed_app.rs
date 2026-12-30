@@ -3,14 +3,17 @@
 
 use std::sync::{Arc, Mutex};
 
+use futures_util::FutureExt;
+
 use crate::common::{draft, request_from, store, World, ALICE_ORIGIN};
+use crate::resume::SilentHomeserver;
 use crate::sends::{asked, nobody};
 use paykit_sdk::rail::{Behaviour, Rail};
 use paykit_sdk::{
     AppScopes, ListsCall, MessageDelivery, PayOptions, Paykit, PaykitConfig, PaykitError,
     PeersCall, Refusal, RequestRef, RequestStatus,
 };
-use pubky_dispatch_client::app::{AppError, AppEvent, DOC_CACHE_MS};
+use pubky_dispatch_client::app::{AppError, AppEvent, HomeserverReader, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::Fault as DispatchFault;
@@ -877,6 +880,36 @@ async fn test_removed_app_is_told_for_each_of_many_contacts() {
     }
     assert_eq!(asked(&w, from, "/ops"), 8);
     assert!(wallet.app_removed());
+}
+
+/// The host drops a turn that waits for the Homeserver, which tells whether the app was removed.
+/// The turn decided no contact: the next one has an answer for each.
+#[tokio::test]
+async fn test_removed_app_is_told_for_the_contacts_of_a_dropped_turn() {
+    let w = World::new();
+    let scopes = AppScopes::new().pay().manage_contacts().build().unwrap();
+    let kept = store();
+    let config = PaykitConfig::default();
+    let joined = w.join_with(&w.alice, "wallet", scopes, config, kept.clone());
+    let app_id = joined.await.app_id();
+    let homeserver = SilentHomeserver::new(&w);
+    let reads = Arc::clone(&homeserver) as Arc<dyn HomeserverReader>;
+    let mut wallet = w.load_with_homeserver(&w.alice, kept, app_id, reads).await;
+    let contacts: Vec<_> = (0..8).map(|n| nobody(&w, &format!("{n}"))).collect();
+    remove(&w, app_id);
+    homeserver.silence(Some(w.alice_id()));
+    let from = w.router.log().len();
+    let mut call = PeersCall::keep(&contacts);
+    let turn = Box::pin(wallet.peers_turn(&mut call)).now_or_never();
+    assert!(turn.is_none(), "{turn:?}");
+    assert_eq!(asked(&w, from, "/ops"), 1);
+    assert!(!call.is_done());
+    homeserver.silence(None);
+    let told = wallet.peers_turn(&mut call).await.unwrap();
+    assert_eq!((told.len(), call.is_done()), (8, true));
+    for one in told {
+        assert_removed(one.answer);
+    }
 }
 
 /// Batches sent at the same time are each refused for a reason of their own. If the Dispatch no

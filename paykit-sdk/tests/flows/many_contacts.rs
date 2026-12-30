@@ -17,13 +17,13 @@ fn contacts(w: &World, count: usize) -> Vec<[u8; 32]> {
         .collect()
 }
 
-/// The places of the contacts an answer says nothing was done for. The answers are for
-/// `contacts`, in their order.
+/// The places of the contacts an answer says nothing was done for. Each of `contacts` has one
+/// answer.
 fn refused(contacts: &[[u8; 32]], answers: &[PeerAnswer]) -> Vec<usize> {
-    let named: Vec<_> = answers.iter().map(|answer| answer.peer).collect();
-    assert_eq!(named, contacts);
-    let places = answers.iter().enumerate();
-    let refused = places.filter(|(_, answer)| answer.answer.is_err());
+    assert_eq!(answers.len(), contacts.len());
+    let answer_of = |contact: &[u8; 32]| answers.iter().find(|one| one.peer == *contact).unwrap();
+    let places = contacts.iter().enumerate();
+    let refused = places.filter(|(_, contact)| answer_of(contact).answer.is_err());
     refused.map(|(place, _)| place).collect()
 }
 
@@ -262,6 +262,16 @@ async fn test_many_contacts_removed_lose_both_reasons() {
     let removed = remove(&mut shop, &contacts[..4]).await;
     assert_eq!(refused(&contacts[..4], &removed), [0; 0]);
     assert_eq!(read_and_written(&w, from), (1, 1));
+
+    // Two are there, and their removal gets no answer: only they wait for it.
+    keep(&mut shop, &contacts[1..3]).await;
+    w.bob.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    let removed = remove(&mut shop, &contacts).await;
+    assert_eq!(refused(&contacts, &removed), [1, 2]);
+    send_kept(&mut shop).await;
+    none_there(&mut shop).await;
 }
 
 /// A removal whose read of the lists fails removes nothing and has decided nothing, whatever the

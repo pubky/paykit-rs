@@ -6083,14 +6083,14 @@ async fn test_resume_proof_of_an_outcome_a_kept_batch_wrote_goes_out() {
 }
 
 /// The world's Homeserver, which never answers a read of `silent`'s once it is set.
-struct SilentHomeserver {
+pub(crate) struct SilentHomeserver {
     inner: Arc<TestHomeserver>,
     silent: Mutex<Option<[u8; 32]>>,
     asked: AtomicUsize,
 }
 
 impl SilentHomeserver {
-    fn new(w: &World) -> Arc<Self> {
+    pub(crate) fn new(w: &World) -> Arc<Self> {
         Arc::new(Self {
             inner: Arc::clone(&w.homeserver),
             silent: Mutex::new(None),
@@ -6098,7 +6098,7 @@ impl SilentHomeserver {
         })
     }
 
-    fn silence(&self, identity: Option<[u8; 32]>) {
+    pub(crate) fn silence(&self, identity: Option<[u8; 32]>) {
         *self.silent.lock().unwrap() = identity;
     }
 }

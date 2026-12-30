@@ -59,6 +59,8 @@ struct Group {
     batch: OpBatch,
     /// The contacts to add that weren't admitted before.
     added: Vec<[u8; 32]>,
+    /// The contacts to remove that aren't there, for which the batch holds nothing.
+    absent: Vec<[u8; 32]>,
 }
 
 /// What a contact can be admitted for (Dispatch spec 7). Each takes an operation to remove.
@@ -190,11 +192,11 @@ impl Paykit {
     /// ```
     ///
     /// Returns the answers of the contacts it decided, one for each contact, however often the call
-    /// names it, in the order given but for a batch the Dispatch refused: its contacts go one by
-    /// one in later turns, so one that can't be written keeps no other from it, and their answers
-    /// can come after those of contacts named later. Match them by [`PeerAnswer::peer`]. A turn can
-    /// decide none. Call again for the contacts whose change the user still wants. A call that is
-    /// dropped leaves undone what its turns didn't hold.
+    /// names it. Match them by [`PeerAnswer::peer`]: contacts to remove that aren't there come first
+    /// in their turn, and those of a batch the Dispatch refused go one by one in later turns, so one
+    /// that can't be written keeps no other from it. A turn can decide none, and one that is dropped
+    /// has decided none: the next takes the same contacts again. Call again for the contacts whose
+    /// change the user still wants. A call that is dropped leaves undone what its turns didn't hold.
     ///
     /// A restored wallet completes its required first read first (Dispatch spec 12.4).
     ///
@@ -214,12 +216,14 @@ impl Paykit {
         // A renewal that comes with the first read may change the scopes.
         Box::pin(self.first_read_before_writing()).await?;
         self.require_manage_contacts()?;
-        let mut groups = Vec::new();
+        let (mut groups, mut answers) = (Vec::new(), Vec::new());
         let mut placed = 0;
         let listed = call.change == Change::Remove && self.lists_tell(call).await?;
         while groups.len() < BATCHES_AT_ONCE && placed < call.left.len() {
-            let group = self.next_group(call, placed, listed).await?;
-            placed += group.contacts.len();
+            let mut group = self.next_group(call, placed, listed).await?;
+            let absent = std::mem::take(&mut group.absent);
+            placed += group.contacts.len() + absent.len();
+            answers.extend(answers_of(absent, &Ok(())));
             groups.push(group);
         }
         let batches = groups.iter_mut().map(|group| {
@@ -231,14 +235,11 @@ impl Paykit {
             }
         });
         let written = Box::pin(self.submit_at_once(batches.collect())).await;
-        call.left.drain(..placed);
-        call.alone = call.alone.saturating_sub(placed);
         let added = groups.iter().map(|group| group.added.as_slice());
         self.ask_once_added(added.zip(&written)).await;
         // Why no batch of the call goes any more: of a refusal of the whole app before others, as
         // the app may have been removed.
-        let mut ends = None;
-        let (mut answers, mut again) = (Vec::with_capacity(placed), Vec::new());
+        let (mut ends, mut again) = (None, Vec::new());
         for (group, written) in groups.into_iter().zip(written) {
             let error = match written {
                 Ok(_) => {
@@ -266,6 +267,9 @@ impl Paykit {
             }
             answers.extend(answers_of(group.contacts, &Err(error)));
         }
+        // Nothing is waited for any more, so a turn dropped before has taken no contact.
+        call.left.drain(..placed);
+        call.alone = call.alone.saturating_sub(placed);
         if !again.is_empty() {
             call.listed = false;
             call.alone = again.len();
@@ -317,6 +321,10 @@ impl Paykit {
             };
             if group.batch.len() + ops.len() > MAX_BATCH_ENTRIES {
                 break;
+            }
+            if ops.is_empty() {
+                group.absent.push(contact);
+                continue;
             }
             group.contacts.push(contact);
             group.batch = ops.into_iter().fold(group.batch, OpBatch::op);
