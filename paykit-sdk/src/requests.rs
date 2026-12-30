@@ -755,14 +755,15 @@ pub struct RequestView {
     /// paid ([`PeriodView::paid`], [`PeriodView::may_be_paid`]): for display.
     pub periods: Vec<PeriodView>,
     /// Whether a payment of a one-time request is open or in doubt, which
-    /// [`RequestView::status`] doesn't show over a cancellation that isn't recorded yet.
+    /// [`RequestView::status`] doesn't show over a cancellation that isn't recorded yet. Not set
+    /// once the cancellation is in the request's record.
     pub(crate) payment_open: bool,
 }
 
 impl RequestView {
     /// Whether the payee is asked to send again what a restore or a `missed` item may have
-    /// lost: the request isn't over, or a payment of it isn't, whatever the status shows (Paykit
-    /// spec 7.2).
+    /// lost (Paykit spec 7.2): the request isn't over, or it shows a cancellation that isn't
+    /// recorded yet while a payment of it is open or in doubt.
     pub(crate) fn asks_payee_again(&self) -> bool {
         self.payment_open
             || !matches!(
