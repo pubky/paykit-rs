@@ -1,10 +1,10 @@
 //! The calls for many contacts at once, as after an import and before leaving: what adding,
 //! removing, sharing a list with and taking it back from 1, 20 and 70 contacts asks of the own
-//! servers, one request after the other, and how many rounds the lists and the withdrawals then
-//! take to their contacts, each on its own way. Each contact's store work must not grow with the
-//! number of the others. And what an app pays that takes its lists back in calls of eight, or has
-//! a few new contacts among those of a call. Counted on the scripted backend only, and no file is
-//! written.
+//! servers, up to four requests at the same time for the contacts and one after the other for the
+//! lists, and how many rounds the lists and the withdrawals then take to their contacts, each on
+//! its own way. Each contact's store work must not grow with the number of the others. And what an
+//! app pays that takes its lists back in calls of eight, or has a few new contacts among those of a
+//! call. Counted on the scripted backend only, and no file is written.
 
 use std::collections::BTreeMap;
 use std::future::Future;
