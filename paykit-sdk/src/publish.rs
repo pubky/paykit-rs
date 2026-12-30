@@ -358,6 +358,17 @@ impl ListRecipient {
         self.answers.check(&self.recipient, binder)
     }
 
+    /// Whether this is what `call` asked for, so that its message answers the call.
+    fn is_asked_by(&self, call: &ListCall) -> bool {
+        match call {
+            ListCall::Publish { endpoints, .. } => {
+                self.chosen && self.endpoints == chosen_endpoints(endpoints)
+            }
+            ListCall::Withdraw { .. } => !self.chosen,
+            ListCall::SendAgain { .. } => false,
+        }
+    }
+
     /// The revision of the list this counterparty is owed, derived from its endpoints on
     /// every read, so no stored value can disagree with it; `None` when it is owed none.
     fn revision(&self) -> Option<[u8; 16]> {
@@ -904,9 +915,10 @@ pub struct ListAnswer {
     /// nothing has to be sent, as for a withdrawal from a counterparty no list ever went to.
     /// Otherwise why the call isn't known to be made, as its own method answers. An error that
     /// names a kept batch ([`crate::PaykitError::kept_batch`]), a failure of the store and an
-    /// alarm can mean that the message is queued. With any other this call queued none. Calling
-    /// again is safe only with the last wanted choice of each counterparty: an earlier one would
-    /// replace it.
+    /// alarm can mean that the message is queued. With any other this call queued none.
+    /// [`crate::PaykitError::Conflict`] says that a later call changed what the counterparty is to
+    /// have before this one was made, and the later choice stands. Calling again is safe only with
+    /// the last wanted choice of each counterparty: an earlier one would replace it.
     pub answer: Result<Option<String>>,
 }
 
@@ -1267,11 +1279,17 @@ impl Paykit {
             let at = outcomes.len();
             let to = call.recipient();
             let chosen = match call {
-                // Its choice was checked and stored before the batch was refused. Another call
-                // may have made a later one since, which stands.
+                // Its choice was checked and stored before the batch was refused. A later one that
+                // another call made since stands, and its message isn't this call's answer.
                 _ if alone => {
                     let choice = self.local_get(&key::list_recipient(&to)).await;
-                    choice.map(|choice| Some((choice?, true)))
+                    choice.and_then(|choice: Option<ListRecipient>| match choice {
+                        Some(choice) if choice.is_asked_by(&call) => Ok(Some((choice, true))),
+                        None if matches!(call, ListCall::Withdraw { .. }) => Ok(None),
+                        _ => Err(crate::PaykitError::Conflict(
+                            "a later call changed what this counterparty is to have".into(),
+                        )),
+                    })
                 }
                 ListCall::Publish {
                     recipient,

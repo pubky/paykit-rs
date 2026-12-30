@@ -120,8 +120,9 @@ pub struct ListAnswer {
     /// withdrawal is queued: its answer is missing, or the wallet stopped before it could tell.
     /// With any other error this call queued nothing for it, though a later `receive` can still
     /// bring the counterparty the list the wallet was given ([`NativeWallet::publish_list_to`]).
-    /// Calling again is safe only with the last wanted choice of each counterparty: an earlier one
-    /// would replace it.
+    /// The code `conflict` says that a later call changed what the counterparty is to have before
+    /// this one was made, and the later choice stands. Calling again is safe only with the last
+    /// wanted choice of each counterparty: an earlier one would replace it.
     pub error: Option<WalletError>,
 }
 

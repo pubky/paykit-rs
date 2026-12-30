@@ -670,23 +670,54 @@ async fn test_many_lists_that_go_alone_wait_for_no_dispatch_twice() {
     assert_eq!((refused, w.router.log().len()), (8, from));
 }
 
-/// Another call changes the list of one whose batch was refused, before it goes alone. The later
-/// choice stands, and its message is the answer.
+/// Other calls change what counterparties are to have whose batch was refused, before their lists
+/// go alone. Each later choice stands, and its message is the answer only of one that asked for the
+/// same: a host would take a list that arrived for the withdrawal it asked for.
 #[tokio::test]
 async fn test_many_lists_that_go_alone_replace_no_later_choice() {
     let w = World::new();
-    let (mut shop, hook, payers) = hooked(&w, 8).await;
+    let mut alice = w.wallet("wallet").await;
+    alice.app_mut().invite(&w.bob_id()).await.unwrap();
+    let (mut shop, hook, mut payers) = hooked(&w, 8).await;
+    // Her list left the shop, so her withdrawal has a version of its own.
+    payers[1] = w.alice_id();
+    let hers = shop.queue_list(share(payers[1], "lno1first"));
+    hers.await.unwrap();
+    shop.flush().await.unwrap();
     hook.after_read("/directory", overtake(&w, &shop, &payers[5]).await);
-    let mut call = ListsCall::new(change_all(&payers));
+    let mut calls = change_all(&payers);
+    let withdraw = |n: usize| ListCall::Withdraw {
+        recipient: payers[n],
+    };
+    calls[1] = withdraw(1);
+    let same = calls[3].clone();
+    let mut call = ListsCall::new(calls);
     assert!(shop.lists_turn(&mut call).await.unwrap().is_empty());
     assert!(hook.fired());
-    let later = shop.queue_list(share(payers[0], "lno1later"));
-    later.await.unwrap();
-    let later = reserved(&shop, &payers[0]).await.msg_id;
-    let first = shop.lists_turn(&mut call).await.unwrap().remove(0);
-    assert_eq!(first.recipient, payers[0]);
-    assert_eq!(first.answer, Ok(Some(later)));
-    assert_eq!(counter(&w, &shop, &payers[0]).await, 2);
+    let later = [
+        share(payers[0], "lno1later0"),
+        share(payers[1], "lno1later1"),
+        withdraw(2),
+        same,
+    ];
+    for later in later {
+        shop.queue_list(later).await.unwrap();
+    }
+    for (n, payer) in payers[..4].iter().enumerate() {
+        let from = w.router.log().len();
+        let answer = shop.lists_turn(&mut call).await.unwrap().remove(0);
+        assert_eq!(answer.recipient, *payer);
+        if n == 3 {
+            let msg_id = reserved(&shop, payer).await.msg_id;
+            assert_eq!(answer.answer, Ok(Some(msg_id)));
+        } else {
+            let conflict = matches!(answer.answer, Err(PaykitError::Conflict(_)));
+            assert!(conflict, "{n}: {answer:?}");
+        }
+        assert_eq!(w.router.log().len(), from);
+        // The one withdrawn since had a list that never left, so it needed no other version.
+        assert_eq!(counter(&w, &shop, payer).await, if n == 2 { 1 } else { 2 });
+    }
 }
 
 /// Alice's list ended with its delivery unknown: the call that sends it again.
