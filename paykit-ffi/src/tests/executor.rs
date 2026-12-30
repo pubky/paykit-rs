@@ -530,7 +530,8 @@ fn test_allowance_payment_made_while_the_wallet_stops_is_never_an_error() {
 
 /// The user blocks the shop while an automatic payment reads the deny list. The payment reads,
 /// judges and calls the method in one turn of the wallet, so the block is taken up only once
-/// the method was called, and never between the two.
+/// the method was called, and never between the two: it isn't done when the method is entered.
+/// It may be done at any time after that, so the method itself looks.
 async fn block_waits_for_the_payments_turn(world: &World) -> TestResult {
     let mut p = Box::pin(Parties::open(world)).await?;
     let record = Box::pin(p.accept()).await?;
@@ -546,6 +547,12 @@ async fn block_waits_for_the_payments_turn(world: &World) -> TestResult {
             });
         }
     });
+    let done_at_entry = Arc::new(Mutex::new(None));
+    let (block, seen) = (blocking.clone(), done_at_entry.clone());
+    *p.account.at_entry.lock().unwrap() = Some(Box::new(move || {
+        let block = block.lock().unwrap();
+        *seen.lock().unwrap() = block.as_ref().map(tokio::task::JoinHandle::is_finished);
+    }));
     p.account.park.store(true, Ordering::SeqCst);
     let payer = p.payer.clone();
     let mut paying = Box::pin(payer.pay_under_allowance(request, record, None));
@@ -557,7 +564,11 @@ async fn block_waits_for_the_payments_turn(world: &World) -> TestResult {
     }
     let block = blocking.lock().unwrap().take();
     let block: tokio::task::JoinHandle<_> = block.ok_or("the deny list was not read")?;
-    assert!(!block.is_finished());
+    assert_eq!(
+        *done_at_entry.lock().unwrap(),
+        Some(false),
+        "the block was done when the method was entered"
+    );
     p.account.park.store(false, Ordering::SeqCst);
     p.account.finish.notify_one();
     let told = decision(paying.await?)?;
