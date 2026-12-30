@@ -23,9 +23,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - `registerPush`, `reregisterPush` and `rotatePushKey` no longer hold up the wallet
   while the push relay answers, up to its time limit when it doesn't: a payment made
   meanwhile goes on at once. While one of them waits for Dispatch, another call waits
-  for that one step (a look at the wallet's own entry, or one write), and no longer for
-  the whole registration. Only the first read that a restore owes is still made whole
-  before the other call goes on.
+  for the step under way, and no longer for the whole registration. A step is at most
+  one write, with a look at the wallet's own entry right before it where it needs one.
+  A payment needs the wallet more than once, so it can wait for more than one step.
+  Only the first read that a restore owes is still made whole before the other call
+  goes on.
 - Of two push calls the later one stands, in the order the app makes them. So
   `unregisterPush`, or another registration, made while a registration waits for the
   relay goes ahead of it. The earlier call is then refused with `client_not_now`, or

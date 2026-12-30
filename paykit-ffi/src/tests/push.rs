@@ -131,6 +131,11 @@ impl ScriptedRelay {
         self.push_keys.lock().unwrap().clone()
     }
 
+    /// How many handles each `PUT /push` had, in the order they were sent.
+    fn handles_written(&self) -> Vec<usize> {
+        self.handles.lock().unwrap().iter().map(Vec::len).collect()
+    }
+
     fn register(&self, request: &Request) -> Response {
         let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();

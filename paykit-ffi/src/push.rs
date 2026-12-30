@@ -11,10 +11,10 @@
 //! they bind no host-implemented relay, no read of the registration, and no sharing of
 //! handles between the app's devices.
 //!
-//! Each call goes in turns of at most one step at the service, a look at the app's own entry or
-//! one write ([`app::App::push_turn`]), and the relay is asked in none of them: the wallet takes
-//! its other calls in between, and a payment waits for no relay. Only the first read that a
-//! restore owes is made whole in the first turn.
+//! Each call goes in turns of one step at the service, at most one write and right before it any
+//! look at the app's own entry that it needs ([`app::App::push_turn`]), and the relay is asked in
+//! none of them: the wallet takes its other calls in between, and a payment waits for no relay.
+//! Only the first read that a restore owes is made whole in the first turn.
 
 use crate::{runtime, NativeWallet, WalletError};
 use pubky_dispatch_client::app::{

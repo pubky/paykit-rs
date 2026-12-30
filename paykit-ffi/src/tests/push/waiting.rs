@@ -32,7 +32,7 @@ type Call<T> = JoinHandle<Result<T, WalletError>>;
 /// What a registration waits for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Wait {
-    /// The service, to show the app's own entry before anything is saved.
+    /// The service, to show the app's own entry. The start goes right after it, in the same turn.
     Look,
     /// The service, to start the registration.
     Start,
@@ -195,9 +195,10 @@ fn test_push_waiting_for_the_relay_holds_up_no_payment_on_postgresql() {
     run(Backend::Service, payments_beside_a_silent_relay);
 }
 
-/// A payment waits for the one request of a registration that is under way at the service, and
-/// goes before the next one.
-async fn payment_between_two_requests(world: &World) -> TestResult {
+/// A call that comes while a registration is at the service waits for the step under way, and goes
+/// before the next one. A payment is several such calls, and one that comes then is made while the
+/// relay doesn't answer.
+async fn calls_between_two_steps(world: &World) -> TestResult {
     let mut wallets = Box::pin(Wallets::open(world, false)).await?;
     let request = wallets.send_request("btc", false).await?;
     wallets.payer.shutdown().await?;
@@ -206,25 +207,35 @@ async fn payment_between_two_requests(world: &World) -> TestResult {
     let wallet = &wallets.payer;
 
     let others = Others::new(world, &scripted);
-    let registering = others.registering(wallet, Wait::Start).await;
-    scripted.forget_sent();
-    let paying = tokio::spawn({
-        let wallet = wallet.clone();
-        async move { wallet.pay_request(request, PaymentOptions::default()).await }
-    });
-    until(|| wallet.call_waits()).await;
+    scripted.silent.send_replace(true);
+    // The step after the start is held.
+    world.hold_back_after(("PUT", "/push"), "GET", "/directory");
+    // The wallet is busy until all three wait for it, the registration first.
+    let (registering, paying, reading) = wallet
+        .lend(async |_| {
+            let registering = register(wallet, "device-token");
+            until(|| wallet.call_waits()).await;
+            let paying = begun(wallet.pay_request(request, PaymentOptions::default())).await;
+            (registering, paying, begun(wallet.payments()).await)
+        })
+        .await?;
+    soon(reading).await?;
+    others.is_held().await;
+    world.let_go();
+    paid(soon(paying).await?)?;
+    assert!(!registering.is_finished());
+    // The start alone: no handles are set before the relay answers.
+    assert_eq!(scripted.handles_written(), [0]);
+
     others.go_on();
-    paid(soon(paying).await??)?;
     assert_eq!(soon(registering).await??.handles, 1);
-    let claimed = scripted.first_sent("POST", "/ops");
-    let set = scripted.first_sent("PUT", "/push");
-    assert!(claimed.is_some() && claimed < set, "{claimed:?} {set:?}");
+    assert_eq!(wallets.account.calls.load(Ordering::SeqCst), 1);
     wallets.close().await
 }
 
 #[test]
-fn test_push_waiting_for_the_service_holds_up_a_payment_for_one_request() {
-    run(Backend::Scripted, payment_between_two_requests);
+fn test_push_waiting_for_the_service_holds_up_a_call_for_one_step() {
+    run(Backend::Scripted, calls_between_two_steps);
 }
 
 /// Pushes the user turns off while a registration waits stay off, whatever is answered later.
@@ -334,9 +345,10 @@ enum End {
     Drop,
 }
 
-/// A registration or a rotation that waits ends with the wallet or its host's wait, and makes no
-/// request after the one under way. Nor does the next start or a receive: only the host goes on
-/// with it, by a registration with the current device token.
+/// A registration or a rotation that waits ends with the wallet or its host's wait, and nothing of
+/// it follows the turn under way: one that waits for its look still makes the start, which sets no
+/// handles. The next load and a receive don't go on with it either. Only the host does, by a
+/// registration with the current device token.
 async fn ended_while_it_waits(world: &World, rotates: bool, wait: Wait, end: End) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
@@ -352,8 +364,11 @@ async fn ended_while_it_waits(world: &World, rotates: bool, wait: Wait, end: End
         others.registering(&wallet, wait).await
     };
     let asked = scripted.calls();
+    let written = scripted.handles_written().len();
     let made_no_other_request = || {
-        assert_eq!(scripted.first_sent("PUT", "/push"), None);
+        let starts = usize::from(wait == Wait::Look);
+        let writes = scripted.handles_written().split_off(written);
+        assert_eq!(writes, vec![0; starts], "{wait:?} {end:?}");
         assert_eq!(scripted.calls(), asked);
     };
     scripted.forget_sent();
@@ -402,10 +417,10 @@ async fn ended_while_it_waits(world: &World, rotates: bool, wait: Wait, end: End
     let handles = scripted.handles.lock().unwrap().clone();
     assert_eq!(handles.last().map(Vec::len), Some(1));
     assert_eq!(scripted.calls(), asked + 1);
-    // A rotation is finished under the new push key, unless it had saved nothing yet.
+    // A rotation is finished under the new push key.
     let keys = scripted.push_keys();
     let rotated = keys.first() != keys.last();
-    assert_eq!(rotated, rotates && wait != Wait::Look, "{wait:?} {end:?}");
+    assert_eq!(rotated, rotates, "{wait:?} {end:?}");
     wallet.shutdown().await?;
     Ok(())
 }
