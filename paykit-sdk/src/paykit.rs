@@ -896,6 +896,13 @@ pub struct Paykit {
     /// where a call that waits ends each pass early, none keeps the others from their turn
     /// (`Paykit::tend_private_lists`). Held in memory only: what is due is in the store.
     pub(crate) last_list_visited: Option<[u8; 32]>,
+    /// The counterparty whose list, then on its way, a receive looked for last, as
+    /// `last_list_visited` (`Paykit::note_arrivals`).
+    pub(crate) last_list_looked_for: Option<[u8; 32]>,
+    /// The last listing of every counter of this app, which a call for many lists made, until one
+    /// of them turned out to have moved (`Paykit::list_counters_for`). Held in memory only: a load
+    /// lists them again.
+    pub(crate) counters_listed: Option<crate::publish::Listed>,
     /// Whether the last read ended well and left more to do now ([`Paykit::reads_on`]).
     pub(crate) reads_on: bool,
     /// When, in service time, this handle last dropped the list offers it no longer keeps:
@@ -1042,6 +1049,8 @@ impl Paykit {
             raise_unwritten: false,
             failed_renewals: BTreeMap::new(),
             last_list_visited: None,
+            last_list_looked_for: None,
+            counters_listed: None,
             reads_on: false,
             offers_pruned_at: None,
             floor_rewrite_due: false,

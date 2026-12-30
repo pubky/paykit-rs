@@ -631,39 +631,50 @@ impl NativeWallet {
     /// Make a call for many entries: `turn`, and again until `call` is done, each time as a call of
     /// its own, so whatever waits for the wallet goes between two of them, and `call` holds what
     /// the turns so far learned. Returns their answers, with the error of a turn that failed,
-    /// after which none is made. It fails itself if there is no answer before that.
+    /// after which none is made. That turn may have ended in the middle, as when the wallet closes:
+    /// the answers it had by then, as `decided` names them, follow in the order of the entries,
+    /// `None` for one without. It fails itself if there is no answer before that.
     ///
     /// Once the host stops waiting, no other turn begins.
     pub(crate) async fn in_turns<C, A>(
         &self,
-        mut call: C,
+        call: C,
         is_done: fn(&C) -> bool,
+        decided: fn(&C) -> Vec<Option<A>>,
         turn: for<'a> fn(&'a mut Paykit, &'a mut C) -> BoxFuture<'a, paykit_sdk::Result<Vec<A>>>,
-    ) -> Result<(Vec<A>, Option<WalletError>), WalletError>
+    ) -> Result<(Vec<Option<A>>, Option<WalletError>), WalletError>
     where
         C: Send + 'static,
         A: Send + 'static,
     {
+        // Each turn holds it while it runs, and lets go of it also where it is ended.
+        let call = Arc::new(tokio::sync::Mutex::new(call));
         let mut answers = Vec::new();
         loop {
+            let held = Arc::clone(&call);
             let made = self
                 .turn(move |app| {
                     Box::pin(async move {
+                        let mut call = held.lock().await;
                         let answers = turn(app, &mut call).await?;
-                        Ok((call, answers))
+                        Ok((answers, is_done(&call)))
                     })
                 })
                 .await;
             match made {
-                Ok((left, made)) => {
-                    call = left;
-                    answers.extend(made);
+                Ok((made, done)) => {
+                    answers.extend(made.into_iter().map(Some));
+                    if done {
+                        return Ok((answers, None));
+                    }
                 }
-                Err(error) if answers.is_empty() => return Err(error),
-                Err(error) => return Ok((answers, Some(error))),
-            }
-            if is_done(&call) {
-                return Ok((answers, None));
+                Err(error) => {
+                    answers.extend(decided(&*call.lock().await));
+                    if !answers.iter().any(Option::is_some) {
+                        return Err(error);
+                    }
+                    return Ok((answers, Some(error)));
+                }
             }
         }
     }

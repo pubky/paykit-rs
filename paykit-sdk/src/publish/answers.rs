@@ -218,6 +218,11 @@ impl Answers {
         !self.hints.is_empty()
     }
 
+    /// Whether a proof is kept that decides, or may, whether a newer version goes.
+    pub(super) fn has_proofs(&self) -> bool {
+        !self.proofs.is_empty()
+    }
+
     /// Whether a repeat of the list was begun and isn't known to have ended.
     pub(super) fn owes_repeat(&self) -> bool {
         self.repeat.is_some()
@@ -738,38 +743,45 @@ impl Paykit {
             .await
     }
 
-    /// A reservation enters the outbox on application. Only the recipient's verified
-    /// inbox acceptance makes it a version sent, including after the native sent copy ages out.
+    /// [`Paykit::see_list_acceptance`], stored at once.
     pub(super) async fn observe_list_acceptance(
         &mut self,
         recipient: &mut ListRecipient,
         issue: &ListReservation,
     ) -> Result<Option<u64>> {
+        let (accepted, seen) = self.see_list_acceptance(recipient, issue).await?;
+        if seen {
+            self.local_put(&key::list_recipient(&recipient.recipient), recipient)
+                .await?;
+        }
+        Ok(accepted)
+    }
+
+    /// A reservation enters the outbox on application. Only the recipient's verified
+    /// inbox acceptance makes it a version sent, including after the native sent copy ages out.
+    /// When it was accepted, and whether `recipient` changed with it, which the caller stores.
+    pub(super) async fn see_list_acceptance(
+        &self,
+        recipient: &mut ListRecipient,
+        issue: &ListReservation,
+    ) -> Result<(Option<u64>, bool)> {
         if let Some(first) = recipient.answers.first(issue) {
-            return Ok(Some(first));
+            return Ok((Some(first), false));
         }
-        if !matches!(
-            self.app.delivery(&issue.id).await?,
-            Some(Delivery::Accepted { .. })
-        ) {
-            return Ok(None);
-        }
+        // The client keeps the copy of a message from its first acceptance on, also while it is
+        // sent again.
         let accepted = self
             .app
             .sent_message(&issue.id)
             .await?
             .filter(|sent| sent.to == recipient.recipient && sent.plaintext.hash() == issue.hash)
             .map(|sent| sent.accepted_at_ms);
-        if let Some(first) = accepted {
-            if recipient
-                .answers
-                .observe(issue, first, issue.choice == recipient.choice)?
-            {
-                self.local_put(&key::list_recipient(&recipient.recipient), recipient)
-                    .await?;
-            }
-        }
-        Ok(accepted)
+        let same_choice = issue.choice == recipient.choice;
+        let seen = match accepted {
+            Some(first) => recipient.answers.observe(issue, first, same_choice)?,
+            None => false,
+        };
+        Ok((accepted, seen))
     }
 
     /// Send `issue` again for the requests it answers, while it is still the newest version

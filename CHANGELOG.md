@@ -19,6 +19,21 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   call that was interrupted, it sends up to four of its requests again first.
 - In Rust, `Paykit::peers_turn` no longer answers in the order of the contacts given: match
   each answer by its `peer`. The bindings answer in that order as before.
+- A call for many lists (`queueLists`, `Paykit::lists_turn`) stores the choices of a turn
+  in one commit. Sharing a list with 200 new contacts takes 102 commits instead of 277.
+  If that commit fails, each list the turn changed has the error, and none of them is
+  known to be stored: call again.
+- A call for many lists the wallet holds already uses the listing an earlier call made since
+  the wallet was opened, for ten minutes. In that time, taking lists back in calls of eight
+  costs the same for each call, however many lists there are.
+- The `receive` after a call for many lists stores which of them arrived, eight in one
+  commit, and a call that waits goes before the rest of that look.
+- `queueLists` keeps the answer of each list decided before the wallet closed or the call was cut
+  off, whether that list was queued or refused. Only the others have the error `Closed`.
+- A call that takes back eight lists makes about 290 store calls, instead of 550 with 10 contacts
+  that have a list and 1200 with 60.
+- A withdrawal sent again after a move to a service whose clock is behind is dated no earlier
+  than the first one. The wallet couldn't read its lists any more in that case.
 
 ### Stores and Dispatch
 

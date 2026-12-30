@@ -2266,6 +2266,7 @@ pub struct FailNextKeep {
     outbox_unread: std::sync::atomic::AtomicBool,
     outbox_down: std::sync::atomic::AtomicBool,
     outbox_read: std::sync::atomic::AtomicBool,
+    sent_read: std::sync::atomic::AtomicBool,
     pending_unread: std::sync::atomic::AtomicBool,
     pending_down: std::sync::atomic::AtomicBool,
     keep_after_settle: std::sync::atomic::AtomicBool,
@@ -2366,6 +2367,11 @@ impl FailNextKeep {
         self.outbox_read
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
+    /// Fail the client's next read of a message it sent, once.
+    pub fn fail_next_sent_read(&self) {
+        self.sent_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     /// Once the client's next commit that queues a message applied, fail every read of
     /// its outbox until [`FailNextKeep::heal_outbox`].
     pub fn fail_outbox_after_queue(&self) {
@@ -2395,6 +2401,13 @@ impl FailNextKeep {
         if key.starts_with(b"out/")
             && self
                 .outbox_read
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(pubky_dispatch_client::error::StoreError::Unavailable);
+        }
+        if key.starts_with(b"sent/")
+            && self
+                .sent_read
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
             return Err(pubky_dispatch_client::error::StoreError::Unavailable);

@@ -1,10 +1,13 @@
 //! The calls for many contacts at once, as after an import and before leaving: what adding,
 //! removing, sharing a list with and taking it back from 1, 20 and 70 contacts asks of the own
-//! servers, one request after the other, and how many rounds the lists and the withdrawals then
-//! take to their contacts, each on its own way. Each contact's store work must not grow with the
-//! number of the others. Counted on the scripted backend only, and no file is written.
+//! servers, up to four requests at the same time for the contacts and one after the other for the
+//! lists, and how many rounds the lists and the withdrawals then take to their contacts, each on
+//! its own way. Each contact's store work must not grow with the number of the others. And what an
+//! app pays that takes its lists back in calls of eight, or has a few new contacts among those of a
+//! call. Counted on the scripted backend only, and no file is written.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 
 use futures_util::future::join_all;
 use paykit_sdk::{AppScopes, ListCall, ListsCall, MessageDelivery, Paykit, PeersCall};
@@ -41,6 +44,7 @@ struct Cost {
     theirs: u64,
     rounds: u64,
     store_calls: u64,
+    gets: u64,
     /// The commits to the store.
     commits: u64,
     /// How often the app looked through all entries of a kind, by their key family.
@@ -51,6 +55,10 @@ impl Cost {
     fn scans(&self, family: &str) -> u64 {
         self.scans.get(family).copied().unwrap_or(0)
     }
+
+    fn all_scans(&self) -> u64 {
+        self.scans.values().sum()
+    }
 }
 
 fn cost(span: &ActionSpan, calls: &[Call]) -> TestResult<Cost> {
@@ -60,6 +68,7 @@ fn cost(span: &ActionSpan, calls: &[Call]) -> TestResult<Cost> {
         theirs: 0,
         rounds: rounds(end.ms - span.start.ms),
         store_calls: 0,
+        gets: 0,
         commits: 0,
         scans: BTreeMap::new(),
     };
@@ -71,10 +80,13 @@ fn cost(span: &ActionSpan, calls: &[Call]) -> TestResult<Cost> {
             },
             CallKind::Store(store) => {
                 cost.store_calls += 1;
-                let commits = matches!(store.method, StoreMethod::Commit | StoreMethod::CommitIf);
-                cost.commits += u64::from(commits);
-                if store.method == StoreMethod::Scan {
-                    *cost.scans.entry(store.family.clone()).or_default() += 1;
+                match store.method {
+                    StoreMethod::Scan => {
+                        *cost.scans.entry(store.family.clone()).or_default() += 1;
+                    }
+                    StoreMethod::Commit | StoreMethod::CommitIf => cost.commits += 1,
+                    StoreMethod::Get => cost.gets += 1,
+                    StoreMethod::Acquire => {}
                 }
             }
             _ => {}
@@ -146,29 +158,38 @@ async fn accepted(wallet: &Paykit, messages: &[String]) -> TestResult {
     Ok(())
 }
 
-/// What `count` contacts cost, one call for each step: adding them, sharing a list with each,
-/// sending the lists, taking all of them back, sending the withdrawals, and removing the
-/// contacts.
-async fn journey(lab: &Lab, count: usize) -> TestResult<[Cost; 6]> {
-    let mut owner = Box::pin(lab.enroll(&format!("many-{count}"))).await?;
+/// Make `step` and count what it costs.
+async fn measured<T>(
+    lab: &Lab,
+    step: impl Future<Output = TestResult<T>>,
+) -> TestResult<(T, Cost)> {
+    let (made, span, calls) = Box::pin(lab.measure_unfiled(&MANY, step)).await?;
+    Ok((made, cost(&span, &calls)?))
+}
+
+/// A wallet called `name`, and `count` others that keep it as a contact.
+async fn wallet_and_contacts(
+    lab: &Lab,
+    name: &str,
+    count: usize,
+) -> TestResult<(Paykit, Vec<[u8; 32]>)> {
+    let mut owner = Box::pin(lab.enroll(name)).await?;
     let scopes = AppScopes::new().pay().request().manage_contacts().build()?;
     let (mut wallet, _) = Box::pin(lab.join(&mut owner, "wallet", scopes)).await?;
     wallet.send_apart(true);
     let mut contacts = Vec::new();
     for n in 0..count {
-        let mut owner = Box::pin(lab.enroll(&format!("many-{count}-{n}"))).await?;
+        let mut owner = Box::pin(lab.enroll(&format!("{name}-{n}"))).await?;
         let scopes = AppScopes::new().pay().manage_contacts().build()?;
         let (mut payer, _) = Box::pin(lab.join(&mut owner, "wallet", scopes)).await?;
         Box::pin(payer.keep_peer(&wallet.identity())).await?;
         contacts.push(payer.identity());
     }
+    Ok((wallet, contacts))
+}
 
-    let call = PeersCall::keep(&contacts);
-    let ((), span, calls) =
-        Box::pin(lab.measure_unfiled(&MANY, all_turns(&mut wallet, call))).await?;
-    let added = cost(&span, &calls)?;
-    assert_eq!(admitted(&wallet, &contacts).await?, count);
-
+/// A list for each of `contacts`, each with a payload of its own.
+fn lists_for(contacts: &[[u8; 32]]) -> TestResult<Vec<ListCall>> {
     let mut lists = Vec::new();
     for (n, recipient) in contacts.iter().enumerate() {
         lists.push(ListCall::Publish {
@@ -176,30 +197,39 @@ async fn journey(lab: &Lab, count: usize) -> TestResult<[Cost; 6]> {
             endpoints: list("btc-lightning-bolt12", &format!("lno1offer{n}"))?,
         });
     }
-    let queued = Box::pin(lab.measure_unfiled(&MANY, queue(&mut wallet, lists)));
-    let (messages, span, calls) = queued.await?;
-    let shared = cost(&span, &calls)?;
-    let sent = Box::pin(lab.measure_unfiled(&MANY, send(&mut wallet)));
-    let ((), span, calls) = sent.await?;
-    accepted(&wallet, &messages).await?;
-    let lists_sent = cost(&span, &calls)?;
+    Ok(lists)
+}
 
+fn withdrawals_from(contacts: &[[u8; 32]]) -> Vec<ListCall> {
     let withdraw = |recipient: &[u8; 32]| ListCall::Withdraw {
         recipient: *recipient,
     };
-    let lists = contacts.iter().map(withdraw).collect();
-    let queued = Box::pin(lab.measure_unfiled(&MANY, queue(&mut wallet, lists)));
-    let (messages, span, calls) = queued.await?;
-    let withdrawn = cost(&span, &calls)?;
-    let sent = Box::pin(lab.measure_unfiled(&MANY, send(&mut wallet)));
-    let ((), span, calls) = sent.await?;
+    contacts.iter().map(withdraw).collect()
+}
+
+/// What `count` contacts cost, one call for each step: adding them, sharing a list with each,
+/// sending the lists, taking all of them back, sending the withdrawals, and removing the
+/// contacts.
+async fn journey(lab: &Lab, count: usize) -> TestResult<[Cost; 6]> {
+    let name = format!("many-{count}");
+    let (mut wallet, contacts) = wallet_and_contacts(lab, &name, count).await?;
+
+    let call = PeersCall::keep(&contacts);
+    let ((), added) = measured(lab, all_turns(&mut wallet, call)).await?;
+    assert_eq!(admitted(&wallet, &contacts).await?, count);
+
+    let lists = lists_for(&contacts)?;
+    let (messages, shared) = measured(lab, queue(&mut wallet, lists)).await?;
+    let ((), lists_sent) = measured(lab, send(&mut wallet)).await?;
     accepted(&wallet, &messages).await?;
-    let withdrawals_sent = cost(&span, &calls)?;
+
+    let lists = withdrawals_from(&contacts);
+    let (messages, withdrawn) = measured(lab, queue(&mut wallet, lists)).await?;
+    let ((), withdrawals_sent) = measured(lab, send(&mut wallet)).await?;
+    accepted(&wallet, &messages).await?;
 
     let call = PeersCall::remove(&contacts);
-    let ((), span, calls) =
-        Box::pin(lab.measure_unfiled(&MANY, all_turns(&mut wallet, call))).await?;
-    let removed = cost(&span, &calls)?;
+    let ((), removed) = measured(lab, all_turns(&mut wallet, call)).await?;
     assert_eq!(admitted(&wallet, &contacts).await?, 0);
     Ok([
         added,
@@ -225,22 +255,29 @@ async fn many_contacts(lab: &Lab) -> TestResult {
         let contacts = count as u64;
         // One listing reads the counters, after the own directory; a few are read one by one.
         let counters = if count < 4 { contacts } else { 2 };
-        let lists = counters + contacts.div_ceil(ENTRIES);
+        // The app holds the listed counters of the lists it takes back.
+        let read_again = if count < 4 { contacts } else { 0 };
         let batches = contacts.div_ceil(ENTRIES);
         let turns = batches.div_ceil(AT_ONCE);
         // More than four contacts: one read of the lists, and only what is there is written.
         let read = u64::from(count > 4);
+        // Sharing looks at the deny list first.
+        let (share, withdraw) = (counters + batches + 1, read_again + batches);
         for (cost, requests, rounds) in [
             (added, batches, turns),
-            // Sharing looks at the deny list first.
-            (shared, lists + 1, lists + 1),
-            (withdrawn, lists, lists),
+            (shared, share, share),
+            (withdrawn, withdraw, withdraw),
             (removed, read + batches, read + turns),
         ] {
             assert_eq!(cost.own, requests, "{count} contacts");
             // Only the batches of a turn go at the same time, and no contact's server is asked.
             assert_eq!((cost.rounds, cost.theirs), (rounds, 0));
         }
+        // A batch of lists stores its choices, which of the lists it replaces arrived, itself, its
+        // answer and what follows in one commit each, however many lists it has.
+        assert_eq!(shared.commits, 4 * batches + counters, "{count} contacts");
+        let commits = 6 * batches + read_again;
+        assert_eq!(withdrawn.commits, commits, "{count} contacts");
         // The batches of a turn are saved in one commit, marked as sent in one, and the messages
         // to their contacts are queued in one. Only the answers take a commit each. A payment that
         // waits for the turn waits for all of these.
@@ -248,10 +285,7 @@ async fn many_contacts(lab: &Lab) -> TestResult {
         // One look for each batch at the lists shared before, or at the queued messages: both
         // grow with the contacts.
         for looks in [shared.scans("p/paykit/lrec/"), withdrawn.scans("out/")] {
-            assert!(
-                looks <= contacts.div_ceil(ENTRIES),
-                "{shared:?} {withdrawn:?}"
-            );
+            assert!(looks <= batches, "{shared:?} {withdrawn:?}");
         }
         // One request to each contact, as many at the same time as there are places. Before the
         // first message to a contact, four more look its service up.
@@ -267,6 +301,100 @@ async fn many_contacts(lab: &Lab) -> TestResult {
     };
     for (step, (some, many)) in some.iter().zip(many).enumerate() {
         assert!(many <= some, "step {step}: {some} store calls, then {many}");
+    }
+    Ok(())
+}
+
+/// What taking back the lists of `count` contacts costs, each call for eight of them, and the first
+/// receive after those.
+async fn taken_back(lab: &Lab, count: usize) -> TestResult<(Vec<Cost>, Cost)> {
+    let name = format!("back-{count}");
+    let (mut wallet, contacts) = wallet_and_contacts(lab, &name, count).await?;
+    all_turns(&mut wallet, PeersCall::keep(&contacts)).await?;
+    queue(&mut wallet, lists_for(&contacts)?).await?;
+    send(&mut wallet).await?;
+    Box::pin(wallet.receive(None)).await?;
+    let mut calls = Vec::new();
+    for eight in contacts.chunks(8) {
+        let lists = withdrawals_from(eight);
+        calls.push(measured(lab, queue(&mut wallet, lists)).await?.1);
+    }
+    send(&mut wallet).await?;
+    let receive = async {
+        Box::pin(wallet.receive(None)).await?;
+        Ok(())
+    };
+    let ((), received) = measured(lab, receive).await?;
+    Ok((calls, received))
+}
+
+#[tokio::test]
+async fn test_request_counts_lists_taken_back_in_calls_of_eight() -> TestResult {
+    on_scripted_backend(calls_of_eight).await
+}
+
+/// An app that takes its lists back in calls of eight pays the same for each, however many lists
+/// it holds, and its next receive notes that all of them arrived, eight in one commit.
+async fn calls_of_eight(lab: &Lab) -> TestResult {
+    let (few, received_few) = Box::pin(taken_back(lab, 16)).await?;
+    let (many, received_many) = Box::pin(taken_back(lab, 56)).await?;
+    println!("a call: {:?}", few[0]);
+    println!("receives: {received_few:?} {received_many:?}");
+    let of_call = |cost: &Cost| (cost.own, cost.gets, cost.all_scans(), cost.commits);
+    for cost in few.iter().chain(&many) {
+        assert_eq!(of_call(cost), of_call(&few[0]), "{cost:?}");
+        // The counters were listed when the lists were shared, so only the batch is sent.
+        assert_eq!((cost.own, cost.scans("ocert/")), (1, 8), "{cost:?}");
+        // The publications kept for a contact are looked through once, and the batches that wait
+        // for an answer not once for each list.
+        assert_eq!(cost.scans("p/paykit/lp/"), 8, "{cost:?}");
+        assert!(cost.scans("opq/") < 8, "{cost:?}");
+    }
+    // The feed shows the app its own writes, and the client looks for the certificate of each.
+    // Nothing else is looked through for each list.
+    let of_receive = |cost: &Cost| (cost.own, cost.all_scans() - cost.scans("ocert/"));
+    assert_eq!(of_receive(&received_few), of_receive(&received_many));
+    let more = (56 - 16) / ENTRIES;
+    assert_eq!(received_many.commits, received_few.commits + more);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_request_counts_lists_for_known_and_new_contacts_take_one_listing() -> TestResult {
+    on_scripted_backend(known_and_new).await
+}
+
+/// A call that changes the lists of known contacts and shares one with new ones, three among each
+/// eight, reads the counters of all of them at once, however many turns it takes. So does one whose
+/// first eight are known, and whose later known ones keep the list they have.
+async fn known_and_new(lab: &Lab) -> TestResult {
+    for (count, every_turn) in [(16, true), (40, true), (24, false), (40, false)] {
+        let name = format!("mixed-{count}-{every_turn}");
+        let (mut wallet, contacts) = wallet_and_contacts(lab, &name, count).await?;
+        all_turns(&mut wallet, PeersCall::keep(&contacts)).await?;
+        let (mut shared, mut lists) = (Vec::new(), Vec::new());
+        for (n, shared_first) in lists_for(&contacts)?.into_iter().enumerate() {
+            let new = n % 8 < 3 && (every_turn || n >= 8);
+            if !new {
+                shared.push(shared_first.clone());
+            }
+            lists.push(if !new && (every_turn || n < 8) {
+                ListCall::Publish {
+                    recipient: contacts[n],
+                    endpoints: list("btc-lightning-bolt12", &format!("lno1changed{n}"))?,
+                }
+            } else {
+                shared_first
+            });
+        }
+        queue(&mut wallet, shared).await?;
+        send(&mut wallet).await?;
+        let (messages, cost) = measured(lab, queue(&mut wallet, lists)).await?;
+        println!("{count} known and new, {every_turn}: {cost:?}");
+        assert_eq!(messages.len(), count);
+        // One listing reads the counters, after the own directory.
+        let batches = (count as u64).div_ceil(ENTRIES);
+        assert_eq!(cost.own, 2 + batches, "{cost:?}");
     }
     Ok(())
 }
