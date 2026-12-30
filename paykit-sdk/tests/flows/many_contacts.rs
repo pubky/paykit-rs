@@ -144,45 +144,6 @@ async fn test_many_contacts_one_refused_fails_alone() {
     assert_eq!(asked(&w, from, "/ops"), 1);
 }
 
-/// The answers come in the order given. Those of contacts after a refused batch wait for its
-/// contacts, and aren't lost if a turn fails before these are decided: the call is over then, with
-/// that turn's error for the contacts it left.
-#[tokio::test]
-async fn test_many_contacts_answers_wait_for_a_refused_batch_before_them() {
-    for fails in [false, true] {
-        let w = World::new();
-        let mut shop = contacts_shop(&w, store()).await;
-        let contacts = contacts(&w, 48);
-        keep(&mut shop, &contacts).await;
-        let mut removing = PeersCall::remove(&contacts);
-        for _ in 0..2 {
-            refuse_next(&w, ErrorCode::QuotaExceeded);
-        }
-        // Eight are in the first batch refused, and eight in the second.
-        let first = shop.peers_turn(&mut removing).await.unwrap();
-        assert!(first.is_empty() && !removing.is_done());
-        assert_eq!(admitted(&shop, &contacts[16..32]).await, [0; 0]);
-        if fails {
-            w.bob.dispatch().fail_next(Fault::Unreachable {
-                path: "/allow".into(),
-                after: 0,
-            });
-        }
-        let removed = shop.peers_turn(&mut removing).await.unwrap();
-        if fails {
-            assert!(removing.is_done());
-            let left = [all(16), (32..48).collect()].concat();
-            assert_eq!(refused(&contacts, &removed), left);
-            assert_eq!(admitted(&shop, &contacts).await, left);
-            continue;
-        }
-        assert_eq!(refused(&contacts[..4], &removed), [0; 0]);
-        let rest = all_turns(&mut shop, removing).await;
-        assert_eq!(refused(&contacts[4..], &rest), [0; 0]);
-        none_there(&mut shop).await;
-    }
-}
-
 /// A batch whose answer is lost is kept for all its contacts, and those sent with it are decided
 /// by their own answers. The later ones are kept behind it with no request, so the Dispatch is
 /// waited for once. Every contact goes in once it answers, and is asked once.
@@ -357,7 +318,10 @@ async fn test_many_contacts_added_during_a_removal_are_removed() {
     keep(&mut shop, &contacts).await;
     let from = w.router.log().len();
     refuse_next(&w, ErrorCode::QuotaExceeded);
-    let removed = remove(&mut shop, &contacts).await;
+    let mut removed = remove(&mut shop, &contacts).await;
+    // The contacts of the refused request have their answers after those sent with it.
+    assert_eq!(removed[0].peer, contacts[8]);
+    removed.sort_by_key(|one| contacts.iter().position(|contact| *contact == one.peer));
     assert_eq!(refused(&contacts, &removed), [0; 0]);
     // The refused request and three others, its eight contacts one by one, and the rest.
     assert_eq!(read_and_written(&w, from), (2, 4 + 8 + 2));

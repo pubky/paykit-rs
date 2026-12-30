@@ -6,8 +6,8 @@ use super::{
     wallet::{host, run},
 };
 use crate::{
-    self_enroll::map_signer_error, SelfEnrollmentApproval, WalletEnrollment, WalletError,
-    WalletFailure, WalletHost,
+    self_enroll::map_signer_error, NativeWallet, SelfEnrollmentApproval, WalletEnrollment,
+    WalletError, WalletFailure, WalletHost, WalletScopes,
 };
 use pubky_dispatch_client::{
     testing::{Fault, ScriptedDispatch},
@@ -27,11 +27,11 @@ const GONE: &str = "https://gone.example";
 const REFERENCE: [u8; 16] = [1; 16];
 
 /// A wallet that approves its own enrollment, and the Dispatch it enrolls at.
-struct Wallet {
+pub(super) struct Wallet {
     dispatch: Arc<ScriptedDispatch>,
     transport: Arc<MockTransport>,
     enrollment: Arc<WalletEnrollment>,
-    host: WalletHost,
+    pub(super) host: WalletHost,
     secret: [u8; 32],
     caps: String,
     request: Vec<u8>,
@@ -40,6 +40,10 @@ struct Wallet {
 
 impl Wallet {
     async fn new(world: &World) -> TestResult<Self> {
+        Self::with_scopes(world, super::paying()).await
+    }
+
+    pub(super) async fn with_scopes(world: &World, scopes: WalletScopes) -> TestResult<Self> {
         let id = world.identity("wallet")?;
         let clock = world.clock().clone();
         let dispatch = ScriptedDispatch::unenrolled_at(id.key(), [4; 32], clock.clone(), ORIGIN);
@@ -51,7 +55,7 @@ impl Wallet {
         host.transport = transport.clone();
         let enrollment = WalletEnrollment::new(host.store.clone());
         let caps = enrollment
-            .begin_enrollment(REFERENCE.into(), super::paying())
+            .begin_enrollment(REFERENCE.into(), scopes.clone())
             .await?
             .capabilities;
         let request = enrollment
@@ -61,7 +65,7 @@ impl Wallet {
                 [8; 32].into(),
                 caps.clone(),
                 [9; 32].into(),
-                super::paying(),
+                scopes,
             )
             .await?
             .signed_request;
@@ -97,21 +101,20 @@ impl Wallet {
     }
 
     /// The approval joins the wallet: the first enrollment is whole.
-    async fn joins(&self) -> TestResult {
+    pub(super) async fn joins(&self) -> TestResult<Arc<NativeWallet>> {
         self.joins_at(ORIGIN).await
     }
 
     /// [`Wallet::joins`] where the host names `origin`.
-    async fn joins_at(&self, origin: &str) -> TestResult {
+    async fn joins_at(&self, origin: &str) -> TestResult<Arc<NativeWallet>> {
         let approved = self.approve_at(origin).await?;
         self.enrollment
             .accept_approval(REFERENCE.into(), approved.identity, approved.claim)
             .await?;
-        self.host.complete_enrollment(REFERENCE.into()).await?;
-        Ok(())
+        Ok(self.host.complete_enrollment(REFERENCE.into()).await?)
     }
 
-    fn refuse(&self, path: &str, code: ErrorCode, current: Value) {
+    pub(super) fn refuse(&self, path: &str, code: ErrorCode, current: Value) {
         self.dispatch.fail_next(Fault::Error {
             path: path.into(),
             code,

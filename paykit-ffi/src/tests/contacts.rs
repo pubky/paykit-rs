@@ -2,6 +2,7 @@
 //! (Dispatch spec 7; Paykit spec 8.1).
 
 use super::{
+    first_setup,
     lookups::{as_time_passes, held_back},
     method::Account,
     refusal::categorized,
@@ -18,6 +19,7 @@ use pubky_dispatch_client::app::AppError;
 use pubky_dispatch_client::transport::{
     BoxFuture, FirstSend, Request, Response, Transport, TransportError,
 };
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_harness::{Backend, World};
 use pubky_dispatch_signer::{CertChange, UserConfirmed};
 use std::sync::{Arc, Mutex};
@@ -397,24 +399,33 @@ async fn closed_between_two_turns(world: &World) -> TestResult {
         manage_contacts: true,
         ..Default::default()
     };
-    let (host, wallet, app_id, _signer) =
-        Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
+    let (host, wallet, app_id, _signer) = Box::pin(enrolled_wallet(
+        world,
+        root.path(),
+        account,
+        scopes.clone(),
+        None,
+    ))
+    .await?;
     wallet.receive().await?;
     let mut peers: Vec<Vec<u8>> = Vec::new();
     for n in 0..40 {
         peers.push(world.identity(&format!("closed-{n}"))?.public().into());
     }
     peers.insert(3, vec![7; 31]);
-    // How many of the valid ones were done: those before the first that has the error.
+    // Which of the valid ones were done. Every other has the error.
     let done = |answers: Vec<PeerAnswer>| {
         let named: Vec<_> = answers.iter().map(|answer| answer.peer.clone()).collect();
         assert_eq!(named, peers);
         let mut errors: Vec<_> = answers.into_iter().map(|answer| answer.error).collect();
         let bad = errors.remove(3);
         assert!(matches!(bad, Some(WalletError::InvalidInput { .. })));
-        let done = errors.iter().take_while(|error| error.is_none()).count();
-        for error in &errors[done..] {
-            assert!(matches!(error, Some(WalletError::Closed)), "{error:?}");
+        let mut done = Vec::new();
+        for (place, error) in errors.into_iter().enumerate() {
+            match error {
+                None => done.push(place),
+                Some(error) => assert!(matches!(error, WalletError::Closed), "{error:?}"),
+            }
         }
         done
     };
@@ -425,7 +436,7 @@ async fn closed_between_two_turns(world: &World) -> TestResult {
     );
     held?;
     closed?;
-    assert_eq!(done(added?), 32);
+    assert_eq!(done(added?), Vec::from_iter(0..32));
     let refused = wallet.keep_peers(peers.clone()).await;
     assert!(matches!(refused, Err(WalletError::Closed)));
 
@@ -440,7 +451,8 @@ async fn closed_between_two_turns(world: &World) -> TestResult {
         Ok::<_, WalletError>(admitted)
     };
     assert_eq!(admitted(&wallet).await?, Vec::from_iter(0..32));
-    assert_eq!(done(wallet.keep_peers(peers.clone()).await?), 40);
+    let all = done(wallet.keep_peers(peers.clone()).await?);
+    assert_eq!(all, Vec::from_iter(0..40));
     let (held, removed, closed) = tokio::join!(
         wallet.lend(async |_| ()),
         wallet.remove_peers(peers.clone()),
@@ -448,9 +460,27 @@ async fn closed_between_two_turns(world: &World) -> TestResult {
     );
     held?;
     closed?;
-    assert_eq!(done(removed?), 32);
+    assert_eq!(done(removed?), Vec::from_iter(0..32));
     let wallet = host.load(app_id).await?;
     assert_eq!(admitted(&wallet).await?, Vec::from_iter(32..40));
+    wallet.shutdown().await?;
+
+    // The contacts of a batch the Dispatch refuses go on their own in later turns. Those added
+    // beside it keep their answers all the same.
+    let refusing = first_setup::Wallet::with_scopes(world, scopes).await?;
+    let wallet = refusing.joins().await?;
+    wallet.receive().await?;
+    refusing.refuse("/ops", ErrorCode::QuotaExceeded, serde_json::Value::Null);
+    let (held, added, closed) = tokio::join!(
+        wallet.lend(async |_| ()),
+        wallet.keep_peers(peers.clone()),
+        wallet.shutdown(),
+    );
+    held?;
+    closed?;
+    assert_eq!(done(added?), Vec::from_iter(8..32));
+    let wallet = refusing.host.load(wallet.app_id().await?).await?;
+    assert_eq!(admitted(&wallet).await?, Vec::from_iter(8..32));
     wallet.shutdown().await?;
     Ok(())
 }
