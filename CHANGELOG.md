@@ -21,9 +21,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   5 instead of 6 under an Allowance. The period's record, its claim and the wallet's own
   `identity.json` are read at the same time.
 - Such a payment ends on an alarm its own `identity.json` or the claim raises before it
-  asks the user to confirm anything, or says that the period's record can't be read now.
-  A period that its record shows paid is still told first. While the wallet's own Homeserver
-  doesn't answer, that takes up to ten seconds longer where another app of the user paid it.
+  asks the user to confirm anything. A period that its record shows paid is still told first,
+  and without waiting for the wallet's own Homeserver.
 
 ### Messages
 
@@ -46,7 +45,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ### Stores and Dispatch
 
-- Dispatch is pinned to `630b1fce6a39949c319d9b3f6d80480a74146326`, and `pubky-swap` moves with it.
+- Dispatch is pinned to `7be7fcb1c89405598cbb043673c91939c5f94078`, and `pubky-swap` moves with it.
   The stores keep their versions, and the service needs no update.
 - What rc17 or older stored of an unfinished search for the app's own renewed certificate isn't
   read any more: the next such search fails on it. Opening the wallet once with rc18 or rc19 isn't

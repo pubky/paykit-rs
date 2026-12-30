@@ -79,7 +79,7 @@ use crate::journal::{
     AttemptFacts, Destination, JournalEntry, KeptAmount, KeptPrice, PaymentView, Stage,
     TransferBound,
 };
-use crate::loss::OwnIdentityRead;
+use crate::loss::ClaimAndIdentity;
 use crate::notices::NoticeKind;
 use crate::paykit::Paykit;
 use crate::rail::{
@@ -1111,8 +1111,8 @@ pub(crate) struct ClaimForPayment {
     /// The mark that it was SETTLED, held before the read.
     settled: Option<crate::state::SettledObligation>,
     /// The claim, and what the read of the own `identity.json` beside it came to, `None` where
-    /// that wasn't asked for.
-    read: Result<(Option<ClaimRead>, Option<OwnIdentityRead>)>,
+    /// that wasn't asked for, or not waited for.
+    read: Result<ClaimAndIdentity>,
 }
 
 /// Whether checking a payment's doubt asks the payment method about earlier attempts
@@ -5707,7 +5707,9 @@ impl Paykit {
 
     /// The record at `target` read now, for what decides before the claim, and beside it the claim
     /// of `obligation` with the own `identity.json` for [`Paykit::payable_claim`] (Paykit spec 14).
-    /// The caller judges the record first, whatever the claim's read came to.
+    /// The caller judges the record first, whatever the claim's read came to. Where a record is
+    /// there, or can't be read, the own `identity.json` may be missing from what was read:
+    /// [`Paykit::payable_claim`] reads it for a payment that goes on.
     ///
     /// # Errors
     ///
@@ -5721,7 +5723,6 @@ impl Paykit {
         let (record, read) = self
             .record_claim_and_own_identity(target, obligation)
             .await?;
-        let read = read.map(|(claim, refreshed)| (claim, Some(refreshed)));
         Ok((record, ClaimForPayment { settled, read }))
     }
 
@@ -5807,7 +5808,8 @@ impl Paykit {
     /// asks for it no second time. A quote ([`PayOptions::quote_only`]) opens no attempt and
     /// reads the claim alone. Nothing is asked for a claim already read, `asked`
     /// ([`Paykit::record_beside_claim`]), a read of it that failed being told here; only its
-    /// `identity.json` is read again, where the confirmation is 60 s old by now.
+    /// `identity.json` is read again, where the confirmation is 60 s old by now, and read here
+    /// where its answer wasn't waited for.
     ///
     /// With the claim, the earlier attempts of the doubt found here that the user confirmed,
     /// for the attempt opened over it ([`JournalEntry::staged_doubt_confirmed`]): none where
@@ -5834,8 +5836,7 @@ impl Paykit {
                 let read = if options.quote_only {
                     (self.read_claim(obligation).await?, None)
                 } else {
-                    let (read, refreshed) = self.claim_and_own_identity(obligation).await?;
-                    (read, Some(refreshed))
+                    self.claim_and_own_identity(obligation).await?
                 };
                 let read = Ok(read);
                 ClaimForPayment { settled, read }
@@ -5862,16 +5863,24 @@ impl Paykit {
                 MethodHistory::Ask,
             )
             .await?;
-        if let Some(refreshed) = own_identity {
-            if own_identity_confirms(refreshed)?? && read_ahead {
-                // What was judged since may have outlasted the 60 s: only then it is read again.
-                self.own_identity_confirmed(false).await??;
-            }
-            self.own_identity_confirmed_lately()?;
-            // The copy just read may show this app removed: nothing more is asked for a payment
-            // it can't make.
-            self.refresh_own()?;
+        if options.quote_only {
+            return Ok((view, doubtful));
         }
+        match own_identity {
+            Some(refreshed) => {
+                if own_identity_confirms(refreshed)?? && read_ahead {
+                    // What was judged since may have outlasted the 60 s: only then it is read
+                    // again.
+                    self.own_identity_confirmed(false).await??;
+                }
+            }
+            // Not waited for beside the record: no payment goes on without it.
+            None => self.own_identity_confirmed(true).await??,
+        }
+        self.own_identity_confirmed_lately()?;
+        // The copy just read may show this app removed: nothing more is asked for a payment it
+        // can't make.
+        self.refresh_own()?;
         Ok((view, doubtful))
     }
 

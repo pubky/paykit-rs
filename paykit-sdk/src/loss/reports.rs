@@ -52,8 +52,9 @@ pub struct RecoveryReport {
 /// What a read of the own `identity.json` beside a claim came to.
 pub(crate) type OwnIdentityRead = std::result::Result<IdentityRefresh, AppError>;
 
-/// A claim read, and the own `identity.json` beside it.
-pub(crate) type ClaimAndIdentity = (Option<ClaimRead>, OwnIdentityRead);
+/// A claim read, and the own `identity.json` beside it: `None` where its answer wasn't waited for
+/// ([`Paykit::record_claim_and_own_identity`]).
+pub(crate) type ClaimAndIdentity = (Option<ClaimRead>, Option<OwnIdentityRead>);
 
 impl RecoveryReport {
     /// Whether the disclosed inputs reproduce the three commitments this original signed.
@@ -100,12 +101,14 @@ impl Paykit {
         claim_key: &[u8; 32],
     ) -> Result<ClaimAndIdentity> {
         let read = self.app.read_claim_and_identity(claim_key).await;
+        let read = read.map(|(claim, refreshed)| (claim, Some(refreshed)));
         self.note_claim_and_own_identity(claim_key, read).await
     }
 
     /// [`Paykit::claim_and_own_identity`] with the record at `target` read at the same time
     /// (`App::read_record_claim_and_identity`): the first result, which the caller judges before
-    /// the other.
+    /// the other. Only a record shown not to be there has the call wait for the Homeserver: one that
+    /// is there, or can't be read, may end the attempt, and the Homeserver may stay silent.
     ///
     /// # Errors
     ///
@@ -117,7 +120,9 @@ impl Paykit {
     ) -> Result<(Result<RecordRead>, Result<ClaimAndIdentity>)> {
         let read = self
             .app
-            .read_record_claim_and_identity(target, claim_key)
+            .read_record_claim_and_identity(target, claim_key, |record| {
+                record.as_ref().is_ok_and(crate::history::shows_none)
+            })
             .await;
         let (record, read) = read?;
         let read = self.note_claim_and_own_identity(claim_key, read).await;
@@ -133,7 +138,9 @@ impl Paykit {
         // Without a claim, a store failure can be that of the claim: it holds no edit of the own
         // record.
         let (claim, refreshed) = read?;
-        self.note_own_record_write(&refreshed);
+        if let Some(refreshed) = &refreshed {
+            self.note_own_record_write(refreshed);
+        }
         if let Some(read) = &claim {
             self.keep_mark_of_read(claim_key, read).await?;
         }

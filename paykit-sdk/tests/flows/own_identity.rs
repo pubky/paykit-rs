@@ -3,6 +3,7 @@
 //! after one wait for the Homeserver, before any attempt. The record of a Billing Period that the
 //! wallet holds none of is read beside both, and judged before them.
 
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 
 use paykit_lib::derive::natural_key;
@@ -289,6 +290,119 @@ async fn test_own_identity_paid_period_told_whatever_the_reads_beside_its_record
             assert!(wallet.payments().await.unwrap().is_empty(), "{case}");
             assert_eq!(w.rail.all_executions().len(), 1, "{case}");
         }
+    }
+}
+
+/// Alice's Homeserver, which never answers one read of her `identity.json` once `lost` is set.
+struct OneReadLost {
+    inner: Arc<TestHomeserver>,
+    alice: [u8; 32],
+    lost: AtomicBool,
+}
+
+impl HomeserverReader for OneReadLost {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+        limit_ms: Option<u64>,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        if identity == self.alice && path == IDENTITY_PATH && self.lost.swap(false, SeqCst) {
+            return Box::pin(std::future::pending());
+        }
+        self.inner.get(identity, path, limit_ms)
+    }
+}
+
+#[tokio::test]
+async fn test_own_identity_unanswered_beside_a_period_record_holds_up_nothing() {
+    // Alice's Homeserver never answers the read made beside the period's record. What that record
+    // decides is told without it: that her phone paid January, or that the record can't be read.
+    // Over the phone's failed attempt the payment goes on, and her identity.json is read again
+    // before it: a wallet it shows removed opens no attempt, and any other pays once it has read
+    // what the phone wrote on the request.
+    for case in ["paid", "unread", "failed", "failed and removed"] {
+        let w = World::new();
+        let store = crate::common::store();
+        let mut wallet = w.wallet_on("wallet", Arc::clone(&store)).await;
+        let mut phone = w.wallet("phone").await;
+        let mut tablet = w.wallet("tablet").await;
+        let request = owed(&w, &mut wallet, true).await;
+        phone.receive(None).await.unwrap();
+        tablet.receive(None).await.unwrap();
+        let mut options = PayOptions::default();
+        if case.starts_with("failed") {
+            w.rail.next(Behaviour::Fail);
+            let failed = pay(&mut phone, &request, true).await.unwrap();
+            assert!(matches!(failed, PayOutcome::Failed { .. }), "{failed:?}");
+            let shown = pay(&mut tablet, &request, true).await.unwrap_err();
+            let Some(Refusal::MayBePaid {
+                doubt: Some(doubt), ..
+            }) = shown.refusal()
+            else {
+                panic!("{shown:?}");
+            };
+            options = options.with_may_be_paid_confirmed((**doubt).clone());
+        } else {
+            pay(&mut phone, &request, true).await.unwrap();
+        }
+        let (app_id, removal) = (wallet.app_id(), removal_of(&w, &wallet));
+        drop(wallet);
+        let homeserver = Arc::new(OneReadLost {
+            inner: Arc::clone(&w.homeserver),
+            alice: w.alice_id(),
+            lost: false.into(),
+        });
+        let mut env = w.env(&w.alice, store);
+        env.homeserver = Arc::clone(&homeserver) as Arc<dyn HomeserverReader>;
+        let mut wallet = Paykit::load(
+            env,
+            paykit_sdk::PaykitConfig::default(),
+            app_id,
+            Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+            w.timer(),
+        )
+        .await
+        .unwrap();
+        match case {
+            "unread" => unreachable(&w, &period_path(&wallet, &request)),
+            "failed and removed" => w.homeserver.publish(&removal).unwrap(),
+            _ => {}
+        }
+        let (from, calls) = (w.router.log().len(), w.rail.all_pay_calls().len());
+        let reads = w.homeserver.identity_reads(&w.alice_id());
+        homeserver.lost.store(true, SeqCst);
+        let answer = by_user(&mut wallet, &request, january(), options.clone());
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), answer).await;
+        let answer = answer.expect(case);
+        assert!(!homeserver.lost.load(SeqCst), "{case}: asked beside");
+        if case == "failed" {
+            assert!(
+                matches!(answer, Err(PaykitError::Conflict(_))),
+                "{answer:?}"
+            );
+            assert_eq!(w.homeserver.identity_reads(&w.alice_id()), reads + 1);
+            wallet.receive(None).await.unwrap();
+            let paid = by_user(&mut wallet, &request, january(), options).await;
+            let paid = paid.unwrap();
+            assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+            assert_eq!(w.rail.all_pay_calls().len(), calls + 1);
+            continue;
+        }
+        let refused = answer.unwrap_err();
+        let told = match case {
+            "paid" => refused.refusal() == Some(&Refusal::AlreadyPaid),
+            "unread" => matches!(refused.refusal(), Some(Refusal::DispatchUnavailable(_))),
+            _ => refused.refusal() == Some(&Refusal::AppRemoved),
+        };
+        assert!(told, "{case}: {refused:?}");
+        assert_eq!(
+            asked(&w, from, &period_path(&wallet, &request)),
+            1,
+            "{case}"
+        );
+        assert!(wallet.payments().await.unwrap().is_empty(), "{case}");
+        assert_eq!(w.rail.all_pay_calls().len(), calls, "{case}");
     }
 }
 
