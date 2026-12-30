@@ -166,7 +166,11 @@ async fn contacts_require_manage_scope(world: &World) -> TestResult {
         pay_only.keep_peer(peer.into()).await,
         pay_only.remove_kept_peer(peer.into()).await,
         pay_only.remove_reply(peer.into()).await,
-        pay_only.keep_peers(vec![peer.into()]).await.map(drop),
+        // Also with an entry that is refused by itself.
+        pay_only
+            .keep_peers(vec![vec![7; 31], peer.into()])
+            .await
+            .map(drop),
         pay_only.remove_peers(vec![peer.into()]).await.map(drop),
         pay_only.block(peer.into()).await,
         pay_only.unblock(peer.into()).await,
@@ -394,7 +398,7 @@ fn test_contacts_many_in_one_call_on_service() {
 
 /// The wallet is closed while a call for many contacts is under way: what its first turn did
 /// keeps its answers and stays done, and each contact it didn't get to has the error. Only a
-/// call that did nothing fails as a whole.
+/// call that no turn began for fails as a whole.
 async fn closed_between_two_turns(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
@@ -464,8 +468,10 @@ async fn closed_between_two_turns(world: &World) -> TestResult {
     );
     held?;
     closed?;
-    // The first turn of a removal only reads the lists, so nothing was done.
-    assert!(matches!(removed, Err(WalletError::Closed)));
+    // The first turn of a removal only reads the lists, so nothing was done. The entry that names
+    // no identity keeps its answer all the same.
+    assert!(removed.is_ok(), "the call failed as a whole: {removed:?}");
+    assert!(done(removed?).is_empty());
     let wallet = host.load(app_id).await?;
     assert_eq!(admitted(&wallet).await?, Vec::from_iter(0..40));
     wallet.shutdown().await?;
@@ -493,6 +499,49 @@ async fn closed_between_two_turns(world: &World) -> TestResult {
 #[test]
 fn test_contacts_many_closed_between_two_turns_keep_what_was_done() {
     run(Backend::Scripted, closed_between_two_turns);
+}
+
+/// The user signs out while the first turn of a call for many contacts waits for the answer to its
+/// batch: the entry that names no identity keeps its answer, and each of the others has the error.
+async fn left_while_contacts_wait(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = WalletScopes {
+        pay: true,
+        manage_contacts: true,
+        ..Default::default()
+    };
+    let (_host, wallet, _, _signer) =
+        Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
+    wallet.receive().await?;
+    let peer = |name: &str| world.identity(name).map(|peer| peer.public().to_vec());
+    let peers = vec![peer("left-0")?, vec![7; 31], peer("left-1")?];
+    world.hold_back("POST", "/ops");
+    let leaving = async {
+        held_back(world, 1).await;
+        wallet.clone().leave_dispatch(100).await
+    };
+    let (added, left) = tokio::join!(wallet.keep_peers(peers), leaving);
+    left?;
+    assert!(added.is_ok(), "the call failed as a whole: {added:?}");
+    let errors: Vec<_> = added?.into_iter().map(|answer| answer.error).collect();
+    assert!(
+        matches!(
+            errors[..],
+            [
+                Some(WalletError::Closed),
+                Some(WalletError::InvalidInput { .. }),
+                Some(WalletError::Closed),
+            ]
+        ),
+        "{errors:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_contacts_many_left_in_the_middle_keep_an_invalid_input() {
+    run(Backend::Scripted, left_while_contacts_wait);
 }
 
 /// The answer for a contact leaves open whether it was written only where a batch is kept for it.

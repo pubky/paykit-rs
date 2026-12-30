@@ -1,8 +1,10 @@
 //! Private Payment Lists through the wallet bindings (Paykit spec 8.4.1).
 
 use super::{
+    lookups::{held_back, soon},
     method::Account,
     refusal::categorized,
+    storage::DeviceStore,
     wallet::{enrolled_payer, enrolled_wallet, host, run},
     TestResult,
 };
@@ -725,10 +727,12 @@ async fn closed_after_eight_lists(world: &World) -> TestResult {
     Ok(())
 }
 
-/// The user signs out while a call for many lists waits for the answer to its batch, which ends
-/// the call in the middle. The list it had refused before keeps its answer, in its place, and
-/// each of the others has the error.
-async fn left_while_lists_wait(world: &World) -> TestResult {
+/// What `calls`, made in one call, are told when the user signs out while their batch waits for its
+/// answer, which ends the call in the middle.
+async fn left_behind_a_batch(
+    world: &World,
+    calls: Vec<ListCall>,
+) -> TestResult<Result<Vec<ListAnswer>, WalletError>> {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let scopes = WalletScopes {
@@ -738,6 +742,19 @@ async fn left_while_lists_wait(world: &World) -> TestResult {
     let (_host, wallet, _, _signer) =
         Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
     wallet.receive().await?;
+    world.hold_back("POST", "/ops");
+    let leaving = async {
+        held_back(world, 1).await;
+        wallet.clone().leave_dispatch(100).await
+    };
+    let (answers, left) = tokio::join!(wallet.queue_lists(calls), leaving);
+    left?;
+    Ok(answers)
+}
+
+/// The user signs out while a call for many lists waits for the answer to its batch. The list it
+/// had refused before keeps its answer, in its place, and each of the others has the error.
+async fn left_while_lists_wait(world: &World) -> TestResult {
     let (mut to, mut calls): (Vec<Vec<u8>>, _) = (Vec::new(), Vec::new());
     // The third is to have what only the first can be offered.
     for (n, offer) in [0, 1, 0, 3].into_iter().enumerate() {
@@ -749,20 +766,7 @@ async fn left_while_lists_wait(world: &World) -> TestResult {
             endpoints: vec![endpoint],
         });
     }
-    world.hold_back("POST", "/ops");
-    let held_back = async {
-        while world.held_back_now() == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
-    let leaving = async {
-        let held_back = tokio::time::timeout(Duration::from_secs(30), held_back).await;
-        assert!(held_back.is_ok(), "the call sent no batch");
-        wallet.clone().leave_dispatch(100).await
-    };
-    let (shared, left) = tokio::join!(wallet.queue_lists(calls), leaving);
-    left?;
-    let shared = shared?;
+    let shared = Box::pin(left_behind_a_batch(world, calls)).await??;
     assert_eq!(shared.len(), 4);
     for (place, answer) in shared.into_iter().enumerate() {
         assert_eq!(answer.recipient, to[place]);
@@ -775,6 +779,107 @@ async fn left_while_lists_wait(world: &World) -> TestResult {
         }
     }
     Ok(())
+}
+
+/// As in [`left_while_lists_wait`], with nothing decided but that one entry is invalid: it keeps
+/// that answer too.
+async fn left_while_lists_wait_beside_an_invalid_one(world: &World) -> TestResult {
+    let mut calls = Vec::new();
+    for n in 0..3 {
+        calls.push(ListCall::Publish {
+            recipient: world.identity(&format!("left-{n}"))?.public().into(),
+            endpoints: vec![endpoint("btc-lightning-bolt12", &format!("lno1offer{n}"))],
+        });
+    }
+    let recipient = vec![1; 31];
+    calls.insert(1, ListCall::Withdraw { recipient });
+    let shared = Box::pin(left_behind_a_batch(world, calls)).await?;
+    assert!(shared.is_ok(), "the call failed as a whole: {shared:?}");
+    let errors: Vec<_> = shared?.into_iter().map(|answer| answer.error).collect();
+    assert!(
+        matches!(
+            errors[..],
+            [
+                Some(WalletError::Closed),
+                Some(WalletError::InvalidInput { .. }),
+                Some(WalletError::Closed),
+                Some(WalletError::Closed),
+            ]
+        ),
+        "{errors:?}"
+    );
+    Ok(())
+}
+
+/// The user signs out while a call takes back the messages its new lists replaced. Those lists are
+/// queued by then, so each has its message all the same.
+async fn left_while_replaced_lists_are_taken_back(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = WalletScopes {
+        request: true,
+        ..Default::default()
+    };
+    let (host, wallet, app_id, _signer) =
+        Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
+    wallet.receive().await?;
+    let mut to: Vec<Vec<u8>> = Vec::new();
+    for n in 0..3 {
+        to.push(world.identity(&format!("left-{n}"))?.public().into());
+    }
+    let share = |offer: &str| -> Vec<_> {
+        let each = to.iter().cloned();
+        each.map(|recipient| ListCall::Publish {
+            recipient,
+            endpoints: vec![endpoint("btc-lightning-bolt12", offer)],
+        })
+        .collect()
+    };
+    let first = wallet.queue_lists(share("lno1first")).await?;
+    let first = messages(&share("lno1first"), first);
+
+    let second = || share("lno1second");
+    world.hold_back("POST", "/ops");
+    let leaving = async {
+        held_back(world, 1).await;
+        DeviceStore::hold_take_back(root.path(), true);
+        world.let_go();
+        soon(async {
+            while !DeviceStore::held_take_back(root.path()) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        wallet.clone().leave_dispatch(100).await
+    };
+    let (shared, left) = tokio::join!(wallet.queue_lists(second()), leaving);
+    left?;
+    DeviceStore::hold_take_back(root.path(), false);
+    assert!(shared.is_ok(), "no list has its answer: {shared:?}");
+    let shared = messages(&second(), shared?);
+    assert!(shared.iter().all(|message| matches!(message, Ok(Some(_)))));
+    assert!(shared.iter().all(|message| !first.contains(message)));
+
+    // Each is the message of its list: the same call signs nothing new.
+    wallet.shutdown().await?;
+    let wallet = host.load(app_id).await?;
+    let again = wallet.queue_lists(second()).await?;
+    assert_eq!(messages(&second(), again), shared);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lists_many_left_in_the_middle_keep_an_invalid_input() {
+    run(
+        Backend::Scripted,
+        left_while_lists_wait_beside_an_invalid_one,
+    );
+}
+
+#[test]
+fn test_lists_many_left_after_they_were_queued_keep_their_messages() {
+    run(Backend::Scripted, left_while_replaced_lists_are_taken_back);
 }
 
 #[test]

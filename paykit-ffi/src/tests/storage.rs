@@ -120,6 +120,22 @@ impl DeviceStore {
         }
     }
 
+    /// Hold a read that is made to take back a replaced private list, or let it go: whether a
+    /// restored wallet still has messages to hold.
+    pub(super) fn hold_take_back(root: &Path, hold: bool) {
+        let held = root.join("hold-take-back");
+        if hold {
+            std::fs::write(held, []).unwrap();
+        } else {
+            std::fs::remove_file(held).unwrap();
+        }
+    }
+
+    /// Whether [`Self::hold_take_back`] held a read.
+    pub(super) fn held_take_back(root: &Path) -> bool {
+        root.join("held-take-back").exists()
+    }
+
     /// Refuse the signer's write that clears `alert`, or take it again.
     pub(super) fn keep_signer_alert(root: &Path, alert: &str, keep: bool) {
         let db = connect(&root.join("wallet.sqlite"));
@@ -209,6 +225,10 @@ impl DeviceStore {
 }
 impl WalletStore for DeviceStore {
     fn get(&self, namespace: String, key: Vec<u8>) -> Result<Option<Vec<u8>>, StorageError> {
+        while key == b"p/paykit/hm" && self.root.join("hold-take-back").exists() {
+            std::fs::write(self.root.join("held-take-back"), []).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         self.db()
             .query_row(
                 "SELECT v FROM wallet WHERE ns=?1 AND k=?2",
