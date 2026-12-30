@@ -20,6 +20,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - In Rust, `Paykit::peers_turn` no longer answers in the order of the contacts given: match
   each answer by its `peer`. The bindings answer in that order as before.
 
+### Stores and Dispatch
+
+- Dispatch is pinned to `f61479db53df42805841457998acb787606d90ca`, and
+  `pubky-swap` moves with it. The stores keep their versions, and the service
+  needs no update.
+
 ## [0.2.0-rc18] - 2026-12-30
 
 Eighteenth published build of Paykit v0.2, for integration work. It is not the launch build.
