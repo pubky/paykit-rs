@@ -7,6 +7,15 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+### Messages
+
+- `messageDeliveryAfterTry` answers sooner in a wallet with other work: the message it waits
+  for goes on between two calls that save contacts, and before other messages. With five
+  contacts saved meanwhile, a first request to a new contact is told as accepted after 4 round
+  trips instead of 9, and with a list shared with eight new contacts after 8 instead of 15. A
+  payment, a call that takes something back or blocks a contact, and closing the wallet wait as
+  before. Call `flush` after that answer, not before it: it can put the answer off by a request.
+
 ## [0.2.0-rc19] - 2026-12-30
 
 Nineteenth published build of Paykit v0.2, for integration work. It is not the launch build.

@@ -385,7 +385,7 @@ impl NativeWallet {
     }
     /// Acknowledge the notice after handling its effects durably.
     pub async fn acknowledge_notice(&self, id: String) -> Result<(), WalletError> {
-        self.read_wallet(move |app| Box::pin(async move { Ok(app.acknowledge_notice(&id).await?) }))
+        self.tidy_wallet(move |app| Box::pin(async move { Ok(app.acknowledge_notice(&id).await?) }))
             .await
     }
 }

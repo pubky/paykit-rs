@@ -296,7 +296,7 @@ impl NativeWallet {
     /// survives reopening, and ends in the receive that follows the later generation the
     /// signer publishes (`AccountEvent::AlarmEnded`).
     pub async fn ledger_alarm(&self) -> Result<Option<DispatchAlarm>, WalletError> {
-        self.read_wallet(|app| {
+        self.tidy_wallet(|app| {
             Box::pin(async move {
                 // Local inspection reloads a failed commit without handing duties to the host.
                 app.app_mut().pending_duty_events().await?;

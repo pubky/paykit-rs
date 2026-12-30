@@ -457,7 +457,7 @@ impl NativeWallet {
         outcome: PaymentOutcome,
     ) -> Result<(), WalletError> {
         let outcome: PayOutcome = outcome.try_into()?;
-        self.read_wallet(move |app| {
+        self.tidy_wallet(move |app| {
             Box::pin(async move { Ok(app.acknowledge_payment_outcome(&outcome).await?) })
         })
         .await

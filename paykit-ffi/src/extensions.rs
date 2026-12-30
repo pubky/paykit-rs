@@ -96,7 +96,7 @@ impl NativeWallet {
         msg_id: String,
     ) -> Result<(), WalletError> {
         let sender = fixed(sender, "sender")?;
-        self.read_wallet(move |app| {
+        self.tidy_wallet(move |app| {
             Box::pin(async move { Ok(app.acknowledge_extension_message(&sender, &msg_id).await?) })
         })
         .await
