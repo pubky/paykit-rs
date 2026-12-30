@@ -114,8 +114,12 @@ struct ListRun {
 #[derive(Clone, Copy)]
 pub(crate) struct Listed {
     generation: u64,
+    /// The last service time told when it was complete.
+    told: u64,
     /// When it began, by the device clock.
     at: u64,
+    /// When it began, by the monotonic clock.
+    since: web_time::Instant,
     /// Made by an earlier call of this handle. It decides only counters this app holds. That one
     /// isn't there says nothing of now, so a first version needs a listing of its own call or a
     /// read (Paykit spec 8.4.1 step 2).
@@ -123,12 +127,24 @@ pub(crate) struct Listed {
 }
 
 impl Listed {
-    /// Whether it still decides counters of `generation` at `now`: for ten minutes, as long as the
-    /// copy of the deny list counts as fresh. A turn that reads no counter can ask nothing before
-    /// it signs, and then goes by the last time the service told, which is the listing's or a
-    /// later one.
+    /// How long ago it began, at device time `now`: the longer of the two clocks' times. The device
+    /// clock can be set back, and the monotonic one can stand still while a phone sleeps.
+    fn age_ms(&self, now: u64) -> u64 {
+        let monotonic = u64::try_from(self.since.elapsed().as_millis()).unwrap_or(u64::MAX);
+        now.saturating_sub(self.at).max(monotonic)
+    }
+
+    /// Whether it still decides counters of `generation` at device time `now`: for ten minutes, as
+    /// long as the copy of the deny list counts as fresh.
     fn serves(&self, generation: u64, now: u64) -> bool {
-        self.generation == generation && crate::receive::lists_read_is_fresh(self.at, now)
+        self.generation == generation && self.age_ms(now) < crate::receive::LISTS_REFRESH_MS
+    }
+
+    /// The service time at device time `now`, with `told` as the last one the service told. A turn
+    /// that goes by the listing can ask nothing before it signs, so that one can be as old as the
+    /// listing: the time since the listing counts instead then, never both.
+    fn service_time(&self, told: u64, now: u64) -> u64 {
+        told.max(self.told.saturating_add(self.age_ms(now)))
     }
 }
 
@@ -1476,6 +1492,7 @@ impl Paykit {
     /// its start would have.
     async fn list_counters_for(&mut self, owed: &[&ListRecipient], run: &mut ListRun) {
         let (generation, now) = (self.app.own_identity().generation(), self.now());
+        let since = web_time::Instant::now();
         let serves = |listed: &Listed| listed.serves(generation, now);
         let used = run.listed.filter(serves);
         let own = used.is_some_and(|listed| !listed.earlier);
@@ -1522,9 +1539,12 @@ impl Paykit {
         match listed {
             Ok(page) if page.more => {}
             Ok(_) => {
+                let told = self.service_time().unwrap_or_default();
                 let listed = |earlier| Listed {
                     generation,
+                    told,
                     at: now,
+                    since,
                     earlier,
                 };
                 self.counters_listed = Some(listed(true));
@@ -2769,11 +2789,10 @@ impl Paykit {
             .record_op(&target, Some(&publication.to_json()?), conditions)
             .await?;
         let at = key::list_reservation(&recipient);
-        // With a listing in use, the service may have told nothing since, so `now` can be behind by
-        // the listing's age on the device clock. A withdrawal is dated with that added: its next
-        // try goes an hour after it at the earliest (Paykit spec 8.4, "Withdrawing a list").
-        let age = |listed: Listed| self.now().saturating_sub(listed.at);
-        let made = now.saturating_add(run.listed.map_or(0, age));
+        // A withdrawal's next try goes an hour after this one at the earliest (Paykit spec 8.4,
+        // "Withdrawing a list"), so the time since the listing in use counts.
+        let device = self.now();
+        let made = (run.listed).map_or(now, |listed| listed.service_time(now, device));
         // The host's next set in place of a single-use one answers what the counterparty
         // asked, as an answer the app signs does (Paykit spec 8.4, "Answering a list request").
         // A withdrawal offers nothing to pay, so no version waits on it.
@@ -2911,6 +2930,50 @@ mod tests {
             different_write_at_held_version: false,
             divergent: false,
         }
+    }
+
+    /// A listing made at device time 1,000,000 and service time 5,000,000, `passed` milliseconds
+    /// ago by the monotonic clock.
+    fn listed(passed: u64) -> Listed {
+        Listed {
+            generation: 1,
+            told: 5_000_000,
+            at: 1_000_000,
+            since: web_time::Instant::now() - std::time::Duration::from_millis(passed),
+            earlier: true,
+        }
+    }
+
+    #[test]
+    fn test_listed_service_time_goes_on_when_the_device_clock_is_set_back() {
+        // The device clock was set back 30 of the 45 seconds that passed.
+        let time = listed(45_000).service_time(5_000_000, 1_015_000);
+        assert!((5_045_000..5_055_000).contains(&time), "{time}");
+        // It is behind the time of the listing.
+        let time = listed(45_000).service_time(5_000_000, 400_000);
+        assert!((5_045_000..5_055_000).contains(&time), "{time}");
+        // The monotonic clock stood still for nine minutes.
+        assert_eq!(listed(0).service_time(5_000_000, 1_540_000), 5_540_000);
+    }
+
+    #[test]
+    fn test_listed_service_time_counts_a_time_told_since_once() {
+        // Nine minutes after the listing, the service told its time just now, or a minute ago.
+        assert_eq!(listed(0).service_time(5_540_000, 1_540_000), 5_540_000);
+        assert_eq!(listed(0).service_time(5_480_000, 1_540_000), 5_540_000);
+        // Its time went on faster than the device's.
+        assert_eq!(listed(0).service_time(5_600_000, 1_540_000), 5_600_000);
+    }
+
+    #[test]
+    fn test_listed_serves_for_ten_minutes_by_either_clock() {
+        const TEN: u64 = crate::receive::LISTS_REFRESH_MS;
+        assert!(listed(0).serves(1, 1_000_000 + TEN - 1));
+        assert!(!listed(0).serves(1, 1_000_000 + TEN));
+        // The device clock was set back.
+        assert!(listed(TEN - 60_000).serves(1, 400_000));
+        assert!(!listed(TEN).serves(1, 400_000));
+        assert!(!listed(0).serves(2, 1_000_000));
     }
 
     #[test]

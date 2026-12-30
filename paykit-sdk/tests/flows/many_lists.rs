@@ -489,7 +489,8 @@ async fn test_many_lists_withdrawn_after_a_pause_are_dated_by_when_they_are_made
         let undelivered = shop.app_mut().withdraw_message("paykit", &sent[0]);
         assert!(undelivered.await.unwrap());
         let mut newest = Vec::new();
-        for wait in [0, 51 * MINUTE_MS, 9 * MINUTE_MS - 1, 1, 0] {
+        // The time the listing itself took counts too, so the hour is over a little later.
+        for wait in [0, 51 * MINUTE_MS, 9 * MINUTE_MS - 1, MINUTE_MS, 0] {
             w.clock.advance_ms(wait);
             shop.receive(None).await.unwrap();
             newest.push(counter(&w, &shop, &to[0]).await);
