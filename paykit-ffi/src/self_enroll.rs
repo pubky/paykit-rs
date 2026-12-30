@@ -433,7 +433,7 @@ impl WalletHost {
                     ),
                 ) => None,
                 Err(error) => {
-                    let _ = signer_store.finish_leases().await;
+                    signer_store.finish_leases().await?;
                     return Err(map_signer_error(error));
                 }
             };
@@ -441,14 +441,14 @@ impl WalletHost {
                 Some(signer) => signer,
                 None => {
                     // Drain any lease the signer above released before acquiring for create.
-                    let _ = signer_store.finish_leases().await;
+                    signer_store.finish_leases().await?;
                     let fresh_keyring = IdentityKeyring::open(vault)
                         .map_err(SignerError::from)
                         .map_err(map_signer_error)?;
                     match Signer::create(env, fresh_keyring, &dispatch_origin).await {
                         Ok(signer) => signer,
                         Err(error) => {
-                            let _ = signer_store.finish_leases().await;
+                            signer_store.finish_leases().await?;
                             return Err(map_signer_error(error));
                         }
                     }
@@ -474,19 +474,20 @@ impl WalletHost {
             .await;
             let signer_id = signer.install_id().to_vec();
 
-            let close_result = signer.close().await;
-            let lease_result = signer_store.finish_leases().await;
-
-            let approved = approval_result?;
-            close_result.map_err(map_signer_error)?;
-            lease_result?;
-
-            Ok(SelfEnrollmentApproval {
+            let answer = approval_result.map(|approved| SelfEnrollmentApproval {
                 identity: identity.into(),
                 claim: approved.claim,
                 caps: approved.caps,
                 signer_id,
-            })
+            });
+            // What an answered call approved stays done whether or not its records close or
+            // release in time. A failed call reports that its records are still held.
+            let _ = signer.close().await;
+            let lease_result = signer_store.finish_leases().await;
+            if answer.is_err() {
+                lease_result?;
+            }
+            answer
         })
         .await
     }

@@ -37,6 +37,10 @@
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 // paykit-sdk is a dependency so that the wasm32 build of this crate also builds paykit-sdk, in
 // one graph with the random number backends this crate's Cargo.toml selects. Where the library

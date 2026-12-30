@@ -556,7 +556,11 @@ async fn read_body(response: &web_sys::Response, limit: u64) -> Result<Vec<u8>, 
         }
         let chunk: Uint8Array = read.get_value().dyn_into().map_err(|_| broken())?;
         let start = body.len();
-        let total = start.saturating_add(chunk.length() as usize);
+        let chunk_len =
+            usize::try_from(chunk.length()).map_err(|_| TransportError::TooLarge(limit))?;
+        let total = start
+            .checked_add(chunk_len)
+            .ok_or(TransportError::TooLarge(limit))?;
         if u64::try_from(total).unwrap_or(u64::MAX) > limit {
             return Err(TransportError::TooLarge(limit));
         }

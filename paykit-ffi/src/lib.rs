@@ -1,12 +1,17 @@
 //! Protected Paykit enrollment and wallet recovery for Kotlin and Swift.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 #![recursion_limit = "512"]
 mod account_loss;
 mod allowances;
 mod app_approval;
 mod approval;
 #[cfg(feature = "test-wallet")]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #[path = "../tests/hosts/checkout.rs"]
 mod checkout;
 mod config;
@@ -19,12 +24,15 @@ mod events;
 mod executor;
 mod extensions;
 #[cfg(any(test, feature = "test-wallet"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #[path = "../tests/hosts/relay.rs"]
 mod fixture_relay;
 #[cfg(feature = "test-wallet")]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #[path = "../tests/hosts/service.rs"]
 mod fixture_service;
 #[cfg(any(test, feature = "test-wallet"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #[path = "../tests/hosts/signer.rs"]
 mod fixture_signer;
 mod flights;
