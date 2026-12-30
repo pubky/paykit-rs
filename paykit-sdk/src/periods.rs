@@ -46,9 +46,9 @@ use crate::heap::on_heap;
 use crate::history::{note_decides, read_deleted, request_decides, Absent};
 use crate::journal::{JournalEntry, KeptAmount, KeptPeriod, Stage};
 use crate::pay::{
-    request_ended, BlockedPayment, Chosen, ClaimForPayment, CommitOutcome, ExecutionMode,
-    ExecutorAuthorizer, ExecutorContext, ExecutorDecision, Found, Named, PayOptions, PayResult,
-    Plan, Planned, Pricing, Reads, StagedAttempt, StagedCommit,
+    request_ended, BlockedPayment, Chosen, CommitOutcome, ExecutionMode, ExecutorAuthorizer,
+    ExecutorContext, ExecutorDecision, Found, Named, PayOptions, PayResult, Plan, Planned, Pricing,
+    Reads, StagedAttempt, StagedCommit,
 };
 use crate::paykit::Paykit;
 use crate::rail::ShownProof;
@@ -1766,17 +1766,11 @@ impl Paykit {
             if matches!(&shown, Ok(Some(held)) if held.shows_paid()) {
                 return Err(Refusal::AlreadyPaid.into());
             }
-            claim_asked = claim_asked
-                .map(|claim| claim.unless_alarm(shown.is_ok()))
-                .transpose()?;
+            if let Some(claim) = claim_asked.take() {
+                claim_asked = Some(self.unless_alarm(claim, shown.is_ok()).await?);
+            }
             held_period = shown?;
         }
-        // Stopped by the own `identity.json`, but known as paid, which is told where the claim is
-        // judged: nothing more is asked until then, as a stopped app is answered nothing.
-        let stopped = claim_asked
-            .as_ref()
-            .is_some_and(ClaimForPayment::stopped_though_settled);
-        let rest = if stopped { Reads::Only } else { reads };
         if left_by_request
             || automatic
                 && held_period
@@ -1815,7 +1809,7 @@ impl Paykit {
         // the request's record, read after the delete, still doesn't note the period (Paykit spec
         // 6.1, "Not here"). An automatic payment is refused for the delete either way.
         let deleted = records[1].1.as_ref().is_some_and(read_deleted);
-        if deleted && !automatic && rest == Reads::Writing {
+        if deleted && !automatic && reads == Reads::Writing {
             let read = self.read_note_after_delete(&target, &period_target, period);
             if let Some(now) = Box::pin(read).await? {
                 if now.paid_periods.notes(period.start_secs()) {
@@ -1833,20 +1827,19 @@ impl Paykit {
         let own_mark = held_period.as_ref().map(|held| held.manual_only);
         let mark = Some(record.manual_only);
         let by_note = request_decides(&record, parent.as_ref(), own.as_ref());
-        let may_be_moved = !stopped
-            && (self
-                .record_moved_for_payment(&stored, None, parent.as_ref(), mark, by, None)
-                .await?
-                || self
-                    .record_moved_for_payment(
-                        &stored,
-                        Some(period),
-                        own.as_ref(),
-                        own_mark,
-                        by,
-                        by_note,
-                    )
-                    .await?);
+        let may_be_moved = self
+            .record_moved_for_payment(&stored, None, parent.as_ref(), mark, by, None)
+            .await?
+            || self
+                .record_moved_for_payment(
+                    &stored,
+                    Some(period),
+                    own.as_ref(),
+                    own_mark,
+                    by,
+                    by_note,
+                )
+                .await?;
         if automatic {
             let pauses = Box::pin(self.pauses_held(&records)).await?;
             if let Some(at) = pauses.into_iter().position(Pause::blocks_automatic) {
@@ -1899,7 +1892,7 @@ impl Paykit {
             false
         } else {
             // An automatic payment reads the list again before its handoff.
-            self.denied_reading(&request.payee, rest).await?
+            self.denied_reading(&request.payee, reads).await?
         };
         if unanswered {
             refuse_blocked_acceptance(blocked, request, &body, None)?;

@@ -286,7 +286,7 @@ pub(crate) fn request_puts(w: &World, app: &Paykit, request: &RequestRef) -> Vec
 }
 
 /// The claim key of `app`'s payment of `period`.
-async fn period_obligation(app: &Paykit, period: PeriodRef) -> [u8; 32] {
+pub(crate) async fn period_obligation(app: &Paykit, period: PeriodRef) -> [u8; 32] {
     app.payments()
         .await
         .unwrap()
@@ -1276,9 +1276,9 @@ async fn done_without_a_proof(before: PaidBefore, gone: bool) {
 async fn test_period_payments_users_done_told_though_the_own_identity_stops_the_app() {
     // The user said on the wallet that january was paid. The phone hasn't read it: the period's
     // record shows no proof, and the own identity.json read beside it and its claim stops the
-    // phone. That january is paid, or left to the user, is told before the alarm, as where the
-    // claim is judged (Paykit spec 7.2): by the claim read, or once the service deleted that, by
-    // the mark that it was settled.
+    // phone. That january is paid is told before the alarm and whatever else would refuse the
+    // payment (Paykit spec 7.2): by the claim read, or once the service deleted that, by the mark
+    // that it was settled.
     for before in [
         PaidBefore::ByHand,
         PaidBefore::WithDetails,
@@ -1309,12 +1309,8 @@ async fn done_and_stopped(before: PaidBefore, automatic: bool, deleted: bool) {
     } else {
         by_user(&mut phone, &request, january(), PayOptions::default()).await
     };
-    let expected = if automatic && before != PaidBefore::ByPolicy {
-        Refusal::ManualOnly
-    } else {
-        Refusal::AlreadyPaid
-    };
-    assert_eq!(refusal(&refused.unwrap_err()), expected, "{case}");
+    let refused = refusal(&refused.unwrap_err());
+    assert_eq!(refused, Refusal::AlreadyPaid, "{case}");
     assert_eq!(asked(&w, from, "/claims/"), 1, "{case}");
     let alarm = phone.app().alarm();
     assert!(

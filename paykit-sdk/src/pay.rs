@@ -1115,39 +1115,6 @@ pub(crate) struct ClaimForPayment {
     read: Result<(Option<ClaimRead>, Option<OwnIdentityRead>)>,
 }
 
-impl ClaimForPayment {
-    /// An alarm the reads raised: it stopped the app, so neither a refusal nor a failed read is
-    /// told instead of it (Dispatch spec 10.1). One of the own `identity.json` waits where the
-    /// claim is known SETTLED and is judged next, as the period's record was `read`: that the
-    /// obligation is paid is told before it (Paykit spec 7.2). Any other failure is told where
-    /// the claim is judged.
-    pub(crate) fn unless_alarm(self, read: bool) -> Result<Self> {
-        let waits = read && self.shows_settled();
-        match self.read {
-            Err(alarm @ PaykitError::Client(AppError::Alarm(_))) => Err(alarm),
-            Ok((_, Some(Err(alarm @ AppError::Alarm(_))))) if !waits => Err(alarm.into()),
-            read => Ok(Self { read, ..self }),
-        }
-    }
-
-    /// Whether the own `identity.json` stopped the app and [`Self::unless_alarm`] let it wait:
-    /// nothing more can be read, and [`Paykit::payable_claim`] refuses whatever is judged until
-    /// then.
-    pub(crate) fn stopped_though_settled(&self) -> bool {
-        self.shows_settled() && matches!(self.read, Ok((_, Some(Err(AppError::Alarm(_))))))
-    }
-
-    /// Whether the claim was SETTLED, as the read shows it or the mark says.
-    fn shows_settled(&self) -> bool {
-        let read = self
-            .read
-            .as_ref()
-            .ok()
-            .and_then(|(claim, _)| claim.as_ref());
-        self.settled.is_some() || read.is_some_and(|read| read.view.status == ClaimStatus::Settled)
-    }
-}
-
 /// Whether checking a payment's doubt asks the payment method about earlier attempts
 /// ([`Paykit::refuse_doubtful`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5758,6 +5725,67 @@ impl Paykit {
         Ok((record, ClaimForPayment { settled, read }))
     }
 
+    /// `claim`, unless its reads raised an alarm: that stopped the app, so nothing else is told
+    /// instead of it (Dispatch spec 10.1), but that the obligation is paid (Paykit spec 7.2). The
+    /// claim read beside an own `identity.json` that raised one says so, once the period's record,
+    /// which decides first, was `read`. Any other failure is told where the claim is judged.
+    pub(crate) async fn unless_alarm(
+        &mut self,
+        claim: ClaimForPayment,
+        read: bool,
+    ) -> Result<ClaimForPayment> {
+        let ClaimForPayment {
+            settled,
+            read: asked,
+        } = claim;
+        match asked {
+            Err(alarm @ PaykitError::Client(AppError::Alarm(_))) => Err(alarm),
+            Ok((claim, Some(Err(alarm @ AppError::Alarm(_))))) => {
+                if read {
+                    let view = claim.map(|claim| claim.view);
+                    self.refuse_settled(settled, view.as_ref()).await?;
+                }
+                Err(alarm.into())
+            }
+            read => Ok(ClaimForPayment { settled, read }),
+        }
+    }
+
+    /// Refused as paid where the claim's `view` is SETTLED, or `settled`, the mark kept from
+    /// before its read, says it was ([`Paykit::payable_claim`]).
+    async fn refuse_settled(
+        &mut self,
+        settled: Option<crate::state::SettledObligation>,
+        view: Option<&ClaimView>,
+    ) -> Result<()> {
+        const SETTLED_CLAIM_ROLLBACK: &str =
+            "Paykit spec 7.2: claim shown FREE or missing within the retention of its SETTLED mark";
+        if view.is_some_and(|view| view.status == ClaimStatus::Settled) {
+            return Err(Refusal::AlreadyPaid.into());
+        }
+        let Some(settled) = settled else {
+            return Ok(());
+        };
+        // The mark says which service showed the claim SETTLED: a restore keeps it, and not the
+        // client's evidence.
+        if settled.rolled_back(
+            self.app.cursor().generation,
+            self.app.own_identity().body().recovery_from,
+            self.service_time(),
+            view.is_some(),
+        ) {
+            let alarm = self
+                .app
+                .raise_rollback(crate::protocol::BACKUP_NAME, SETTLED_CLAIM_ROLLBACK)
+                .await?;
+            return Err(AppError::Alarm(alarm).into());
+        }
+        // Past the claim's deletion time the service may show no claim or a later FREE claim
+        // while this app still keeps its SETTLED view or proof and treats the obligation as paid
+        // (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8).
+        Err(Refusal::AlreadyPaid.into())
+    }
+
     /// The claim to attempt at, after its checks (Paykit spec 7.1, 7.2, 7.3): a
     /// SETTLED claim is paid, including kept SETTLED claim evidence when the service shows
     /// FREE or no claim (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8),
@@ -5798,8 +5826,6 @@ impl Paykit {
         by: Initiator,
         asked: Option<ClaimForPayment>,
     ) -> Result<(Option<ClaimView>, Vec<AttemptId>)> {
-        const SETTLED_CLAIM_ROLLBACK: &str =
-            "Paykit spec 7.2: claim shown FREE or missing within the retention of its SETTLED mark";
         let read_ahead = asked.is_some();
         let ClaimForPayment { settled, read } = match asked {
             Some(asked) => asked,
@@ -5817,33 +5843,7 @@ impl Paykit {
         };
         let (read, own_identity) = read?;
         let view = read.map(|read| read.view);
-        if view
-            .as_ref()
-            .is_some_and(|view| view.status == ClaimStatus::Settled)
-        {
-            return Err(Refusal::AlreadyPaid.into());
-        }
-        if let Some(settled) = settled {
-            // The mark says which service showed the claim SETTLED: a restore keeps it, and not
-            // the client's evidence.
-            if settled.rolled_back(
-                self.app.cursor().generation,
-                self.app.own_identity().body().recovery_from,
-                self.service_time(),
-                view.is_some(),
-            ) {
-                let alarm = self
-                    .app
-                    .raise_rollback(crate::protocol::BACKUP_NAME, SETTLED_CLAIM_ROLLBACK)
-                    .await?;
-                return Err(AppError::Alarm(alarm).into());
-            }
-            // Past the claim's deletion time the service may show no claim or a later FREE
-            // claim while this app still keeps its SETTLED view or proof and treats the
-            // obligation as paid (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch
-            // wire 6.8).
-            return Err(Refusal::AlreadyPaid.into());
-        }
+        self.refuse_settled(settled, view.as_ref()).await?;
         if let Some(view) = &view {
             self.refuse_claim(view)?;
         }

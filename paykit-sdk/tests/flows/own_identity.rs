@@ -9,7 +9,7 @@ use paykit_lib::derive::natural_key;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     AppScopes, PayOptions, PayOutcome, Paykit, PaykitError, PeriodPrice, Refusal, RequestRef,
-    RequestStatus,
+    RequestStatus, UserConfirmed,
 };
 use pubky_dispatch_client::app::{Alarm, AppError, HomeserverReader, REVALIDATION_MS};
 use pubky_dispatch_client::clock::Clock;
@@ -21,8 +21,8 @@ use pubky_dispatch_core::records::{IdentityDoc, RemovedApp, IDENTITY_PATH};
 use crate::common::{draft, endpoint, request_from, FinishRestore, ReadHook, World};
 use crate::handoff_reads::records_path;
 use crate::period_payments::{
-    by_policy, by_user, january, monthly, period_key, request_record, subscribed_to,
-    write_payer_record,
+    by_policy, by_user, january, monthly, period_key, period_obligation, request_record,
+    subscribed_to, write_payer_record,
 };
 
 /// How long a request to a Homeserver that doesn't answer takes to fail.
@@ -340,6 +340,51 @@ async fn held_after_restore(w: &World) -> (Paykit, RequestRef) {
     wallet.reconcile().await.unwrap();
     wallet.finish_restore().await.unwrap();
     (wallet, request)
+}
+
+#[tokio::test]
+async fn test_own_identity_alarm_told_after_a_paid_period_and_before_a_hold() {
+    // The restored wallet holds the subscription until alice confirms it, and the own
+    // identity.json read beside the period's record and its claim stops the wallet. Alice isn't
+    // asked to confirm a payment that can't go on: she is told that her phone paid january,
+    // which only the claim shows, or else the alarm.
+    for paid in [false, true] {
+        let w = World::new();
+        let mut phone = w.wallet("phone").await;
+        let (mut wallet, request) = held_after_restore(&w).await;
+        if paid {
+            phone.receive(None).await.unwrap();
+            w.rail.next(Behaviour::Hang);
+            let attempt = pay(&mut phone, &request, true).await.unwrap().attempt_id();
+            let obligation = period_obligation(&phone, january()).await;
+            w.clock.advance_ms(4201 * 1000);
+            let done = paykit_sdk::Resolution::Done;
+            phone
+                .resolve_attempt(&obligation, attempt, done, UserConfirmed::new())
+                .await
+                .unwrap();
+        }
+        publish_another_body(&w, &wallet);
+        let calls = w.rail.all_pay_calls().len();
+        let refused = pay(&mut wallet, &request, true).await.unwrap_err();
+        if paid {
+            assert_eq!(refused.refusal(), Some(&Refusal::AlreadyPaid));
+        } else {
+            assert!(
+                matches!(
+                    refused,
+                    PaykitError::Client(AppError::Alarm(Alarm::Equivocation { .. }))
+                ),
+                "{refused:?}"
+            );
+        }
+        let alarm = wallet.app().alarm();
+        assert!(
+            matches!(alarm, Some(Alarm::Equivocation { .. })),
+            "paid {paid}: {alarm:?}"
+        );
+        assert_eq!(w.rail.all_pay_calls().len(), calls, "paid {paid}");
+    }
 }
 
 #[tokio::test]
