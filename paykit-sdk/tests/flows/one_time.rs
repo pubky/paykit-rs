@@ -1064,6 +1064,7 @@ async fn test_one_time_kept_stop_shows_over_the_attempt_it_crosses() {
     record_uncancelled(&wallet, &request).await;
     let kept = crate::common::as_listed(&wallet, &request).await;
     wallet.receive(None).await.unwrap();
+    assert!(is_cancelled_in_its_record(&wallet, &request).await);
     let recorded = crate::common::as_listed(&wallet, &request).await;
     for shown in [kept, recorded] {
         assert_eq!(shown.status, RequestStatus::Cancelled);
