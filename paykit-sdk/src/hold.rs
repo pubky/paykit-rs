@@ -69,7 +69,7 @@ use crate::allowances::{Consent, ConsentEntry};
 use crate::error::{PaykitError, Refusal, Result};
 use crate::marks::WideningRead;
 use crate::paykit::Paykit;
-use crate::requests::{cancelled, payment_ended, rejected, RequestStatus};
+use crate::requests::{cancelled, payment_ended, rejected};
 use crate::state::{key, Tx};
 
 /// A request held after a restore or a `missed` item, as the user is shown it
@@ -2003,14 +2003,7 @@ impl Paykit {
         }
         let mut counterparties = std::collections::BTreeSet::new();
         for view in self.held_requests().await? {
-            let open = !matches!(
-                view.status,
-                RequestStatus::Paid
-                    | RequestStatus::Cancelled
-                    | RequestStatus::Rejected
-                    | RequestStatus::Expired
-            );
-            if open {
+            if view.asks_payee_again() {
                 counterparties.insert(view.request.payee);
             }
         }

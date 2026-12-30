@@ -754,6 +754,25 @@ pub struct RequestView {
     /// shows them, and each period attempted with no record the app can read that is or may be
     /// paid ([`PeriodView::paid`], [`PeriodView::may_be_paid`]): for display.
     pub periods: Vec<PeriodView>,
+    /// Whether a payment of a one-time request is open or in doubt, which
+    /// [`RequestView::status`] doesn't show over a cancellation that isn't recorded yet.
+    pub(crate) payment_open: bool,
+}
+
+impl RequestView {
+    /// Whether the payee is asked to send again what a restore or a `missed` item may have
+    /// lost: the request isn't over, or a payment of it isn't, whatever the status shows (Paykit
+    /// spec 7.2).
+    pub(crate) fn asks_payee_again(&self) -> bool {
+        self.payment_open
+            || !matches!(
+                self.status,
+                RequestStatus::Paid
+                    | RequestStatus::Cancelled
+                    | RequestStatus::Rejected
+                    | RequestStatus::Expired
+            )
+    }
 }
 
 impl std::fmt::Debug for RequestView {
@@ -4200,13 +4219,13 @@ impl Paykit {
             self.kept_stop_message_with(reads.stops.as_ref(), &target)
                 .await?
         };
-        let attempted = matches!(
+        let payment_open = matches!(
             status,
             RequestStatus::BeingPaidHere
                 | RequestStatus::BeingHandledByOtherWallet
                 | RequestStatus::MayBePaid
         );
-        if (live(&status) || attempted) && kept_stop.is_some()
+        if (live(&status) || payment_open) && kept_stop.is_some()
             || request.is_recurring()
                 && (live(&status) || status == RequestStatus::Expired)
                 && self
@@ -4310,6 +4329,7 @@ impl Paykit {
             proof: proof.map(ShownProof::of),
             manual_only,
             periods,
+            payment_open,
         }))
     }
 

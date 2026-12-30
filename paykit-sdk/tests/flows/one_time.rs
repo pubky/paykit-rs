@@ -981,7 +981,7 @@ async fn test_one_time_receipt_naming_another_proof_leaves_the_proof_recordable(
 
 /// The next `n` batches the wallet's Dispatch is sent are refused, `403`: the app's
 /// placements of a kept cancellation among them.
-fn refuse_batches(w: &World, n: usize) {
+pub(crate) fn refuse_batches(w: &World, n: usize) {
     for _ in 0..n {
         w.alice
             .dispatch()
@@ -1014,13 +1014,21 @@ async fn cancelled_unplaced(
 
 /// The record holds no cancellation: the placement failed.
 async fn record_uncancelled(wallet: &paykit_sdk::Paykit, request: &paykit_sdk::RequestRef) {
+    assert!(
+        !is_cancelled_in_its_record(wallet, request).await,
+        "the cancellation was placed"
+    );
+}
+
+/// Whether the record `wallet` holds of `request` has a cancellation.
+pub(crate) async fn is_cancelled_in_its_record(
+    wallet: &paykit_sdk::Paykit,
+    request: &paykit_sdk::RequestRef,
+) -> bool {
     let key = wallet.request(request).await.unwrap().record;
     let held = wallet.app().shared_record(&key).await.unwrap().unwrap();
     let value: serde_json::Value = serde_json::from_slice(held.content.value().unwrap()).unwrap();
-    assert!(
-        value["cancellation"].is_null(),
-        "the cancellation was placed"
-    );
+    !value["cancellation"].is_null()
 }
 
 #[tokio::test]
@@ -1047,14 +1055,7 @@ async fn test_one_time_kept_stop_shows_over_the_attempt_it_crosses() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let outcome = Box::pin(wallet.pay_request(&request, PayOptions::default()))
-        .await
-        .outcome
-        .unwrap();
-    let PayOutcome::Pending { attempt_id, .. } = outcome else {
-        panic!("{outcome:?}");
-    };
+    let attempt_id = crate::common::pay_hanging(&w, &mut wallet, &request).await;
     let record = shop.payee_activity().await.unwrap()[0].record;
     let reason = Some("sold out".into());
     shop.cancel_sent_request(&record, reason).await.unwrap();
