@@ -751,6 +751,7 @@ impl Paykit {
                 manual_only: self.came_back_from_block(&stored).await?
                     || self.opens_by_hand(&target, &stored).await?,
                 periods: Vec::new(),
+                payment_open: false,
             });
         }
         Ok(out)
