@@ -124,6 +124,24 @@ const PAY_OLD_PERIOD_BY_HAND: Action = Action {
     window: false,
     store_bytes_vary: true,
 };
+const PREVIEW_SUBSCRIPTION_DESTINATION: Action = Action {
+    name: "preview_subscription_destination",
+    what: "the wallet lists where the first Billing Period of an hourly subscription it received from a seller it paid before, and hasn't accepted yet, can be paid (Paykit::period_destination_preview); clock: at the period's start, right after the wallet received the request",
+    window: false,
+    store_bytes_vary: true,
+};
+const ACCEPT_SUBSCRIPTION: Action = Action {
+    name: "accept_subscription",
+    what: "the user accepts the subscription of preview_subscription_destination by hand (Paykit::accept_subscription); clock: right after it",
+    window: false,
+    store_bytes_vary: true,
+};
+const APPROVE_AND_PAY_FIRST_PERIOD: Action = Action {
+    name: "approve_and_pay_first_period",
+    what: "one approval of the user accepts an hourly subscription and pays its first Billing Period, as preview_subscription_destination, accept_subscription and then Paykit::pay_period naming the destination shown, one right after the other; clock: at the period's start, right after the wallet received the request",
+    window: false,
+    store_bytes_vary: true,
+};
 const PAY_REQUEST_UNTIL_RECEIPT_VISIBLE: Action = Action {
     name: "pay_request_until_receipt_visible",
     what: "the wallet pays a request of a seller it paid before, the shop takes the proof, verifies and confirms it, and the wallet receives the receipt: the payer's follow-ups and the payee's handling, until the receipt is visible to the payer",
@@ -200,6 +218,16 @@ async fn test_request_counts_allowance_matches_observed() -> TestResult {
 #[tokio::test]
 async fn test_request_counts_periods_by_hand_match_observed() -> TestResult {
     on_both_backends(periods_by_hand).await
+}
+
+#[tokio::test]
+async fn test_request_counts_subscription_approval_steps_match_observed() -> TestResult {
+    on_both_backends(approval_steps).await
+}
+
+#[tokio::test]
+async fn test_request_counts_subscription_approval_matches_observed() -> TestResult {
+    on_both_backends(approval).await
 }
 
 #[tokio::test]
@@ -907,6 +935,68 @@ async fn periods_by_hand(lab: &Lab) -> TestResult {
         &PAY_OLD_PERIOD_BY_HAND,
         period_paid(wallet, &request, &third),
     ))
+    .await
+}
+
+/// The shop sends an hourly subscription to a warm wallet, which receives it: the request
+/// and its first Billing Period.
+async fn subscription_received(
+    lab: &Lab,
+    wallet: &mut Paykit,
+    shop: &mut Paykit,
+) -> TestResult<(RequestRef, PeriodRef)> {
+    Box::pin(warm_up(wallet, shop)).await?;
+    let (draft, [first, ..]) = hourly(lab)?;
+    let sent = Box::pin(shop.send_request(wallet.identity(), draft)).await?;
+    let request = sent.request.ok_or("the request was not recorded")?;
+    Box::pin(wallet.receive(None)).await?;
+    Ok((request, first))
+}
+
+/// The user looks at where the first Billing Period of a new subscription can be paid, then
+/// accepts it, each counted on its own.
+async fn approval_steps(lab: &Lab) -> TestResult {
+    let mut checkout = Box::pin(lab.checkout(true)).await?;
+    let (wallet, shop) = (&mut checkout.wallet, &mut checkout.shop);
+    let (request, first) = Box::pin(subscription_received(lab, wallet, shop)).await?;
+    let shown = Box::pin(lab.measure(&PREVIEW_SUBSCRIPTION_DESTINATION, async {
+        Ok(
+            Box::pin(wallet.period_destination_preview(&request, &first, PayOptions::default()))
+                .await?,
+        )
+    }))
+    .await?;
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    Box::pin(lab.measure(&ACCEPT_SUBSCRIPTION, async {
+        Ok(Box::pin(wallet.accept_subscription(&request)).await?)
+    }))
+    .await?;
+    Ok(())
+}
+
+/// The user previews, accepts and pays the first Billing Period of a new subscription with one
+/// approval: the three calls, counted as one action.
+async fn approval(lab: &Lab) -> TestResult {
+    let mut checkout = Box::pin(lab.checkout(true)).await?;
+    let (wallet, shop) = (&mut checkout.wallet, &mut checkout.shop);
+    let (request, first) = Box::pin(subscription_received(lab, wallet, shop)).await?;
+    Box::pin(lab.measure(&APPROVE_AND_PAY_FIRST_PERIOD, async {
+        let shown =
+            Box::pin(wallet.period_destination_preview(&request, &first, PayOptions::default()))
+                .await?;
+        let shown = shown.first().ok_or("nothing to pay was shown")?;
+        Box::pin(wallet.accept_subscription(&request)).await?;
+        let options = PayOptions::default()
+            .with_list_app(shown.app_id)
+            .with_endpoint(shown.endpoint_id.clone())
+            .with_expected_payload_hash(shown.payload_hash)
+            .with_expected_amount(shown.amount.clone());
+        let outcome = Box::pin(wallet.pay_period(&request, &first, options))
+            .await
+            .outcome?;
+        assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+        Ok(())
+    }))
     .await
 }
 

@@ -748,6 +748,35 @@ const PAY_FIRST_PERIOD_BY_HAND: Row = Row {
     target: PAY_PERIOD_UNDER_ALLOWANCE.target,
 };
 
+/// Showing the destination writes and sends nothing when there is one to show (Paykit spec
+/// 8.1, "Showing the destination"; 8.2).
+const PREVIEW_SUBSCRIPTION_DESTINATION: Row = Row {
+    action: "preview_subscription_destination",
+    cite: "Paykit spec 8.2, Paying periods; 14",
+    target: Target::None {
+        why: "the spec sets no target for showing the destination before the user approves",
+    },
+};
+
+/// The acceptance is recorded in the request record, then sent (Paykit spec 8.2, Accepting).
+const ACCEPT_SUBSCRIPTION: Row = Row {
+    action: "accept_subscription",
+    cite: "Paykit spec 8.2, Accepting; 14",
+    target: Target::None {
+        why: "the spec sets no target for accepting a subscription",
+    },
+};
+
+/// Three calls of the host behind one approval. Spec 14 judges a payment from tapping Pay, and
+/// sets nothing for the three together.
+const APPROVE_AND_PAY_FIRST_PERIOD: Row = Row {
+    action: "approve_and_pay_first_period",
+    cite: "Paykit spec 8.2; 14",
+    target: Target::None {
+        why: "the spec sets no target for previewing, accepting and paying as one",
+    },
+};
+
 /// As [`PAY_FIRST_PERIOD_BY_HAND`], for a period after one paid, whose claim is read too.
 const PAY_LATER_PERIOD_BY_HAND: Row = Row {
     action: "pay_later_period_by_hand",
@@ -928,6 +957,9 @@ pub const TARGETS: &[Row] = &[
     PAY_AGAIN_UNDER_ALLOWANCE,
     PAY_LATER_PERIOD_UNDER_ALLOWANCE,
     PAY_FIRST_PERIOD_BY_HAND,
+    PREVIEW_SUBSCRIPTION_DESTINATION,
+    ACCEPT_SUBSCRIPTION,
+    APPROVE_AND_PAY_FIRST_PERIOD,
     PAY_LATER_PERIOD_BY_HAND,
     PAY_OLD_PERIOD_BY_HAND,
     PAY_REQUEST_UNTIL_RECEIPT_VISIBLE,

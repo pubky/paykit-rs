@@ -1,0 +1,37 @@
+# Request counts of one action, as Paykit spec 14 measures its targets: written by
+# `cargo test -p paykit-sdk --test request_counts` (see request_counts.rs). Update it
+# only for an intended change, with PAYKIT_WRITE_REQUEST_COUNTS=1, and explain the
+# change in the pull request.
+
+action: preview_subscription_destination
+what: the wallet lists where the first Billing Period of an hourly subscription it received from a seller it paid before, and hasn't accepted yet, can be paid (Paykit::period_destination_preview); clock: at the period's start, right after the wallet received the request
+latency: 80 ms per request
+
+totals
+  requests: 0
+  requests by callee: own-dispatch 0, peer-dispatch 0, own-homeserver 0, peer-homeserver 0
+  requests still open at the end: 0
+  virtual time: 0 ms
+  rounds: 0
+  wire bytes: up 0, down 0
+  store calls: get 33, scan 4, commit 0, commit_if 0, acquire 0
+  store bytes: not compared: they vary from run to run
+  timers armed: none
+  rail calls: select_endpoints, transfer
+
+marks
+  start: 0 ms, rounds 0, requests 0
+  user_sees_result: 0 ms, rounds 0, requests 0
+  background_done: 0 ms, rounds 0, requests 0
+
+store bytes scanned by key family
+  p/paykit/dw/: not compared: they vary from run to run
+  p/paykit/jo/: not compared: they vary from run to run
+  p/paykit/kc/: not compared: they vary from run to run
+
+calls in order
+  0 ms | mark start
+  0 ms | rail select_endpoints
+  0 ms | rail transfer
+  0 ms | mark user_sees_result
+  0 ms | mark background_done
