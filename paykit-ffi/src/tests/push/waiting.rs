@@ -16,8 +16,10 @@ use crate::{
 use pubky_dispatch_harness::{Backend, World};
 use serde_json::Value;
 use std::{
-    future::Future,
+    future::{poll_fn, Future},
+    pin::Pin,
     sync::{atomic::Ordering, Arc},
+    task::Poll,
     time::Duration,
 };
 use tokio::{
@@ -356,6 +358,74 @@ fn test_push_ends_with_the_hosts_wait_while_it_waits() {
     for wait in WAITS {
         run(Backend::Scripted, async move |world| {
             ended_while_it_waits(world, wait, End::Drop).await
+        });
+    }
+}
+
+/// `call`, begun as a host begins it: polled once, and waited for later.
+async fn begun<T>(call: impl Future<Output = T>) -> Pin<Box<impl Future<Output = T>>> {
+    let mut call = Box::pin(call);
+    let first = poll_fn(|context| Poll::Ready(call.as_mut().poll(context))).await;
+    assert!(first.is_pending());
+    call
+}
+
+/// How often both calls are begun: their tasks start in any order on the bindings' threads.
+const ROUNDS: usize = 100;
+
+/// Of a registration and a removal that the host begins before either makes a turn, the later
+/// one stands. The host waits for both, or drops a later removal at once.
+async fn begun_together(world: &World, removed_last: bool, dropped: bool) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
+    for round in 0..ROUNDS {
+        let register = || {
+            let token = format!("device-token-{round}");
+            wallet
+                .clone()
+                .register_push(relay(), RELAY_URL.into(), token)
+        };
+        let remove = || wallet.clone().unregister_push();
+        // The wallet is busy until both have begun.
+        let (registered, removed) = wallet
+            .lend(async |_| {
+                if removed_last {
+                    let registering = begun(register()).await;
+                    (registering, begun(remove()).await)
+                } else {
+                    let removing = begun(remove()).await;
+                    (begun(register()).await, removing)
+                }
+            })
+            .await?;
+        if dropped {
+            drop(removed);
+        } else {
+            soon(removed).await?;
+        }
+        let registered = soon(registered).await;
+        // It gets its turn after both.
+        let kept = soon(wallet.clone().reregister_push(relay())).await?;
+        let handles = scripted.handles.lock().unwrap().last().map(Vec::len);
+        if removed_last {
+            refused(registered, "retry_later", "client_not_now")?;
+            assert!(kept.is_none(), "round {round}");
+            assert_eq!(handles, Some(0), "round {round}");
+        } else {
+            assert_eq!(registered?.handles, 1);
+            assert_eq!(kept.map(|kept| kept.handles), Some(1), "round {round}");
+            assert_eq!(handles, Some(1), "round {round}");
+        }
+    }
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_later_of_two_calls_begun_together_stands() {
+    for (removed_last, dropped) in [(true, false), (true, true), (false, false)] {
+        run(Backend::Scripted, async move |world| {
+            begun_together(world, removed_last, dropped).await
         });
     }
 }

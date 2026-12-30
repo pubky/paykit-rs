@@ -278,7 +278,7 @@ pub struct NativeWallet {
     /// What [`NativeWallet::update_history`] goes on with.
     pub(crate) history: std::sync::Mutex<Option<HistoryWork>>,
     /// Held by the push call that makes turns: one at a time, except while the relay is asked.
-    pub(crate) push_turns: tokio::sync::Mutex<()>,
+    pub(crate) push_turns: Arc<tokio::sync::Mutex<()>>,
     /// Which addresses that host contacts for another party's URL.
     pub(crate) relays: crate::relay::Relays,
     /// The app records of swap providers read while the wallet is open: one older than those isn't
@@ -336,7 +336,7 @@ impl NativeWallet {
             transport,
             home,
             history: std::sync::Mutex::default(),
-            push_turns: tokio::sync::Mutex::default(),
+            push_turns: Arc::default(),
             relays,
             swap_records_seen: Default::default(),
         }))

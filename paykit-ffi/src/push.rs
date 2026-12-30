@@ -11,15 +11,22 @@
 //! they bind no host-implemented relay, no read of the registration, and no sharing of
 //! handles between the app's devices.
 //!
-//! Each call goes in turns of at most one request to the service, and the relay is asked in
-//! none of them: the wallet takes its other calls in between, and a payment waits for no relay.
+//! Each call goes in turns of at most one step at the service, a look at the app's own entry or
+//! one write ([`app::App::push_turn`]), and the relay is asked in none of them: the wallet takes
+//! its other calls in between, and a payment waits for no relay. Only the first read that a
+//! restore owes is made whole in the first turn.
 
 use crate::{runtime, NativeWallet, WalletError};
 use pubky_dispatch_client::app::{
     self, HttpPushRelay, PushCall, PushRegistration, PushTurn, MAX_DEVICE_TOKEN_BYTES,
 };
 use pubky_dispatch_core::net::{check_url, UrlUse};
-use std::sync::Arc;
+use std::{
+    future::{poll_fn, Future},
+    sync::Arc,
+    task::Poll,
+};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// The APNs gateway an iOS device token belongs to.
 #[derive(uniffi::Enum)]
@@ -136,26 +143,27 @@ impl NativeWallet {
     /// Make the turns of `call`, a registration at `relay`, until it is done or the wallet
     /// closes. A host that stops waiting ends it after the turn under way.
     ///
-    /// One push call at a time makes turns, so that the service gets their requests in the order
-    /// of the calls. The relay's request changes nothing at the service: another push call goes
-    /// ahead of it, and what the wallet keeps afterwards decides whether this one goes on
-    /// ([`app::App::push_turn`]).
+    /// One push call at a time makes turns, in the order the host made the calls, so that the
+    /// service gets their requests in that order. The relay's request changes nothing at the
+    /// service: another push call goes ahead of it, and what the wallet keeps afterwards decides
+    /// whether this one goes on ([`app::App::push_turn`]).
     async fn register_in_turns(
         self: Arc<Self>,
         relay: HttpPushRelay,
         mut call: PushCall,
         mut rotates_at: Option<String>,
     ) -> Result<Option<PushRegistration>, WalletError> {
+        let place = place_in_line(self.push_turns.clone()).await;
         runtime::run_while_waited(move || async move {
             let turns = async {
-                let mut turns = self.push_turns.lock().await;
+                let mut turns = place.await;
                 loop {
                     call = match self.push_turn(call, rotates_at.take()).await? {
                         PushTurn::Next(call) => call,
                         PushTurn::Relay(ask) => {
                             drop(turns);
                             let call = ask.ask(&relay).await?;
-                            turns = self.push_turns.lock().await;
+                            turns = self.push_turns.clone().lock_owned().await;
                             call
                         }
                         PushTurn::Done(registration) => return Ok(registration),
@@ -165,6 +173,21 @@ impl NativeWallet {
             self.until_closed(turns).await
         })
         .await
+    }
+}
+
+/// A place in line for `turns`, behind those taken before. It is taken when this ends, so a call
+/// gets it before it goes on in a task of its own: tasks start in no certain order, and the later
+/// of two calls has to stand.
+async fn place_in_line(turns: Arc<Mutex<()>>) -> impl Future<Output = OwnedMutexGuard<()>> + Send {
+    let mut place = Box::pin(turns.lock_owned());
+    // The lock is fair: the first poll takes the place.
+    let first = poll_fn(|context| Poll::Ready(place.as_mut().poll(context))).await;
+    async move {
+        match first {
+            Poll::Ready(turns) => turns,
+            Poll::Pending => place.await,
+        }
     }
 }
 
@@ -230,8 +253,9 @@ impl NativeWallet {
     /// push key, `relay` binds `device_token` to it, and the service keeps the relay's handle
     /// for `relay_url` (Dispatch spec 9 steps 1 to 3). Registering again at the same relay URL
     /// keeps the push key; another relay URL replaces the registration. Each step is saved as
-    /// it completes, so after a failure the same call, or `reregister_push`, resumes it. The
-    /// next receive reports `PushRegistered`.
+    /// it completes, so after a failure the same call, with the device's current token, resumes
+    /// it. `reregister_push` repeats the setting saved last: an earlier one, with the token it
+    /// had, if this call ended before its first save. The next receive reports `PushRegistered`.
     ///
     /// The relay is asked only after the service has started the registration, so after a
     /// `push_relay_refused` the previous registration may no longer be active and the saved
@@ -253,12 +277,14 @@ impl NativeWallet {
     /// of the same App ID registers or a rotation runs at the same time. The same push call
     /// made again may pass.
     ///
-    /// The wallet's other calls go on while the call waits for the relay, and between its
-    /// requests to the service. `unregister_push`, or a registration made in that time, stands:
-    /// this call then changes nothing and is refused with `client_not_now`, unless the other one
-    /// registered the same relay URL and device token already. Don't make it again by itself:
-    /// the user may have turned pushes off. It ends with `Closed` when the wallet does, and a
-    /// host that stops waiting ends it after the request under way.
+    /// The wallet's other calls go on while the call waits for the relay, and between its steps
+    /// at the service. `unregister_push`, or a registration made in that time, stands: this call
+    /// then changes nothing any more. It is refused with `client_not_now`, unless the other one
+    /// registered the same relay URL and device token already, or fails as the relay does. Don't
+    /// make it again by itself: the user may have turned pushes off. It ends with `Closed` when
+    /// the wallet does, and once its wait is dropped, after the step under way: a cancelled
+    /// Kotlin coroutine drops it, a cancelled Swift task doesn't. Make it again then, with the
+    /// current token.
     ///
     /// The relay's requests go through this wallet's own transport. Fails, before any call
     /// and with the registration in place left as it is, with `InvalidInput` naming
@@ -285,10 +311,11 @@ impl NativeWallet {
     /// Register again with the relay URL and device token the app keeps, when its
     /// registration isn't set at its current service: after a provider change, or a
     /// registration a failure left half done. The registration as it stands when it is set
-    /// already; `None` when the app keeps no push setting. When a first read is owed, the
-    /// call makes it first, as `register_push` does. Refused as `client_not_now`
-    /// when the registration kept changing, or another push call came ahead of it, as for
-    /// `register_push`. Fails with
+    /// already; `None` when the app keeps no push setting. For a new device token, or after a
+    /// `register_push` that was interrupted, call `register_push` with the current token: the
+    /// setting kept here may be an earlier one. When a first read is owed, the call makes it
+    /// first, as `register_push` does. Refused as `client_not_now` when the registration kept
+    /// changing, or another push call came ahead of it, as for `register_push`. Fails with
     /// `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
     /// valid one, as for `register_push`. The saved relay URL and device token it repeats
     /// aren't checked here, since the Dispatch client keeps them to itself: a relay origin on
@@ -338,12 +365,14 @@ impl NativeWallet {
     ///
     /// It doesn't wait for the relay's answer to a registration under way, which then changes
     /// nothing any more. It goes on when the host stops waiting, and ends with `Closed` when the
-    /// wallet does: call it again after the next start then.
+    /// wallet does: call it again after the next start then. Of two push calls the later one
+    /// stands, also when it is made before the earlier one answers.
     pub async fn unregister_push(self: Arc<Self>) -> Result<(), WalletError> {
+        let place = place_in_line(self.push_turns.clone()).await;
         // It goes on when the host stops waiting: nothing would finish it.
         runtime::run(move || async move {
             let turns = async {
-                let _turns = self.push_turns.lock().await;
+                let _turns = place.await;
                 let mut call = PushCall::unregister();
                 while let PushTurn::Next(next) = self.push_turn(call, None).await? {
                     call = next;
