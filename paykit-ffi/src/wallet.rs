@@ -246,7 +246,8 @@ type SeenRecords = HashMap<([u8; 32], [u8; 16]), (u64, [u8; 32])>;
 /// call at a time in the order the calls arrive. A host thread only waits for the answer.
 /// A host that stops waiting (a cancelled coroutine, a dropped future) stops only its wait:
 /// the call runs to its end, and its effect is in the store for the next read. Only a call
-/// that still waits for a payee's servers, before it wrote anything, ends there.
+/// that still waits for a payee's servers, before it wrote anything, ends there, and one for
+/// many contacts ([`NativeWallet::keep_peers`]) ends after the turn under way.
 ///
 /// A payment doesn't hold up the other calls while the host's `pay` runs: once one waits, the
 /// wallet goes on, and the payment's own call waits for `pay` beside it.
@@ -622,6 +623,51 @@ impl NativeWallet {
             false,
         )
         .await
+    }
+
+    /// Make a call for many entries: `turn`, and again until `call` is done, each time as a call of
+    /// its own, so whatever waits for the wallet goes between two of them, and `call` holds what
+    /// the turns so far learned. Returns their answers, with the error of a turn that failed,
+    /// after which none is made. It fails itself if there is no answer before that.
+    ///
+    /// Once the host stops waiting, no other turn begins.
+    pub(crate) async fn in_turns<C, A>(
+        &self,
+        mut call: C,
+        is_done: fn(&C) -> bool,
+        turn: for<'a> fn(&'a mut Paykit, &'a mut C) -> BoxFuture<'a, paykit_sdk::Result<Vec<A>>>,
+    ) -> Result<(Vec<A>, Option<WalletError>), WalletError>
+    where
+        C: Send + 'static,
+        A: Send + 'static,
+    {
+        let caller = Arc::new(());
+        let mut answers = Vec::new();
+        loop {
+            let waited_for = Arc::downgrade(&caller);
+            let made = self
+                .with_wallet(move |app| {
+                    Box::pin(async move {
+                        if waited_for.strong_count() == 0 {
+                            return Err(WalletError::Closed);
+                        }
+                        let answers = turn(app, &mut call).await?;
+                        Ok((call, answers))
+                    })
+                })
+                .await;
+            match made {
+                Ok((left, made)) => {
+                    call = left;
+                    answers.extend(made);
+                }
+                Err(error) if answers.is_empty() => return Err(error),
+                Err(error) => return Ok((answers, Some(error))),
+            }
+            if is_done(&call) {
+                return Ok((answers, None));
+            }
+        }
     }
 
     /// [`Self::with_wallet`] for a read of the feed, which `call` ends while one of the calls it

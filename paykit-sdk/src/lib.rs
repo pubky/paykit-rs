@@ -60,6 +60,7 @@ pub mod app_records;
 mod approval;
 mod backup_layer;
 mod contact_asks;
+mod contacts;
 mod conversion;
 mod deletions;
 mod destination;
@@ -124,6 +125,7 @@ pub use allowances::{
     AllowanceList, AllowanceRole, AllowanceStatus, AllowanceTotals, AllowanceView, SentAllowance,
 };
 pub use approval::{AppScopes, RequestedScopes};
+pub use contacts::{PeerAnswer, PeersCall};
 pub use conversion::{PricedPayment, RateSource};
 pub use deletions::RetainedPayeeReceipt;
 pub use destination::IDENTITY_GRACE_MS;

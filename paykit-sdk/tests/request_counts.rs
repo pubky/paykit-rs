@@ -164,6 +164,9 @@
 //! it writes no file. `request_counts/one_request_growth.rs` reads one one-time request with
 //! 2 and with 16 requests held, checks that the store calls and the entries they read are the
 //! same, and writes no file either.
+//! `request_counts/many_at_once.rs` makes one call for 1, 20 and 70 contacts, and checks how
+//! many requests and rounds adding and removing them take, and that the store calls of one
+//! contact don't grow with the others. It writes no file either.
 //!
 //! # The other journeys
 //!
@@ -207,6 +210,8 @@ mod growth;
 mod journeys;
 #[path = "request_counts/lab.rs"]
 mod lab;
+#[path = "request_counts/many_at_once.rs"]
+mod many_at_once;
 #[path = "request_counts/names.rs"]
 mod names;
 #[path = "request_counts/observed.rs"]

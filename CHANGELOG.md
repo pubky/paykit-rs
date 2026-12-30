@@ -7,6 +7,17 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+### Contacts
+
+- One call for many contacts, such as after an import or when a profile is deleted:
+  `NativeWallet.keepPeers` adds them and `removePeers` removes them with their reply
+  grants. In the SDK that is a `PeersCall`, made in turns with `Paykit::peers_turn`.
+  Each contact gets its own answer (`PeerAnswer`), and one that fails keeps no other
+  from being done. The calls for one contact stay as they are.
+- Adding 200 contacts takes 25 requests instead of 200, and removing them 50 instead
+  of 400. Every other call, such as a payment or a `receive`, goes between two of them,
+  and a Dispatch that doesn't answer is waited for once.
+
 ### Payments
 
 - The last checks before a payment are read from Dispatch at the same time, no

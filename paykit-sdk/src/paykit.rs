@@ -787,7 +787,7 @@ fn client_stopped_in_report(error: &crate::PaykitError) -> bool {
 
 /// Whether `error` says that the Dispatch or the client no longer takes this app, as after a
 /// removal, but also for other reasons (Dispatch wire 7.2).
-fn refuses_app(error: &crate::PaykitError) -> bool {
+pub(crate) fn refuses_app(error: &crate::PaykitError) -> bool {
     use pubky_dispatch_client::app::Refusal as ClientRefusal;
     use pubky_dispatch_core::http::ErrorCode as E;
     match error {
@@ -1808,8 +1808,8 @@ impl Paykit {
     /// or isn't newer than the copy held, show no removal.
     ///
     /// A host of this crate calls it when a call other than [`Paykit::receive`],
-    /// [`Paykit::send_request`] or a payment fails with the Dispatch's `not_current` or the
-    /// client's `Gone`: those calls ask it themselves.
+    /// [`Paykit::send_request`], [`Paykit::peers_turn`] or a payment fails with the Dispatch's
+    /// `not_current` or the client's `Gone`: those calls ask it themselves.
     ///
     /// # Errors
     ///
@@ -2900,6 +2900,7 @@ mod tests {
         assert_send(&wallet.publish_list_to(key, std::collections::BTreeMap::new()));
         assert_send(&wallet.withdraw_list_from(key));
         assert_send(&wallet.queue_list(crate::ListCall::Withdraw { recipient: key }));
+        assert_send(&wallet.peers_turn(&mut crate::PeersCall::keep(&[key])));
         let unknown = crate::UnknownListDelivery {
             recipient: key,
             version: paykit_lib::ListVersion::new(1, 1).unwrap(),
