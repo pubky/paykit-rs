@@ -7,10 +7,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
-### Wallet bindings
+## [0.2.0-rc18] - 2026-12-30
 
-- A call made at the very moment the wallet closes always answers `Closed`. In rare
-  cases it never returned.
+Eighteenth published build of Paykit v0.2, for integration work. It is not the launch build.
 
 ### Payments
 
@@ -48,6 +47,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   call `registerPush` with the current device token. It finishes a registration and a
   rotation alike. If the user turned alerts off, call `unregisterPush` until it
   succeeds, whichever call was interrupted.
+
+### Wallet bindings
+
+- A call made at the very moment the wallet closes always answers `Closed`. In rare
+  cases it never returned.
 
 ### Stores and Dispatch
 
