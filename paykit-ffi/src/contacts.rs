@@ -311,7 +311,7 @@ impl NativeWallet {
     ///
     /// Each entry gets its own answer, in the order given. One that can't be added, also one that
     /// names no identity (`InvalidInput`), keeps no other from being added. One named twice is
-    /// added once. Calling again with the same contacts repeats nothing wrongly. What refuses the
+    /// added once. Call again for the contacts whose change the user still wants. What refuses the
     /// whole call, as `scope_missing` does, fails it. When the wallet can't go on after some are
     /// done, as when it is closed, each of the others has that error. An addition the Dispatch
     /// didn't answer is an error too: it may have been applied, and otherwise goes again by itself.
