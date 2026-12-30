@@ -96,11 +96,12 @@ impl PeersCall {
     /// stays there, and one that isn't there, or only for one of the reasons, is removed as well.
     /// Nothing is said to the contacts, and none of them is asked.
     ///
-    /// With more contacts than one batch holds for both reasons, the call reads the Dispatch's
-    /// lists first and removes only what is there: a batch that removes something which isn't
-    /// counts against the Dispatch's control rate, of 60 a minute (Dispatch wire 6.4, 9.2). A grant
-    /// that another of the identity's apps writes while the call is made can stay, as one written
-    /// right after it does.
+    /// With more contacts than one batch holds for both reasons, the call as a rule reads the
+    /// Dispatch's lists first and removes only what is there: a batch that removes something which
+    /// isn't counts against the Dispatch's control rate, of 60 a minute (Dispatch wire 6.4, 9.2).
+    /// It doesn't go by the lists while an earlier batch is kept, or a new service is still owed
+    /// them after a provider loss (Dispatch spec 12.6). A grant that another of the identity's apps
+    /// writes while the call is made can stay, as one written right after it does.
     #[must_use]
     pub fn remove(contacts: &[[u8; 32]]) -> Self {
         Self::new(contacts, Change::Remove)
@@ -175,11 +176,12 @@ pub(crate) fn none_goes_now(error: &AppError) -> bool {
 impl Paykit {
     /// Make the next turn of `call`: up to four batches sent at the same time, each with up to
     /// eight contacts (Dispatch wire 6.4), so 200 contacts take 25 requests in 7 rounds. A contact
-    /// to remove that is there for both reasons counts twice, and a removal of more than four reads
-    /// the lists first, in a turn of its own that decides none. Call it again until `call` is done,
-    /// and let whatever else waits for the app go first each time: so a payment and a read wait for
-    /// one turn, and not for a whole import. A turn may send up to four earlier batches again before
-    /// its own ([`pubky_dispatch_client::app::KEPT_RESENDS_PER_WRITE`]).
+    /// to remove that is there for both reasons counts twice, and a removal of more than four as a
+    /// rule reads the lists first, in a turn of its own that decides none ([`PeersCall::remove`]).
+    /// Call it again until `call` is done, and let whatever else waits for the app go first each
+    /// time: so a payment and a read wait for one turn, and not for a whole import. A turn may send
+    /// up to four earlier batches again before its own
+    /// ([`pubky_dispatch_client::app::KEPT_RESENDS_PER_WRITE`]).
     ///
     /// ```
     /// # use paykit_sdk::{Paykit, PeerAnswer, PeersCall};
