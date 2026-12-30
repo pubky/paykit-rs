@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{ListRecipient, ListReservation};
+use super::{FirstDelivery, ListRecipient, ListReservation};
 use crate::error::Result;
 use crate::state::key;
 use crate::Paykit;
@@ -27,9 +27,12 @@ enum ListDue {
     /// The user confirmed another version after a delivery of unknown outcome (Paykit
     /// spec 9).
     Confirmed,
-    /// The version signed last isn't known to have arrived: it did since, its delivery ended
-    /// (a withdrawal is then signed again), or it is still on its way.
+    /// The version signed last isn't known to have arrived, and its delivery ended (a
+    /// withdrawal is then signed again) or something else is due for it as well.
     NotArrived,
+    /// The version signed last was still on its way when the app last looked, and nothing else
+    /// is due: a visit only notes that it arrived, with the time it did.
+    OnItsWay,
     /// A list request or a used endpoint isn't answered yet, or the list is owed again.
     Asked,
     /// Less than half of its lifetime is left (Paykit wire 4.13, Renewal).
@@ -67,18 +70,25 @@ impl SignedLists {
             return Some(ListDue::Confirmed);
         }
         let arrived = recipient.answers.first(issue);
-        if arrived.is_none() {
-            return Some(ListDue::NotArrived);
-        }
-        // An empty list that arrived is asked for and renewed no more.
-        issue.revision?;
-        if recipient.answers.has_requests() || recipient.answers.owes_repeat() {
-            return Some(ListDue::Asked);
-        }
+        // An empty list is asked for and renewed no more.
+        let kept = issue.revision.is_some();
+        let asked = kept && (recipient.answers.has_requests() || recipient.answers.owes_repeat());
         // A set with a single-use endpoint is signed once (Paykit spec 8.4, "Reusable and
         // single-use endpoints").
-        let renewal =
-            !recipient.single_use() && now.is_some_and(|now| issue.renewal_due(arrived, now));
+        let renewal = kept
+            && !recipient.single_use()
+            && now.is_some_and(|now| issue.renewal_due(arrived, now));
+        if arrived.is_none() {
+            let on_its_way = issue.delivery == FirstDelivery::Open && !asked && !renewal;
+            return Some(if on_its_way {
+                ListDue::OnItsWay
+            } else {
+                ListDue::NotArrived
+            });
+        }
+        if asked {
+            return Some(ListDue::Asked);
+        }
         renewal.then_some(ListDue::Renewal)
     }
 }
@@ -87,7 +97,11 @@ impl Paykit {
     /// The counterparties whose list is due ([`ListDue`]), from one scan of each list family,
     /// whatever their number. A visit reads its own counterparty's list again, and changes
     /// another's only by settling a kept batch, which made that one due already.
-    pub(super) async fn due_lists(&self) -> Result<Vec<ListRecipient>> {
+    ///
+    /// Those with a list that is only on its way are left to the read that gets to the feed's
+    /// end, when this one `reads_on`: noting an arrival can wait, and after a call for many
+    /// contacts all of them may be on their way at each of many reads cut short.
+    pub(super) async fn due_lists(&self, reads_on: bool) -> Result<Vec<ListRecipient>> {
         let recipients = self
             .local_scan::<ListRecipient>(key::LIST_RECIPIENTS)
             .await?;
@@ -104,7 +118,11 @@ impl Paykit {
         let now = self.service_time();
         Ok(recipients
             .into_iter()
-            .filter(|(at, recipient)| lists.due(at, recipient, now).is_some())
+            .filter(|(at, recipient)| {
+                lists
+                    .due(at, recipient, now)
+                    .is_some_and(|due| !(reads_on && due == ListDue::OnItsWay))
+            })
             .map(|(_, recipient)| recipient)
             .collect())
     }
@@ -114,7 +132,7 @@ impl Paykit {
 mod tests {
     use super::super::answers::tests::{ask, begin_repeat};
     use super::super::withdrawal::{tests::issue, Payable};
-    use super::super::{ChosenEndpoint, ChosenEndpoints, FirstDelivery, DAY};
+    use super::super::{ChosenEndpoint, ChosenEndpoints, DAY};
     use super::*;
 
     /// When the settled list arrived.
@@ -258,23 +276,38 @@ mod tests {
 
     #[test]
     fn test_list_due_until_it_is_known_to_have_arrived() {
-        for delivery in [
-            FirstDelivery::Open,
-            FirstDelivery::Undelivered,
-            FirstDelivery::Unknown,
+        for (delivery, due) in [
+            (FirstDelivery::Open, ListDue::OnItsWay),
+            (FirstDelivery::Undelivered, ListDue::NotArrived),
+            (FirstDelivery::Unknown, ListDue::NotArrived),
         ] {
             for endpoints in [endpoints("lno1offer", false), ChosenEndpoints::new()] {
                 let mut held = settled(endpoints);
                 held.issue().delivery = delivery;
                 held.recipient.answers = Default::default();
-                assert_eq!(held.due(), Some(ListDue::NotArrived), "{delivery:?}");
+                assert_eq!(held.due(), Some(due), "{delivery:?}");
             }
         }
         // The arrival of the version before it says nothing of it.
         assert_eq!(
             due_after(|held| held.issue().counter += 1),
-            Some(ListDue::NotArrived)
+            Some(ListDue::OnItsWay)
         );
+    }
+
+    #[test]
+    fn test_list_due_on_its_way_with_more_owed_waits_for_no_later_read() {
+        let asked = |held: &mut Held| {
+            held.recipient.answers = Default::default();
+            ask(&mut held.recipient.answers);
+        };
+        let aging = |held: &mut Held| {
+            held.recipient.answers = Default::default();
+            held.now = Some(EXPIRES);
+        };
+        for more_owed in [asked, aging] {
+            assert_eq!(due_after(more_owed), Some(ListDue::NotArrived));
+        }
     }
 
     #[test]

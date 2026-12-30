@@ -147,6 +147,7 @@ async fn session_revoked_too(world: &World) -> TestResult {
         wallet.remove_reply(peer.into()).await,
         wallet.keep_peers(vec![peer.into()]).await.map(drop),
         wallet.remove_peers(vec![peer.into()]).await.map(drop),
+        wallet.queue_lists(Vec::new()).await.map(drop),
     ] {
         told(refused, "needs_user", "app_removed");
     }
@@ -373,6 +374,7 @@ async fn refuses_acting(wallet: &NativeWallet, peer: [u8; 32]) {
         remove_reply(peer.into()),
         keep_peers(vec![peer.into()]),
         remove_peers(vec![peer.into()]),
+        queue_lists(Vec::new()),
         block(peer.into()),
         unblock(peer.into()),
         allow_list(),

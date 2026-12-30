@@ -9,6 +9,12 @@ internal suspend fun checkLists(fixture: CheckoutFixture, wallet: NativeWallet) 
         identifier = "btc-lightning-bolt11", payload = "lnbc1example", singleUse = false,
     )
     wallet.withdrawListFrom(recipient)
+    // Each call gets its own answer: nothing to send for one, and a bad identity for the other.
+    val answers: List<ListAnswer> = wallet.queueLists(
+        listOf(ListCall.Withdraw(recipient), ListCall.Publish(byteArrayOf(), listOf(endpoint))),
+    )
+    check(answers.size == 2 && answers[0].msgId == null && answers[0].error == null)
+    check((answers[1].error as WalletException.InvalidInput).field == "recipient")
     check(wallet.heldLists().isEmpty())
     val waiting: List<ListWaitingForEndpoints> = wallet.listsWaitingForEndpoints()
     check(waiting.isEmpty())

@@ -161,8 +161,8 @@ impl Paykit {
     /// Returns the answers of the contacts it decided, in the order given, one for each contact,
     /// however often the call names it. It can decide none: after a batch the Dispatch refused,
     /// its contacts go one by one in the next turns, so one that can't be written keeps no other
-    /// from it. Making a call again with the same contacts repeats nothing wrongly. A call that
-    /// is dropped leaves undone what its turns didn't hold.
+    /// from it. Call again for the contacts whose change the user still wants. A call that is
+    /// dropped leaves undone what its turns didn't hold.
     ///
     /// A restored wallet completes its required first read first (Dispatch spec 12.4).
     ///

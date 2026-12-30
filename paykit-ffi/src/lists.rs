@@ -4,7 +4,7 @@ use crate::{fixed, NativeWallet, PaymentRefusal, WalletError};
 use paykit_lib::bodies::ListEndpoint as Offered;
 use paykit_lib::records::ListPublicationRecord as Publication;
 use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
-use paykit_sdk::{ListCall, PublicationConflict, Refusal};
+use paykit_sdk::{ListCall as SdkCall, ListsCall, PublicationConflict, Refusal};
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_core::enc::b64;
 use serde_json::{json, Value};
@@ -55,6 +55,75 @@ impl fmt::Debug for PrivateListEndpoint {
             .field("single_use", &self.single_use)
             .finish()
     }
+}
+
+/// One call of [`NativeWallet::queue_lists`].
+#[derive(Debug, uniffi::Enum)]
+pub enum ListCall {
+    /// As [`NativeWallet::publish_list_to`].
+    Publish {
+        /// The counterparty that gets the list.
+        recipient: Vec<u8>,
+        /// The endpoints offered to it.
+        endpoints: Vec<PrivateListEndpoint>,
+    },
+    /// As [`NativeWallet::withdraw_list_from`].
+    Withdraw {
+        /// The counterparty that is to have no list any longer.
+        recipient: Vec<u8>,
+    },
+}
+
+impl ListCall {
+    fn recipient(&self) -> Vec<u8> {
+        match self {
+            Self::Publish { recipient, .. } | Self::Withdraw { recipient } => recipient.clone(),
+        }
+    }
+
+    fn checked(self) -> Result<SdkCall, WalletError> {
+        Ok(match self {
+            Self::Publish {
+                recipient,
+                endpoints,
+            } => {
+                let recipient = fixed(recipient, "recipient")?;
+                let endpoints = private_list_endpoints(endpoints)?;
+                if endpoints.is_empty() {
+                    return Err(WalletError::invalid("endpoints"));
+                }
+                SdkCall::Publish {
+                    recipient,
+                    endpoints,
+                }
+            }
+            Self::Withdraw { recipient } => SdkCall::Withdraw {
+                recipient: fixed(recipient, "recipient")?,
+            },
+        })
+    }
+}
+
+/// What [`NativeWallet::queue_lists`] came to for one of its calls.
+#[derive(Debug, uniffi::Record)]
+pub struct ListAnswer {
+    /// The counterparty, as the call named it.
+    pub recipient: Vec<u8>,
+    /// The message that carries the list or the withdrawal, queued by this call or by an earlier
+    /// one that asked for the same: [`NativeWallet::message_delivery`] says where it stands. None
+    /// without an `error` when nothing has to be sent, as for a withdrawal from a counterparty no
+    /// list ever went to.
+    pub msg_id: Option<String>,
+    /// None once the call is made, else why it isn't known to be, as its own method would fail.
+    ///
+    /// `OutcomeUnknown`, `Storage`, `Recovery` and `Closed` can mean that the list or the
+    /// withdrawal is queued: its answer is missing, or the wallet stopped before it could tell.
+    /// With any other error this call queued nothing for it, though a later `receive` can still
+    /// bring the counterparty the list the wallet was given ([`NativeWallet::publish_list_to`]).
+    /// The code `conflict` says that a later call changed what the counterparty is to have before
+    /// this one was made, and the later choice stands. Calling again is safe only with the last
+    /// wanted choice of each counterparty: an earlier one would replace it.
+    pub error: Option<WalletError>,
 }
 
 /// Validate identifier and payload pairs, each identifier once (Paykit wire 1.4).
@@ -285,6 +354,7 @@ impl NativeWallet {
     ///
     /// The next [`NativeWallet::flush`] sends the list; this call makes no try, which takes
     /// seconds for a recipient that can't be reached. So call `flush` after the last list call.
+    /// For several recipients, call [`NativeWallet::queue_lists`] once.
     ///
     /// While another installation with the same App ID published this recipient's newest list
     /// or withdrew it, this one neither renews the list nor answers the recipient's list
@@ -299,16 +369,11 @@ impl NativeWallet {
         recipient: Vec<u8>,
         endpoints: Vec<PrivateListEndpoint>,
     ) -> Result<(), WalletError> {
-        let recipient = fixed(recipient, "recipient")?;
-        let endpoints = private_list_endpoints(endpoints)?;
-        if endpoints.is_empty() {
-            return Err(WalletError::invalid("endpoints"));
-        }
-        self.queue_list(ListCall::Publish {
+        let call = ListCall::Publish {
             recipient,
             endpoints,
-        })
-        .await
+        };
+        self.queue_list(call.checked()?).await
     }
 
     /// Stop sharing the list with this recipient (Paykit spec 8.4.1). The next
@@ -316,8 +381,57 @@ impl NativeWallet {
     /// Lists still queued are taken back, and there is nothing to send when the app can tell
     /// that none has ever left it.
     pub async fn withdraw_list_from(&self, recipient: Vec<u8>) -> Result<(), WalletError> {
-        let recipient = fixed(recipient, "recipient")?;
-        self.queue_list(ListCall::Withdraw { recipient }).await
+        let call = ListCall::Withdraw { recipient };
+        self.queue_list(call.checked()?).await
+    }
+
+    /// Share a list with many counterparties, or end the sharing with them, in one call: as
+    /// after an import, or before the user signs out. Each of `calls` does what its own method
+    /// does, in the order given. Then call [`NativeWallet::flush`] once, which sends them all.
+    ///
+    /// Each call gets its own answer, in the order given, with the ID of its message
+    /// ([`ListAnswer`]). One that can't be made, also one with invalid input, keeps no other from
+    /// being made, and no counterparty is asked or waited for here. Two calls for the same
+    /// counterparty follow each other as two single calls do. Calling again is safe only with the
+    /// last wanted choice of each counterparty: an earlier one would replace it. A choice signed
+    /// already isn't signed again. What refuses the whole call, such as `app_removed`, fails it.
+    /// When the wallet can't go on after some are done, as when it is closed, each of the others
+    /// has that error.
+    ///
+    /// Eight lists are a turn of their own, so every other call, such as a payment or a `receive`,
+    /// waits for the ones under way and goes before the rest. A cancelled Kotlin coroutine leaves
+    /// the lists after those undone. A cancelled Swift task doesn't stop the call: the rest goes
+    /// on, until the wallet is closed.
+    ///
+    /// After the flush, [`NativeWallet::message_delivery`] with each `msg_id` says whether that
+    /// counterparty has it: the host guide's "When the user signs out" tells how to read it.
+    pub async fn queue_lists(&self, calls: Vec<ListCall>) -> Result<Vec<ListAnswer>, WalletError> {
+        let mut answers = Vec::with_capacity(calls.len());
+        let mut valid = Vec::with_capacity(calls.len());
+        for call in calls {
+            let recipient = call.recipient();
+            let error = call.checked().map(|call| valid.push(call)).err();
+            answers.push(ListAnswer {
+                recipient,
+                msg_id: None,
+                error,
+            });
+        }
+        let (made, stopped) = self
+            .in_turns(ListsCall::new(valid), ListsCall::is_done, |app, call| {
+                Box::pin(app.lists_turn(call))
+            })
+            .await?;
+        let mut made = made.into_iter();
+        // The checked ones have the answers in their order, and those left what ended the call.
+        for answer in answers.iter_mut().filter(|answer| answer.error.is_none()) {
+            match made.next().map(|made| made.answer) {
+                Some(Ok(msg_id)) => answer.msg_id = msg_id,
+                Some(Err(error)) => answer.error = Some(error.into()),
+                None => answer.error = stopped.clone(),
+            }
+        }
+        Ok(answers)
     }
 
     /// The counterparties whose list has a single-use endpoint and waits for new endpoints, each
@@ -416,7 +530,7 @@ impl NativeWallet {
         let Refusal::ListDeliveryUnknown(shown) = &refusal.0 else {
             return Err(WalletError::invalid("refusal"));
         };
-        self.queue_list(ListCall::SendAgain {
+        self.queue_list(SdkCall::SendAgain {
             shown: (**shown).clone(),
             confirmed: UserConfirmed::new(),
         })
@@ -425,7 +539,7 @@ impl NativeWallet {
 }
 
 impl NativeWallet {
-    async fn queue_list(&self, call: ListCall) -> Result<(), WalletError> {
+    async fn queue_list(&self, call: SdkCall) -> Result<(), WalletError> {
         self.with_wallet(move |app| Box::pin(async move { Ok(app.queue_list(call).await?) }))
             .await
     }
