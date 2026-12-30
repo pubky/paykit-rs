@@ -23,11 +23,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - `registerPush`, `reregisterPush` and `rotatePushKey` no longer hold up the wallet
   while the push relay answers, up to its time limit when it doesn't: a payment made
   meanwhile goes on at once. While one of them waits for Dispatch, another call waits
-  for that one request, and no longer for the whole registration.
-- `unregisterPush`, or a registration made while an earlier one waits for the relay,
-  stands. The earlier call is then refused with `client_not_now`: the host guide says
-  when not to repeat it.
-- Closing the wallet or signing out ends a push call that waits.
+  for that one step (a look at the wallet's own entry, or one write), and no longer for
+  the whole registration. Only the first read that a restore owes is still made whole
+  before the other call goes on.
+- Of two push calls the later one stands, in the order the app makes them. So
+  `unregisterPush`, or another registration, made while a registration waits for the
+  relay goes ahead of it. The earlier call is then refused with `client_not_now`, or
+  fails as the relay does: the host guide says when not to repeat it.
+- Closing the wallet or signing out ends a push call that waits. A cancelled Kotlin
+  coroutine now ends a registration after the step under way. A cancelled Swift task
+  doesn't, and a removal goes on in both.
+- After an interrupted registration, call `registerPush` with the current token.
+  `reregisterPush` can answer with the registration before it.
 
 ### Wallet bindings
 
