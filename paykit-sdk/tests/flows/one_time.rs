@@ -1039,6 +1039,43 @@ async fn test_one_time_kept_stop_reads_its_record_again_only_with_a_kept_copy() 
 }
 
 #[tokio::test]
+async fn test_one_time_kept_stop_shows_over_the_attempt_it_crosses() {
+    // The payment is still under way when bob's cancellation comes: the request shows cancelled
+    // before the cancellation can be recorded, as it does after. A payment made still counts.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let outcome = Box::pin(wallet.pay_request(&request, PayOptions::default()))
+        .await
+        .outcome
+        .unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    let record = shop.payee_activity().await.unwrap()[0].record;
+    let reason = Some("sold out".into());
+    shop.cancel_sent_request(&record, reason).await.unwrap();
+    refuse_batches(&w, 1);
+    wallet.receive(None).await.unwrap();
+    record_uncancelled(&wallet, &request).await;
+    let kept = crate::common::as_listed(&wallet, &request).await;
+    wallet.receive(None).await.unwrap();
+    let recorded = crate::common::as_listed(&wallet, &request).await;
+    for shown in [kept, recorded] {
+        assert_eq!(shown.status, RequestStatus::Cancelled);
+        assert_eq!(shown.stopped_by, Some(StoppedBy::Payee));
+        assert_eq!(shown.stop_reason.as_deref(), Some("sold out"));
+    }
+    w.rail.settle(&attempt_id, true);
+    wallet.resume_payments().await.unwrap();
+    let paid = crate::common::as_listed(&wallet, &request).await;
+    assert_eq!(paid.status, RequestStatus::Paid);
+}
+
+#[tokio::test]
 async fn test_one_time_list_refuses_an_unreadable_cancellation_key() {
     let w = World::new();
     let (mut wallet, request) = cancelled_unplaced(&w, crate::common::store()).await;

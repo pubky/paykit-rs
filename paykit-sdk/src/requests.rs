@@ -3909,9 +3909,10 @@ impl Paykit {
     /// The status is as of the app's last read: it comes from the records and the claim
     /// views this app holds and the highest service time it verified, with no network
     /// read. In order: paid, by the record, a SETTLED claim or what this app keeps of its own
-    /// payment; rejected or cancelled, by the record; then the claim's open attempt or doubt,
-    /// or a doubt this app keeps of its own payment; then the expiry. [`Paykit::receive`]
-    /// brings it up to date. A request kept to write into its record later shows as
+    /// payment; rejected or cancelled, by the record or by a cancellation of the payee this
+    /// app has yet to record; then the claim's open attempt or doubt, or a doubt this app
+    /// keeps of its own payment; then the expiry. [`Paykit::receive`] brings it up to date. A
+    /// request kept to write into its record later shows as
     /// [`RequestStatus::Unrecorded`]. It is for display: while [`ActivityList::complete`] is
     /// `false`, after a restore or a certificate that reads more, the app may lack records the
     /// Dispatch holds; a payment of a request reads its record again first. A record this app
@@ -4179,8 +4180,9 @@ impl Paykit {
             .await?;
         // A cancellation kept for the request and not placed yet is a cancellation all the
         // same (Paykit spec 8.1), a subscription's included (Paykit spec 8.2), read with a
-        // restore's check; so is the user's own of a subscription, not recorded yet, also past
-        // its proposal expiry, as once it is recorded. A subscription that has ended is a view
+        // restore's check: like the record's, it comes before an open attempt or a doubt
+        // ([`Paykit::request_status`]). So is the user's own of a subscription, not recorded
+        // yet, also past its proposal expiry, as once it is recorded. A subscription that has ended is a view
         // of the time (Paykit spec 8.2), so a stop, the restore's hold and the deny list
         // override it as they do an open request's status.
         let live = |status: &RequestStatus| {
@@ -4198,7 +4200,13 @@ impl Paykit {
             self.kept_stop_message_with(reads.stops.as_ref(), &target)
                 .await?
         };
-        if live(&status) && kept_stop.is_some()
+        let attempted = matches!(
+            status,
+            RequestStatus::BeingPaidHere
+                | RequestStatus::BeingHandledByOtherWallet
+                | RequestStatus::MayBePaid
+        );
+        if (live(&status) || attempted) && kept_stop.is_some()
             || request.is_recurring()
                 && (live(&status) || status == RequestStatus::Expired)
                 && self
