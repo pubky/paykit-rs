@@ -3920,6 +3920,7 @@ async fn test_blocked_confirmed_exemption_releases_no_reconstructed_copy() {
         .queue_stored(
             reconstructed.plaintext(),
             pubky_dispatch_client::app::ReplyGrantOnRelease::IfOwed,
+            true,
         )
         .await
         .unwrap();
@@ -7209,6 +7210,7 @@ async fn exempt_copies(
         .queue_stored(
             reconstructed.plaintext(),
             pubky_dispatch_client::app::ReplyGrantOnRelease::IfOwed,
+            true,
         )
         .await
         .unwrap();

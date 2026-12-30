@@ -27,7 +27,7 @@ const MINUTE_MS: u64 = 60_000;
 
 /// The Dispatch of an identity with one counterparty. It notes whether each message it is sent
 /// asks for a push, and refuses those over the limit, as the service does.
-struct Inbox {
+pub(crate) struct Inbox {
     dispatch: Arc<ScriptedDispatch>,
     inner: Arc<dyn Transport>,
     clock: Arc<TestClock>,
@@ -38,7 +38,7 @@ struct Inbox {
 
 impl Inbox {
     /// The Dispatch of `owner`, which every app now reaches at `origin` through it.
-    fn of(w: &World, owner: &TestSigner, origin: &str) -> Arc<Self> {
+    pub(crate) fn of(w: &World, owner: &TestSigner, origin: &str) -> Arc<Self> {
         let inbox = Arc::new(Self {
             dispatch: Arc::clone(owner.dispatch()),
             inner: owner.dispatch().transport(),
@@ -52,7 +52,7 @@ impl Inbox {
     }
 
     /// Whether each message sent to it since the last call asks for a push, in their order.
-    fn pushes(&self) -> Vec<bool> {
+    pub(crate) fn pushes(&self) -> Vec<bool> {
         std::mem::take(&mut *self.sent.lock().unwrap())
     }
 

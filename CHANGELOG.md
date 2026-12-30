@@ -14,6 +14,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   did, so a phone could show an alert for lists, acceptances, proofs and receipts
   too. A Dispatch also takes only 20 messages to push a minute from one sender, so
   after a burst of payments acceptances and proofs arrived up to a minute late.
+  A message queued again from the copy a record keeps follows the same rule.
 
 ### Wallet bindings
 
