@@ -633,11 +633,14 @@ impl NativeWallet {
     /// the turns so far learned. Returns their answers, with the error of a turn that failed,
     /// after which none is made. That turn may have ended in the middle, as when the wallet closes:
     /// the answers it had by then, as `decided` names them, follow in the order of the entries,
-    /// `None` for one without. It fails itself if there is no answer before that.
+    /// `None` for one without. It fails itself if there is no answer before that. Entries that the
+    /// caller `refused` before have theirs, which count unless no turn began, as in a closed wallet,
+    /// or the first one failed by itself, as in a removed app.
     ///
     /// Once the host stops waiting, no other turn begins.
     pub(crate) async fn in_turns<C, A>(
         &self,
+        refused: bool,
         call: C,
         is_done: fn(&C) -> bool,
         decided: fn(&C) -> Vec<Option<A>>,
@@ -647,17 +650,21 @@ impl NativeWallet {
         C: Send + 'static,
         A: Send + 'static,
     {
-        // Each turn holds it while it runs, and lets go of it also where it is ended.
-        let call = Arc::new(tokio::sync::Mutex::new(call));
+        // Each turn holds it while it runs, and lets go of it also where it is ended. With it is
+        // whether a turn began that didn't fail by itself.
+        let call = Arc::new(tokio::sync::Mutex::new((call, false)));
         let mut answers = Vec::new();
         loop {
             let held = Arc::clone(&call);
             let made = self
                 .turn(move |app| {
                     Box::pin(async move {
-                        let mut call = held.lock().await;
-                        let answers = turn(app, &mut call).await?;
-                        Ok((answers, is_done(&call)))
+                        let mut held = held.lock().await;
+                        let (call, begun) = &mut *held;
+                        let earlier = std::mem::replace(begun, true);
+                        let answers = turn(app, call).await;
+                        *begun = earlier || answers.is_ok();
+                        Ok((answers?, is_done(call)))
                     })
                 })
                 .await;
@@ -669,8 +676,10 @@ impl NativeWallet {
                     }
                 }
                 Err(error) => {
-                    answers.extend(decided(&*call.lock().await));
-                    if !answers.iter().any(Option::is_some) {
+                    let held = call.lock().await;
+                    let (call, begun) = &*held;
+                    answers.extend(decided(call));
+                    if !(refused && *begun) && !answers.iter().any(Option::is_some) {
                         return Err(error);
                     }
                     return Ok((answers, Some(error)));

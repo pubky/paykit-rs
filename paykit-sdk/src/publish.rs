@@ -1429,16 +1429,15 @@ impl Paykit {
                 }
             }
         }
-        let queued = |version: &NextVersion| {
-            let issue = &version.signed.publication;
-            (issue.recipient, issue.msg_id.clone())
-        };
-        let queued: Vec<_> = versions.iter().map(queued).collect();
-        let followed = self.follow_reserved(versions, error.as_ref(), PublishedBy::Pass);
+        let followed = self.follow_reserved(&mut versions, error.as_ref());
         let followed = Box::pin(followed).await;
-        for ((decided, (to, msg_id)), followed) in places.into_iter().zip(queued).zip(followed) {
-            *decided = told(to, followed.map(|()| Some(msg_id)));
+        for ((decided, version), followed) in places.into_iter().zip(&versions).zip(&followed) {
+            let issue = &version.signed.publication;
+            let queued = followed.clone().map(|()| Some(issue.msg_id.clone()));
+            *decided = told(issue.recipient, queued);
         }
+        // After the answers: a turn dropped in here still tells them ([`ListsCall::decided`]).
+        Box::pin(self.finish_reserved(versions, &followed, PublishedBy::Pass)).await;
     }
 
     /// The message of the version that signs what `recipient` is owed now; `None` when nothing
@@ -2129,9 +2128,10 @@ impl Paykit {
             Prepared::Visited(visit) => return Ok(visit),
             Prepared::Version(version) => version,
         };
-        let versions = vec![*version];
+        let mut versions = vec![*version];
         let error = self.reserve_versions(&versions, run).await.err();
-        let followed = Box::pin(self.follow_reserved(versions, error.as_ref(), by)).await;
+        let followed = Box::pin(self.follow_reserved(&mut versions, error.as_ref())).await;
+        Box::pin(self.finish_reserved(versions, &followed, by)).await;
         followed.into_iter().collect::<Result<()>>()?;
         Ok(Visit::Asked)
     }
@@ -2392,9 +2392,8 @@ impl Paykit {
     /// signed conflict answer.
     async fn follow_reserved(
         &mut self,
-        mut versions: Vec<NextVersion>,
+        versions: &mut [NextVersion],
         error: Option<&crate::PaykitError>,
-        by: PublishedBy,
     ) -> Vec<Result<()>> {
         let mut followed = Vec::with_capacity(versions.len());
         let (mut settled, mut settles) = (Tx::default(), Vec::new());
@@ -2413,10 +2412,21 @@ impl Paykit {
                 followed[at] = Err(error.clone());
             }
         }
-        // The list is recorded and queued: what fails from here on is no failure of the host's
-        // call. A replaced version that stays queued is never sent, the next flush makes the
-        // try, and the next look at the list sees its acceptance.
-        for (version, reserved) in versions.iter_mut().zip(&followed) {
+        followed
+    }
+
+    /// What is left to do for each of `versions` that is reserved, as `followed` tells: take back
+    /// what it replaced, and with a call of the host's for this list alone try it now. The list is
+    /// recorded and queued: what fails here is no failure of the host's call. A replaced version
+    /// that stays queued is never sent, the next flush makes the try, and the next look at the list
+    /// sees its acceptance.
+    async fn finish_reserved(
+        &mut self,
+        mut versions: Vec<NextVersion>,
+        followed: &[Result<()>],
+        by: PublishedBy,
+    ) {
+        for (version, reserved) in versions.iter_mut().zip(followed) {
             if reserved.is_err() {
                 continue;
             }
@@ -2428,7 +2438,6 @@ impl Paykit {
                 let _ = self.try_new_list(&mut version.recipient, issue).await;
             }
         }
-        followed
     }
 
     /// Fails with the `error` of its batch, if any, unless `issue` is reserved all the same.

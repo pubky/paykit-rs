@@ -43,7 +43,7 @@ mod swap_quotes;
 mod turns;
 mod wallet;
 
-type TestResult = Result<(), Box<dyn Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 /// Let `wallet` finish the sends of its calls, for the other side to read them.
 async fn finish_sends(wallet: &NativeWallet) -> Result<(), WalletError> {

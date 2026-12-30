@@ -69,9 +69,10 @@ pub(crate) fn why_not(error: paykit_sdk::PaykitError) -> WalletError {
 
 impl NativeWallet {
     /// Make the call that `call` returns for `peers` ([`NativeWallet::in_turns`]). What the
-    /// earlier turns did keeps its answers when a later one fails: each contact the call didn't
-    /// get to then has that error. A turn that fails wrote nothing ([`Paykit::peers_turn`]), so that
-    /// error never says that a contact may have been written ([`why_not`]).
+    /// earlier turns did keeps its answers when a later one fails, and so does an entry that names
+    /// no identity: each contact the call didn't get to then has that error. A turn that fails wrote
+    /// nothing ([`Paykit::peers_turn`]), so that error never says that a contact may have been
+    /// written ([`why_not`]).
     ///
     /// [`Paykit::peers_turn`]: paykit_sdk::Paykit::peers_turn
     async fn for_peers(
@@ -85,6 +86,7 @@ impl NativeWallet {
         let none_decided = |_: &PeersCall| Vec::new();
         let (done, stopped) = self
             .in_turns(
+                valid.len() < peers.len(),
                 call(&valid),
                 PeersCall::is_done,
                 none_decided,
@@ -330,11 +332,11 @@ impl NativeWallet {
     /// Each entry gets its own answer, in the order given. One that can't be added, also one that
     /// names no identity (`InvalidInput`), keeps no other from being added. One named twice is
     /// added once. Call again for the contacts whose change the user still wants. What refuses the
-    /// whole call, as `scope_missing` does, fails it. When the wallet can't go on after some are
-    /// done, as when it is closed, each of the others has that error. An addition the Dispatch
-    /// didn't answer is an error too: it may have been applied, and otherwise goes again by itself.
-    /// One that may have reached the Dispatch is dropped about 30 days after its first send
-    /// (`KeptBatchDropped`).
+    /// whole call, as `scope_missing` does, fails it. When the wallet can't go on after some have
+    /// their answer, as when it is closed during the call, each of the others has that error. An
+    /// addition the Dispatch didn't answer is an error too: it may have been applied, and otherwise
+    /// goes again by itself. One that may have reached the Dispatch is dropped about 30 days after
+    /// its first send (`KeptBatchDropped`).
     ///
     /// The requests sent together are one turn: another call, such as a payment or a `receive`,
     /// waits behind at most one turn each time it queues for the wallet. The first turn may send
