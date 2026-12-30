@@ -16,20 +16,22 @@ Seventeenth published build of Paykit v0.2, for integration work. It is not the 
 - One call for many contacts, such as after an import or when a profile is deleted:
   `NativeWallet.keepPeers` adds them and `removePeers` removes them with their reply
   grants. In the SDK that is a `PeersCall`, made in turns with `Paykit::peers_turn`.
-  Each contact gets its own answer (`PeerAnswer`), and one that fails keeps no other
-  from being done. The calls for one contact stay as they are.
+  Each contact gets its own answer (`PeerAnswer`), and as a rule one that fails keeps
+  no other from being done. The calls for one contact stay as they are.
 - One call for many lists: `NativeWallet.queueLists` (`ListsCall` and
   `Paykit::lists_turn` in the SDK) shares a Private Payment List with each contact or
   withdraws it, for one `flush` afterwards. A `ListAnswer` has the `msgId` of the list
-  or withdrawal, so `messageDelivery` tells after the `flush` which contacts got it. The
-  host guide says how to read it ("When the user signs out").
-- For 200 contacts, adding them takes 25 requests instead of 200, removing them 50
-  instead of 400, and sharing a list with each or withdrawing it fewer than 30 instead
-  of 400. Any other call, such as a payment or a `receive`, waits for eight of them at
-  most. As a rule, a Dispatch that doesn't answer is waited for once in the whole call.
+  or withdrawal, so `messageDelivery` tells after the `flush` what is known of its
+  delivery. Only `Accepted` is a sure yes. The host guide says how to read it ("When the
+  user signs out").
+- For 200 contacts, adding them takes 25 requests to the wallet's own Dispatch instead
+  of 200, removing them 50 instead of 400, and sharing a list with each or withdrawing it
+  fewer than 30 instead of 400. The `flush` still sends each contact its message. Any
+  other call, such as a payment or a `receive`, waits for eight of the contacts at most.
+  As a rule, a Dispatch that doesn't answer is waited for once in the whole call.
 - Sending to many contacts right after they were added takes about 180 store calls for
   each of them. It took more for each, the more there were. And a `receive` that another
-  call cuts short no longer looks at every list that is still on its way.
+  call cuts short no longer looks one by one at the lists that are still on their way.
 
 ### Payments
 
