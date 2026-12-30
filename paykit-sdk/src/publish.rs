@@ -900,6 +900,8 @@ pub struct ListsCall {
     /// What a refused batch left of each of the next lists: its answer, or `None` for one the
     /// batch held, whose choice is stored and which goes alone.
     refused: VecDeque<Option<ListAnswer>>,
+    /// What the turn under way decided so far of each of its lists, which are the next ones.
+    turn: Vec<Option<ListAnswer>>,
     run: ListRun,
 }
 
@@ -910,8 +912,21 @@ impl ListsCall {
         Self {
             left: lists.into_iter().collect(),
             refused: VecDeque::new(),
+            turn: Vec::new(),
             run: ListRun::default(),
         }
+    }
+
+    /// What is decided of the lists that no turn returned the answer of, in their order: `None`
+    /// for each that isn't decided. Those past the end aren't either. It is for a host that drops
+    /// a turn in the middle, as when it closes the app: a list that this turn or a refused batch
+    /// had decided before has its answer all the same.
+    #[must_use]
+    pub fn decided(&self) -> Vec<Option<ListAnswer>> {
+        let known = |answers: Option<&Option<ListAnswer>>| answers.cloned().flatten();
+        (0..self.refused.len().max(self.turn.len()))
+            .map(|at| known(self.turn.get(at)).or_else(|| known(self.refused.get(at))))
+            .collect()
     }
 
     /// Whether every list has its answer.
@@ -1254,6 +1269,7 @@ impl Paykit {
         let count = turn.len();
         // Other calls and the time since the last turn can have changed these. What stopped the
         // call stays, so no later turn waits for a Dispatch that doesn't answer.
+        call.turn = vec![None; count];
         let run = &mut call.run;
         (run.deny, run.offers, run.queued) = (None, None, None);
         run.changed.clear();
@@ -1264,7 +1280,8 @@ impl Paykit {
                 run.unanswered = None;
             }
         }
-        let mut answers = Box::pin(self.queue_turn(turn, alone, run)).await;
+        Box::pin(self.queue_turn(turn, alone, run, &mut call.turn)).await;
+        let mut answers = std::mem::take(&mut call.turn);
         let refused = |one: &ListAnswer| one.answer.clone().err().filter(refuses_app);
         if let Some(error) = answers.iter().flatten().find_map(refused) {
             // The Dispatch no longer takes this app, for whomever a list is.
@@ -1284,22 +1301,22 @@ impl Paykit {
         Ok(answers.into_iter().flatten().collect())
     }
 
-    /// [`Paykit::lists_turn`] for `calls`, each for another counterparty. The answer is `None` for
-    /// each whose version was in a batch that was refused for what it holds: it reserved nothing,
-    /// so each of them is to go `alone`, on a counter read again
-    /// ([`Paykit::resolve_publications`]), and the one that was refused then fails by itself.
+    /// [`Paykit::lists_turn`] for `calls`, each for another counterparty. Their answers go into
+    /// `decided`, each as soon as it is known. The answer stays `None` for each whose version was
+    /// in a batch that was refused for what it holds: it reserved nothing, so each of them is to go
+    /// `alone`, on a counter read again ([`Paykit::resolve_publications`]), and the one that was
+    /// refused then fails by itself.
     async fn queue_turn(
         &mut self,
         calls: Vec<ListCall>,
         alone: bool,
         run: &mut ListRun,
-    ) -> Vec<Option<ListAnswer>> {
-        // What came of each call so far, and whether it reports a list of unknown delivery.
-        // `None` for one that is to go alone.
-        let mut outcomes = Vec::with_capacity(calls.len());
+        decided: &mut [Option<ListAnswer>],
+    ) {
+        let told = |recipient, answer| Some(ListAnswer { recipient, answer });
+        // What each counterparty is owed, and whether its call reports a list of unknown delivery.
         let mut owed = Vec::new();
-        for call in calls {
-            let at = outcomes.len();
+        for (call, decided) in calls.into_iter().zip(decided.iter_mut()) {
             let to = call.recipient();
             let chosen = match call {
                 // Its choice was checked and stored before the batch was refused. A later one that
@@ -1332,37 +1349,38 @@ impl Paykit {
                     confirmed.map(|()| None)
                 }
             };
-            let outcome = chosen.map(|chosen| match chosen {
-                Some((choice, tells_unknown)) => {
-                    owed.push((at, choice));
-                    tells_unknown
-                }
-                None => false,
-            });
-            outcomes.push((to, Some(outcome)));
+            match chosen {
+                Ok(Some((choice, tells_unknown))) => owed.push((decided, choice, tells_unknown)),
+                Ok(None) => *decided = told(to, self.list_message(&to, false).await),
+                Err(error) => *decided = told(to, Err(error)),
+            }
         }
-        let choices = owed.iter().map(|(_, choice)| choice);
+        let choices = owed.iter().map(|(_, choice, _)| choice);
         if let Err(error) = self.store_choices(choices, run).await {
             // Those stored before this turn are as they were, and go on.
-            owed.retain(|(at, choice)| {
+            owed.retain_mut(|(decided, choice, _)| {
                 let lost = run.changed.contains_key(&choice.recipient);
                 if lost {
-                    outcomes[*at].1 = Some(Err(error.clone()));
+                    **decided = told(choice.recipient, Err(error.clone()));
                 }
                 !lost
             });
         }
-        self.list_counters_for(&owed, run).await;
+        let choices: Vec<_> = owed.iter().map(|(_, choice, _)| choice).collect();
+        self.list_counters_for(&choices, run).await;
         let (mut places, mut versions) = (Vec::new(), Vec::new());
-        for (at, choice) in owed {
+        for (decided, choice, tells_unknown) in owed {
+            let to = choice.recipient;
             let prepared = self.prepare_recipient(choice, None, PublishedBy::Pass, run);
             match Box::pin(prepared).await {
-                Ok(Prepared::Visited(_)) => {}
+                Ok(Prepared::Visited(_)) => {
+                    *decided = told(to, self.list_message(&to, tells_unknown).await);
+                }
                 Ok(Prepared::Version(version)) => {
-                    places.push(at);
+                    places.push(decided);
                     versions.push(*version);
                 }
-                Err(error) => outcomes[at].1 = Some(Err(error)),
+                Err(error) => *decided = told(to, Err(error)),
             }
         }
         let mut error = None;
@@ -1375,29 +1393,20 @@ impl Paykit {
                 if refuses_the_batch(error) && !none_goes_now(error) {
                     // Another copy of the app may have moved more of them.
                     self.counters_listed = None;
-                    versions.clear();
-                    for at in places.drain(..) {
-                        outcomes[at].1 = None;
-                    }
+                    return;
                 }
             }
         }
+        let queued = |version: &NextVersion| {
+            let issue = &version.signed.publication;
+            (issue.recipient, issue.msg_id.clone())
+        };
+        let queued: Vec<_> = versions.iter().map(queued).collect();
         let followed = self.follow_reserved(versions, error.as_ref(), PublishedBy::Pass);
-        for (at, followed) in places.into_iter().zip(Box::pin(followed).await) {
-            if let Err(error) = followed {
-                outcomes[at].1 = Some(Err(error));
-            }
+        let followed = Box::pin(followed).await;
+        for ((decided, (to, msg_id)), followed) in places.into_iter().zip(queued).zip(followed) {
+            *decided = told(to, followed.map(|()| Some(msg_id)));
         }
-        let mut answers = Vec::with_capacity(outcomes.len());
-        for (recipient, outcome) in outcomes {
-            let answer = match outcome {
-                Some(Ok(tells_unknown)) => Some(self.list_message(&recipient, tells_unknown).await),
-                Some(Err(error)) => Some(Err(error)),
-                None => None,
-            };
-            answers.push(answer.map(|answer| ListAnswer { recipient, answer }));
-        }
-        answers
     }
 
     /// The message of the version that signs what `recipient` is owed now; `None` when nothing
@@ -1437,14 +1446,14 @@ impl Paykit {
     /// 8.4.1). More may have moved, so that also ends the use of the listing. A move, a change of
     /// the identity's key and a provider loss each begin another generation, and a restored app is
     /// loaded anew.
-    async fn list_counters_for(&mut self, owed: &[(usize, ListRecipient)], run: &mut ListRun) {
+    async fn list_counters_for(&mut self, owed: &[&ListRecipient], run: &mut ListRun) {
         let generation = self.app.own_identity().generation();
         let listed = |listed: Listed| listed.generation == generation && !listed.earlier;
         if run.stopped().is_some() || run.listed.is_some_and(listed) || !self.holds(SCOPE) {
             return;
         }
         let (mut needed, mut first) = (0, 0);
-        for (_, choice) in owed {
+        for choice in owed {
             let at = key::list_reservation(&choice.recipient);
             let held = self.local_get::<ListReservation>(&at).await;
             let held = held.as_ref().ok().and_then(Option::as_ref);

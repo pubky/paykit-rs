@@ -71,13 +71,19 @@ impl NativeWallet {
     ) -> Result<Vec<PeerAnswer>, WalletError> {
         let identity = |peer: &Vec<u8>| <[u8; 32]>::try_from(peer.as_slice()).ok();
         let valid: Vec<_> = peers.iter().filter_map(identity).collect();
+        // A request is a turn of its own, so one ended in the middle has no answer yet.
+        let none_decided = |_: &PeersCall| Vec::new();
         let (done, stopped) = self
-            .in_turns(call(&valid), PeersCall::is_done, |app, call| {
-                Box::pin(app.peers_turn(call))
-            })
+            .in_turns(
+                call(&valid),
+                PeersCall::is_done,
+                none_decided,
+                |app, call| Box::pin(app.peers_turn(call)),
+            )
             .await?;
         let error = |done: paykit_sdk::PeerAnswer| done.answer.err().map(WalletError::from);
-        let done: BTreeMap<_, _> = done.into_iter().map(|one| (one.peer, error(one))).collect();
+        let done = done.into_iter().flatten();
+        let done: BTreeMap<_, _> = done.map(|one| (one.peer, error(one))).collect();
         let answer = |peer: Vec<u8>| PeerAnswer {
             error: match identity(&peer) {
                 Some(identity) => done.get(&identity).unwrap_or(&stopped).clone(),

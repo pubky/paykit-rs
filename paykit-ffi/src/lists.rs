@@ -395,8 +395,8 @@ impl NativeWallet {
     /// counterparty follow each other as two single calls do. Calling again is safe only with the
     /// last wanted choice of each counterparty: an earlier one would replace it. A choice signed
     /// already isn't signed again. What refuses the whole call, such as `app_removed`, fails it.
-    /// When the wallet can't go on after some are done, as when it is closed, each of the others
-    /// has that error.
+    /// When the wallet can't go on, as when it is closed, each list decided before keeps its
+    /// answer, and each of the others has that error. With none decided the whole call fails.
     ///
     /// Eight lists are a turn of their own, so every other call, such as a payment or a `receive`,
     /// waits for the ones under way and goes before the rest. A cancelled Kotlin coroutine leaves
@@ -418,14 +418,18 @@ impl NativeWallet {
             });
         }
         let (made, stopped) = self
-            .in_turns(ListsCall::new(valid), ListsCall::is_done, |app, call| {
-                Box::pin(app.lists_turn(call))
-            })
+            .in_turns(
+                ListsCall::new(valid),
+                ListsCall::is_done,
+                ListsCall::decided,
+                |app, call| Box::pin(app.lists_turn(call)),
+            )
             .await?;
         let mut made = made.into_iter();
-        // The checked ones have the answers in their order, and those left what ended the call.
+        // The checked ones have the answers in their order, and each without one what ended the
+        // call.
         for answer in answers.iter_mut().filter(|answer| answer.error.is_none()) {
-            match made.next().map(|made| made.answer) {
+            match made.next().flatten().map(|made| made.answer) {
                 Some(Ok(msg_id)) => answer.msg_id = msg_id,
                 Some(Err(error)) => answer.error = Some(error.into()),
                 None => answer.error = stopped.clone(),

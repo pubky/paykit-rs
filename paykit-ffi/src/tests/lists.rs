@@ -28,7 +28,7 @@ use pubky_dispatch_core::{
 };
 use pubky_dispatch_harness::{Backend, World};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 fn endpoint(identifier: &str, payload: &str) -> PrivateListEndpoint {
     PrivateListEndpoint {
@@ -723,6 +723,59 @@ async fn closed_after_eight_lists(world: &World) -> TestResult {
         .all(|message| matches!(message, Ok(Some(_)))));
     wallet.shutdown().await?;
     Ok(())
+}
+
+/// The user signs out while a call for many lists waits for the answer to its batch, which ends
+/// the call in the middle. The list it had refused before keeps its answer, in its place, and
+/// each of the others has the error.
+async fn left_while_lists_wait(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = WalletScopes {
+        request: true,
+        ..Default::default()
+    };
+    let (_host, wallet, _, _signer) =
+        Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
+    wallet.receive().await?;
+    let (mut to, mut calls): (Vec<Vec<u8>>, _) = (Vec::new(), Vec::new());
+    // The third is to have what only the first can be offered.
+    for (n, offer) in [0, 1, 0, 3].into_iter().enumerate() {
+        let recipient: Vec<u8> = world.identity(&format!("left-{n}"))?.public().into();
+        to.push(recipient.clone());
+        let endpoint = single_use("btc-lightning-bolt12", &format!("lno1offer{offer}"));
+        calls.push(ListCall::Publish {
+            recipient,
+            endpoints: vec![endpoint],
+        });
+    }
+    world.hold_back("POST", "/ops");
+    let leaving = async {
+        while world.held_back_now() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        wallet.clone().leave_dispatch(100).await
+    };
+    let (shared, left) = tokio::join!(wallet.queue_lists(calls), leaving);
+    left?;
+    let shared = shared?;
+    assert_eq!(shared.len(), 4);
+    for (place, answer) in shared.into_iter().enumerate() {
+        assert_eq!(answer.recipient, to[place]);
+        let error = answer.error.ok_or("a list was queued")?;
+        if place == 2 {
+            let (_, failure) = categorized(error).ok_or("expected a refusal")?;
+            assert_eq!(failure.code().as_str(), "endpoint_reused");
+        } else {
+            assert!(matches!(error, WalletError::Closed), "list {place}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_lists_many_left_in_the_middle_keep_what_was_decided() {
+    run(Backend::Scripted, left_while_lists_wait);
 }
 
 #[test]

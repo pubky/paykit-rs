@@ -25,7 +25,7 @@ use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, 
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// `count` counterparties that have published no `identity.json`.
@@ -701,7 +701,9 @@ async fn test_many_lists_failed_commit_fails_those_it_was_for() {
 struct NoAnswer {
     inner: Arc<dyn Transport>,
     arrives: bool,
+    /// Whether an answer is to be lost, after those of `passes` batches.
     armed: AtomicBool,
+    passes: AtomicUsize,
 }
 
 impl Transport for NoAnswer {
@@ -710,8 +712,12 @@ impl Transport for NoAnswer {
     }
 
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
-        let lost =
-            request.path_and_query.ends_with("/ops") && self.armed.swap(false, Ordering::SeqCst);
+        let armed = request.path_and_query.ends_with("/ops") && self.armed.load(Ordering::SeqCst);
+        let passes = armed && self.passes.load(Ordering::SeqCst) > 0;
+        if passes {
+            self.passes.fetch_sub(1, Ordering::SeqCst);
+        }
+        let lost = armed && !passes && self.armed.swap(false, Ordering::SeqCst);
         Box::pin(async move {
             if lost && !self.arrives {
                 return std::future::pending().await;
@@ -722,6 +728,21 @@ impl Transport for NoAnswer {
             }
             answer
         })
+    }
+}
+
+/// Drop the next turn of `call` while its batch is on its way.
+async fn drop_turn(shop: &mut Paykit, through: &NoAnswer, call: &mut ListsCall) {
+    through.armed.store(true, Ordering::SeqCst);
+    let on_its_way = async {
+        while through.armed.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        made = shop.lists_turn(call) => panic!("{made:?}"),
+        () = on_its_way => {}
     }
 }
 
@@ -738,25 +759,82 @@ async fn test_many_lists_dropped_with_the_batch_on_its_way_go_once() {
         let through = Arc::new(NoAnswer {
             inner: Arc::clone(&w.router) as Arc<dyn Transport>,
             arrives,
-            armed: AtomicBool::new(true),
+            armed: AtomicBool::new(false),
+            passes: AtomicUsize::new(0),
         });
         let transport = Arc::clone(&through) as Arc<dyn Transport>;
         let mut shop = w.load_with_transport(&w.bob, base, id, transport).await;
         let mut call = ListsCall::new(calls.clone());
-        let on_its_way = async {
-            while through.armed.load(Ordering::SeqCst) {
-                tokio::task::yield_now().await;
-            }
-        };
-        tokio::select! {
-            biased;
-            made = shop.lists_turn(&mut call) => panic!("{made:?}"),
-            () = on_its_way => {}
-        }
+        drop_turn(&mut shop, &through, &mut call).await;
         shop.send_kept().await.unwrap();
         let answers = queue(&mut shop, &to, calls).await;
         each_reserved_once(&w, &shop, &to, None, answers).await;
     }
+}
+
+/// A turn dropped while a batch is on its way still tells what it had decided, each in its place:
+/// a list sent again in a batch of its own before, and one refused. So does the call after a
+/// refused batch, once the lists of that go alone.
+#[tokio::test]
+async fn test_many_lists_dropped_turn_tells_what_was_decided() {
+    let w = World::new();
+    let _buyer = w.wallet("wallet").await;
+    let base = store();
+    let mut shop = contacts_shop(&w, Arc::clone(&base)).await;
+    let to = payers(&w, 5);
+    let mut calls = share_all(&to);
+    calls[2] = share_once(to[2], "lno1offer0");
+    calls.insert(1, send_again_to_alice(&w, &mut shop).await);
+    let id = shop.app_id();
+    drop(shop);
+    let through = Arc::new(NoAnswer {
+        inner: Arc::clone(&w.router) as Arc<dyn Transport>,
+        arrives: true,
+        armed: AtomicBool::new(false),
+        passes: AtomicUsize::new(0),
+    });
+    let transport = Arc::clone(&through) as Arc<dyn Transport>;
+    let mut shop = w.load_with_transport(&w.bob, base, id, transport).await;
+    let refused = |answer: &Option<ListAnswer>| {
+        let error = answer.as_ref().and_then(|one| one.answer.as_ref().err());
+        let refusal = error.and_then(PaykitError::refusal);
+        matches!(refusal, Some(Refusal::EndpointReused { .. }))
+    };
+
+    let mut call = ListsCall::new(calls);
+    assert!(call.decided().is_empty());
+    through.passes.store(1, Ordering::SeqCst);
+    drop_turn(&mut shop, &through, &mut call).await;
+    let decided = call.decided();
+    let again = reserved(&shop, &w.alice_id()).await.msg_id;
+    let sent = decided[1].clone().unwrap();
+    assert_eq!(
+        (sent.recipient, sent.answer),
+        (w.alice_id(), Ok(Some(again)))
+    );
+    assert!(refused(&decided[3]), "{decided:?}");
+    let left: Vec<_> = decided.iter().map(Option::is_none).collect();
+    assert_eq!(left, [true, false, true, false, true, true]);
+    shop.send_kept().await.unwrap();
+
+    let mut calls = change_all(&to);
+    calls[2] = share_once(to[2], "lno1changed0");
+    let moves = overtake(&w, &shop, &to[3]).await;
+    moves();
+    let mut call = ListsCall::new(calls);
+    assert!(shop.lists_turn(&mut call).await.unwrap().is_empty());
+    for gone in 0..2 {
+        let decided = call.decided();
+        assert!(refused(&decided[2 - gone]), "{decided:?}");
+        assert_eq!(decided.iter().flatten().count(), 1);
+        if gone == 0 {
+            messages(shop.lists_turn(&mut call).await.unwrap());
+        }
+    }
+    drop_turn(&mut shop, &through, &mut call).await;
+    let decided = call.decided();
+    assert!(refused(&decided[1]), "{decided:?}");
+    assert_eq!(decided.iter().flatten().count(), 1);
 }
 
 /// While a write of an earlier call still gets no answer, a call for many tries that once more,

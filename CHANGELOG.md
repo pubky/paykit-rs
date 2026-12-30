@@ -18,6 +18,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   the same for each call, however many lists there are.
 - The `receive` after a call for many lists stores in one commit which of them arrived, and
   a call that waits goes before the rest of that look.
+- `queueLists` keeps the answer of each list decided before the wallet closed or the call was cut
+  off, whether that list was queued or refused. Only the others have the error `Closed`.
 
 ## [0.2.0-rc17] - 2026-12-30
 
