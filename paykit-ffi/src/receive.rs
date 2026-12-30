@@ -249,7 +249,7 @@ impl NativeWallet {
     /// Recover the outstanding duties after reopening or a failed receive: Paykit's, and for a
     /// wallet that runs `swap`, that protocol's too.
     pub async fn unacknowledged_events(&self) -> Result<Vec<WalletEvent>, WalletError> {
-        self.read_wallet(move |app| {
+        self.tidy_wallet(move |app| {
             Box::pin(async move {
                 // A wallet that runs `swap` lists that protocol's duties too: these bindings
                 // acknowledge them with Paykit's (`acknowledge_events`).
@@ -272,7 +272,7 @@ impl NativeWallet {
     /// first, since once its duty is acknowledged the message is never counted.
     pub async fn acknowledge_events(&self, through: Vec<u8>) -> Result<(), WalletError> {
         let id = EventId::from_bytes(&through).map_err(|_| WalletError::invalid("event id"))?;
-        self.read_wallet(move |app| {
+        self.tidy_wallet(move |app| {
             Box::pin(async move {
                 let client = app.app_mut();
                 // Paykit and `swap` are every protocol the app runs: one commit acknowledges

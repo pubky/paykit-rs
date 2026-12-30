@@ -317,7 +317,7 @@ impl NativeWallet {
     /// the background or shuts the wallet down. The sends go on for a host that stops waiting.
     pub async fn flush(&self) -> Result<(), WalletError> {
         let senders = self.senders.clone();
-        let turn = self.with_wallet(move |app| {
+        let turn = self.with_wallet_behind_sends(move |app| {
             Box::pin(async move {
                 // Without `swap` the flush is all; a client that sends nothing says why.
                 let swap = crate::swap_requests::ready_outbox(app).await?;
@@ -372,10 +372,11 @@ impl NativeWallet {
         &self,
         msg_id: String,
     ) -> Result<Option<MessageDelivery>, WalletError> {
-        let (senders, message) = (self.senders.clone(), msg_id.clone());
-        let tried =
-            self.read_wallet(move |_| Box::pin(async move { Ok(senders.tried([message].into())) }));
-        self.senders.wait_for(tried.await?).await?;
-        self.message_delivery(msg_id).await
+        let senders = self.senders.clone();
+        let told = self
+            .read_wallet(move |app| Box::pin(async move { Ok(senders.awaited(app, msg_id).await) }))
+            .await?;
+        self.until_closed(async { told.await.map_err(|_| WalletError::Closed)? })
+            .await
     }
 }

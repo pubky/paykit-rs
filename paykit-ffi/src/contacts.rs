@@ -1,6 +1,7 @@
 //! Contact management: allow lists, kept contacts, reply grants, and blocking
 //! (Dispatch spec 7; Paykit spec 8.1).
 
+use crate::wallet::{Command, Job};
 use crate::{fixed, NativeWallet, WalletError};
 use paykit_sdk::PeersCall;
 use pubky_dispatch_client::client::answers::{
@@ -79,6 +80,7 @@ impl NativeWallet {
         &self,
         peers: Vec<Vec<u8>>,
         call: fn(&[[u8; 32]]) -> PeersCall,
+        command: fn(Job) -> Command,
     ) -> Result<Vec<PeerAnswer>, WalletError> {
         let identity = |peer: &Vec<u8>| <[u8; 32]>::try_from(peer.as_slice()).ok();
         let valid: Vec<_> = peers.iter().filter_map(identity).collect();
@@ -91,6 +93,7 @@ impl NativeWallet {
                 PeersCall::is_done,
                 none_decided,
                 |app, call| Box::pin(app.peers_turn(call)),
+                command,
             )
             .await
             .map_err(WalletError::before_the_call_wrote)?;
@@ -283,7 +286,7 @@ impl NativeWallet {
         counterparty: Vec<u8>,
     ) -> Result<bool, WalletError> {
         let identity = fixed(counterparty, "counterparty identity")?;
-        self.read_wallet(move |app| {
+        self.tidy_wallet(move |app| {
             Box::pin(async move { Ok(app.has_unjudged_message_from(&identity).await?) })
         })
         .await
@@ -321,8 +324,10 @@ impl NativeWallet {
     /// [`NativeWallet::keep_peers`] once.
     pub async fn keep_peer(&self, peer: Vec<u8>) -> Result<(), WalletError> {
         let identity = fixed(peer, "peer identity")?;
-        self.with_wallet(move |app| Box::pin(async move { Ok(app.keep_peer(&identity).await?) }))
-            .await
+        self.with_wallet_behind_sends(move |app| {
+            Box::pin(async move { Ok(app.keep_peer(&identity).await?) })
+        })
+        .await
     }
 
     /// Add each of `peers` as a contact, as [`NativeWallet::keep_peer`] adds one: call it once
@@ -344,7 +349,8 @@ impl NativeWallet {
     /// what the turn under way doesn't hold. A cancelled Swift task doesn't stop the call: the rest
     /// goes on, until the wallet is closed.
     pub async fn keep_peers(&self, peers: Vec<Vec<u8>>) -> Result<Vec<PeerAnswer>, WalletError> {
-        self.for_peers(peers, PeersCall::keep).await
+        self.for_peers(peers, PeersCall::keep, Command::CanWait)
+            .await
     }
 
     /// Remove each of `peers` for the user: its `kept` reason and its `reply` grant, as
@@ -359,7 +365,7 @@ impl NativeWallet {
     /// error other than `OutcomeUnknown`, and the host makes it again. Four or fewer are removed
     /// without that read, and a removal that got no answer can go later by itself.
     pub async fn remove_peers(&self, peers: Vec<Vec<u8>>) -> Result<Vec<PeerAnswer>, WalletError> {
-        self.for_peers(peers, PeersCall::remove).await
+        self.for_peers(peers, PeersCall::remove, Command::Run).await
     }
 
     /// Remove the explicit `kept` admission reason for `peer` (`allow.delete` with reason
