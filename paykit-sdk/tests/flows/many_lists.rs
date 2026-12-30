@@ -628,6 +628,22 @@ async fn test_many_lists_behind_an_unanswered_batch_go_by_no_listing_past_its_ti
     }
 }
 
+/// The listing's ten minutes end while the store looks up the second of four counters. That one is
+/// read now too, as the later ones are.
+#[tokio::test]
+async fn test_many_lists_read_a_counter_whose_lookup_outlasts_the_listing() {
+    let w = World::new();
+    let aging = AgingStore::at_second_read(&w, b"p/paykit/lhi/");
+    let mut shop = contacts_shop(&w, Arc::clone(&aging) as Arc<dyn StateStore>).await;
+    let to = share_with_contacts(&w, &mut shop, 4).await;
+    aging.armed.store(true, Ordering::SeqCst);
+    let from = w.router.log().len();
+    messages(queue(&mut shop, &to, withdraw_all(&to)).await);
+    assert!(!aging.armed.load(Ordering::SeqCst));
+    assert_eq!(asked(&w, from, "records?collection"), 0);
+    assert_eq!(counters_read(&w, from), 3);
+}
+
 /// A restored shop shares its lists again in two calls, and the second goes by the listing the first
 /// made nine minutes before. The backup misses what went again until then, so none goes again within
 /// an hour of the end of that listing's ten minutes, by when the second call was made (Paykit spec

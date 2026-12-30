@@ -2646,10 +2646,11 @@ impl Paykit {
         let target = target(&self.app_id(), recipient, generation);
         let key = self.app.record_key(&target)?;
         let first = previous.is_none_or(|issue| issue.generation < generation);
-        let now = self.now();
-        if let Some(listed) = run.listed.filter(|listed| listed.serves(generation, now)) {
-            let first = first && !listed.earlier;
-            if let Some((counter, unknown)) = self.listed_base(&key, first).await? {
+        if let Some(listed) = run.listed {
+            let base = self.listed_base(&key, first && !listed.earlier).await?;
+            // The listing's time can end while the store is read, so it is looked at after that.
+            let served = base.filter(|_| listed.serves(generation, self.now()));
+            if let Some((counter, unknown)) = served {
                 return Ok(Some((counter, unknown, Vec::new(), Some(listed))));
             }
         }
