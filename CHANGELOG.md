@@ -7,6 +7,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+### Payments
+
+- A request its payee cancelled while a payment of it was still open shows
+  `RequestStatus::Cancelled` as soon as the wallet has read the cancellation. It could
+  show `BeingPaidHere` until the cancellation was in the request's record.
+
 ### Messages
 
 - Only a Payment Request, an Allowance proposal, a cancellation and the end of an
