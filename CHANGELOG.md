@@ -20,6 +20,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - In Rust, `Paykit::peers_turn` no longer answers in the order of the contacts given: match
   each answer by its `peer`. The bindings answer in that order as before.
 
+## [0.2.0-rc18] - 2026-12-30
+
+Eighteenth published build of Paykit v0.2, for integration work. It is not the launch build.
+
 ### Payments
 
 - A request its payee cancelled while a payment of it was still open shows

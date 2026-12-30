@@ -2529,18 +2529,22 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * Register this device for pushes at the app's current service: the service mints a
      * push key, `relay` binds `device_token` to it, and the service keeps the relay's handle
      * for `relay_url` (Dispatch spec 9 steps 1 to 3). Registering again at the same relay URL
-     * keeps the push key; another relay URL replaces the registration. Each step is saved as
-     * it completes, so after a failure the same call, or `reregister_push`, resumes it. The
-     * next receive reports `PushRegistered`.
+     * keeps the push key; another relay URL replaces the registration. The next receive reports
+     * `PushRegistered`.
+     *
+     * Each step is saved as it completes. If a push call was interrupted or the relay failed, and
+     * the user still wants alerts, call `register_push` with the current device token. It
+     * finishes a registration and a rotation alike. If the user turned alerts off, call
+     * `unregister_push` until it succeeds, whichever call was interrupted.
      *
      * The relay is asked only after the service has started the registration, so after a
      * `push_relay_refused` the previous registration may no longer be active and the saved
-     * setting holds the refused inputs: call this again with correct ones (`reregister_push`
-     * would repeat the refused ones). The wallet's transport refuses a relay host with an
+     * setting holds the refused inputs: if the user still wants alerts, call this again with
+     * correct ones (`reregister_push` would repeat the refused ones). The wallet's transport refuses a relay host with an
      * address that isn't public, which can depend on the current network, such as a captive
-     * portal or filtering DNS: the same inputs (`reregister_push`) may pass on another
-     * network. After `push_relay_quota_exceeded`, call `rotate_push_key`: registering again
-     * at the same relay URL keeps the push key.
+     * portal or filtering DNS: the same inputs may pass on another network. After
+     * `push_relay_quota_exceeded`, call `rotate_push_key`: registering again at the same relay
+     * URL keeps the push key.
      *
      * When a first read is owed, after a restore or with feed continuity unverified, the
      * call makes it before it writes, as Paykit's own outgoing calls do, and the next
@@ -2550,8 +2554,18 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      *
      * The push calls are also refused with `client_not_now` when the registration at the
      * service kept changing through each of its four starts, such as when another device
-     * of the same App ID registers or a rotation runs at the same time. The same push call
-     * made again may pass.
+     * of the same App ID registers or a rotation runs at the same time. Go on later, as after
+     * an interrupted call.
+     *
+     * The wallet's other calls go on while the call waits for the relay, and between its steps
+     * at the service. `unregister_push`, or a registration made in that time, stands: this call
+     * then changes nothing any more. It is refused with `client_not_now`, unless the other one
+     * registered the same relay URL and device token already, for the same platform and APNs
+     * gateway, or fails as the relay does. A removal, or a registration for another platform or
+     * APNs gateway, stands also when it fails itself: make that one again. Don't make this call
+     * again by itself: the user may have turned pushes off. It ends with `Closed` when the wallet
+     * does, and once its wait is dropped, after the step under way: a cancelled Kotlin coroutine
+     * drops it, a cancelled Swift task doesn't.
      *
      * The relay's requests go through this wallet's own transport. Fails, before any call
      * and with the registration in place left as it is, with `InvalidInput` naming
@@ -2690,11 +2704,13 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     
     /**
      * Register again with the relay URL and device token the app keeps, when its
-     * registration isn't set at its current service: after a provider change, or a
-     * registration a failure left half done. The registration as it stands when it is set
-     * already; `None` when the app keeps no push setting. When a first read is owed, the
-     * call makes it first, as `register_push` does. Refused as `client_not_now`
-     * when the registration kept changing, as for `register_push`. Fails with
+     * registration isn't set at its current service, such as after a provider change. The
+     * registration as it stands when it is set already; `None` when the app keeps no push
+     * setting. For a new device token, if the user still wants alerts, call `register_push`,
+     * whose text also says how to go on after an interrupted push call: the setting kept here
+     * may be an earlier one. When a first read is owed, the call makes it first, as
+     * `register_push` does. Refused as `client_not_now` when the registration kept changing, or
+     * another push call came ahead of it, as for `register_push`. Fails with
      * `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
      * valid one, as for `register_push`. The saved relay URL and device token it repeats
      * aren't checked here, since the Dispatch client keeps them to itself: a relay origin on
@@ -2750,20 +2766,21 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     
     /**
      * Rotate the push key: the service mints a new one in place of the current, and the
-     * device registers with the relay again under it (Dispatch spec 9 step 1). Refused as
+     * device registers with the relay again under it (Dispatch spec 9 step 1). Each call
+     * replaces the key, so don't repeat an interrupted one: `register_push` says how to go on.
+     * One that had changed nothing yet leaves the key as it was. Refused as
      * `push_not_registered`, with nothing sent, when the app keeps no push key at the current
-     * service: call `register_push`, which also finishes a registration interrupted before it
-     * got one. One interrupted later, such as by `push_relay_quota_exceeded`, is rotated.
-     * Refused as `client_not_now` when the registration kept changing, as for
-     * `register_push`. After a
-     * `push_relay_refused` the old push key may no longer be active and the saved setting holds
-     * the refused inputs: call `register_push` again with correct ones. When a first read is
-     * owed, the call makes it first, as `register_push` does. Fails with `InvalidInput` (`push
-     * relay origin`), before any call, for an origin that isn't a valid one, as for
-     * `register_push`, and, with the registration left as it is, for an origin on another host
-     * than the relay URL of a registration that is set. One that isn't set yet, after an
-     * interrupted registration, isn't checked: the Dispatch client keeps its relay URL to
-     * itself until then.
+     * service: if the user still wants alerts, call `register_push`, which also finishes a
+     * registration interrupted before it got one. One that ended later, such as with `push_relay_quota_exceeded`, is rotated.
+     * Refused as `client_not_now` when the registration kept changing, or another push call
+     * came ahead of it, as for `register_push`. After a `push_relay_refused` the old push key
+     * may no longer be active and the saved setting holds the refused inputs: if the user still
+     * wants alerts, call `register_push` with correct ones. When a first read is owed, the call makes it
+     * first, as `register_push` does. Fails with `InvalidInput` (`push relay origin`), before
+     * any call, for an origin that isn't a valid one, as for `register_push`, and, with the
+     * registration left as it is, for an origin on another host than the relay URL of a
+     * registration that is set. One that isn't set yet, after an interrupted registration,
+     * isn't checked: the Dispatch client keeps its relay URL to itself until then.
      */
     func rotatePushKey(relay: WalletPushRelay) async throws  -> WalletPushRegistration
     
@@ -3250,6 +3267,11 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * `reregister_push` then answers `None`. When a first read is owed, the call makes it
      * first, as `register_push` does. Refused as `paused` when another copy of the app took
      * over: the registration is that copy's, and stays (Dispatch spec 3.6, 9).
+     *
+     * It doesn't wait for the relay's answer to a registration under way, which then changes
+     * nothing any more. It goes on when the host stops waiting, and ends with `Closed` when the
+     * wallet does: call it again after the next start then. Of two push calls the later one
+     * stands, also when it is made before the earlier one answers.
      */
     func unregisterPush() async throws 
     
@@ -5470,18 +5492,22 @@ open func recurringRequests()async throws  -> RecurringRequestList  {
      * Register this device for pushes at the app's current service: the service mints a
      * push key, `relay` binds `device_token` to it, and the service keeps the relay's handle
      * for `relay_url` (Dispatch spec 9 steps 1 to 3). Registering again at the same relay URL
-     * keeps the push key; another relay URL replaces the registration. Each step is saved as
-     * it completes, so after a failure the same call, or `reregister_push`, resumes it. The
-     * next receive reports `PushRegistered`.
+     * keeps the push key; another relay URL replaces the registration. The next receive reports
+     * `PushRegistered`.
+     *
+     * Each step is saved as it completes. If a push call was interrupted or the relay failed, and
+     * the user still wants alerts, call `register_push` with the current device token. It
+     * finishes a registration and a rotation alike. If the user turned alerts off, call
+     * `unregister_push` until it succeeds, whichever call was interrupted.
      *
      * The relay is asked only after the service has started the registration, so after a
      * `push_relay_refused` the previous registration may no longer be active and the saved
-     * setting holds the refused inputs: call this again with correct ones (`reregister_push`
-     * would repeat the refused ones). The wallet's transport refuses a relay host with an
+     * setting holds the refused inputs: if the user still wants alerts, call this again with
+     * correct ones (`reregister_push` would repeat the refused ones). The wallet's transport refuses a relay host with an
      * address that isn't public, which can depend on the current network, such as a captive
-     * portal or filtering DNS: the same inputs (`reregister_push`) may pass on another
-     * network. After `push_relay_quota_exceeded`, call `rotate_push_key`: registering again
-     * at the same relay URL keeps the push key.
+     * portal or filtering DNS: the same inputs may pass on another network. After
+     * `push_relay_quota_exceeded`, call `rotate_push_key`: registering again at the same relay
+     * URL keeps the push key.
      *
      * When a first read is owed, after a restore or with feed continuity unverified, the
      * call makes it before it writes, as Paykit's own outgoing calls do, and the next
@@ -5491,8 +5517,18 @@ open func recurringRequests()async throws  -> RecurringRequestList  {
      *
      * The push calls are also refused with `client_not_now` when the registration at the
      * service kept changing through each of its four starts, such as when another device
-     * of the same App ID registers or a rotation runs at the same time. The same push call
-     * made again may pass.
+     * of the same App ID registers or a rotation runs at the same time. Go on later, as after
+     * an interrupted call.
+     *
+     * The wallet's other calls go on while the call waits for the relay, and between its steps
+     * at the service. `unregister_push`, or a registration made in that time, stands: this call
+     * then changes nothing any more. It is refused with `client_not_now`, unless the other one
+     * registered the same relay URL and device token already, for the same platform and APNs
+     * gateway, or fails as the relay does. A removal, or a registration for another platform or
+     * APNs gateway, stands also when it fails itself: make that one again. Don't make this call
+     * again by itself: the user may have turned pushes off. It ends with `Closed` when the wallet
+     * does, and once its wait is dropped, after the step under way: a cancelled Kotlin coroutine
+     * drops it, a cancelled Swift task doesn't.
      *
      * The relay's requests go through this wallet's own transport. Fails, before any call
      * and with the registration in place left as it is, with `InvalidInput` naming
@@ -5826,11 +5862,13 @@ open func requests()async throws  -> OneTimeRequestList  {
     
     /**
      * Register again with the relay URL and device token the app keeps, when its
-     * registration isn't set at its current service: after a provider change, or a
-     * registration a failure left half done. The registration as it stands when it is set
-     * already; `None` when the app keeps no push setting. When a first read is owed, the
-     * call makes it first, as `register_push` does. Refused as `client_not_now`
-     * when the registration kept changing, as for `register_push`. Fails with
+     * registration isn't set at its current service, such as after a provider change. The
+     * registration as it stands when it is set already; `None` when the app keeps no push
+     * setting. For a new device token, if the user still wants alerts, call `register_push`,
+     * whose text also says how to go on after an interrupted push call: the setting kept here
+     * may be an earlier one. When a first read is owed, the call makes it first, as
+     * `register_push` does. Refused as `client_not_now` when the registration kept changing, or
+     * another push call came ahead of it, as for `register_push`. Fails with
      * `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
      * valid one, as for `register_push`. The saved relay URL and device token it repeats
      * aren't checked here, since the Dispatch client keeps them to itself: a relay origin on
@@ -5976,20 +6014,21 @@ open func retainedPayeeReceipts()async throws  -> [RetainedReceipt]  {
     
     /**
      * Rotate the push key: the service mints a new one in place of the current, and the
-     * device registers with the relay again under it (Dispatch spec 9 step 1). Refused as
+     * device registers with the relay again under it (Dispatch spec 9 step 1). Each call
+     * replaces the key, so don't repeat an interrupted one: `register_push` says how to go on.
+     * One that had changed nothing yet leaves the key as it was. Refused as
      * `push_not_registered`, with nothing sent, when the app keeps no push key at the current
-     * service: call `register_push`, which also finishes a registration interrupted before it
-     * got one. One interrupted later, such as by `push_relay_quota_exceeded`, is rotated.
-     * Refused as `client_not_now` when the registration kept changing, as for
-     * `register_push`. After a
-     * `push_relay_refused` the old push key may no longer be active and the saved setting holds
-     * the refused inputs: call `register_push` again with correct ones. When a first read is
-     * owed, the call makes it first, as `register_push` does. Fails with `InvalidInput` (`push
-     * relay origin`), before any call, for an origin that isn't a valid one, as for
-     * `register_push`, and, with the registration left as it is, for an origin on another host
-     * than the relay URL of a registration that is set. One that isn't set yet, after an
-     * interrupted registration, isn't checked: the Dispatch client keeps its relay URL to
-     * itself until then.
+     * service: if the user still wants alerts, call `register_push`, which also finishes a
+     * registration interrupted before it got one. One that ended later, such as with `push_relay_quota_exceeded`, is rotated.
+     * Refused as `client_not_now` when the registration kept changing, or another push call
+     * came ahead of it, as for `register_push`. After a `push_relay_refused` the old push key
+     * may no longer be active and the saved setting holds the refused inputs: if the user still
+     * wants alerts, call `register_push` with correct ones. When a first read is owed, the call makes it
+     * first, as `register_push` does. Fails with `InvalidInput` (`push relay origin`), before
+     * any call, for an origin that isn't a valid one, as for `register_push`, and, with the
+     * registration left as it is, for an origin on another host than the relay URL of a
+     * registration that is set. One that isn't set yet, after an interrupted registration,
+     * isn't checked: the Dispatch client keeps its relay URL to itself until then.
      */
 open func rotatePushKey(relay: WalletPushRelay)async throws  -> WalletPushRegistration  {
     return
@@ -6919,6 +6958,11 @@ open func unblock(peer: Data)async throws   {
      * `reregister_push` then answers `None`. When a first read is owed, the call makes it
      * first, as `register_push` does. Refused as `paused` when another copy of the app took
      * over: the registration is that copy's, and stays (Dispatch spec 3.6, 9).
+     *
+     * It doesn't wait for the relay's answer to a registration under way, which then changes
+     * nothing any more. It goes on when the host stops waiting, and ends with `Closed` when the
+     * wallet does: call it again after the next start then. Of two push calls the later one
+     * stands, also when it is made before the earlier one answers.
      */
 open func unregisterPush()async throws   {
     return
@@ -43852,7 +43896,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_recurring_requests() != 31272) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_register_push() != 43185) {
+    if (uniffi_paykit_checksum_method_nativewallet_register_push() != 36749) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_reject_allowance() != 31707) {
@@ -43891,7 +43935,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_requests() != 9016) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_reregister_push() != 58100) {
+    if (uniffi_paykit_checksum_method_nativewallet_reregister_push() != 19416) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_resolve_confirmed_attempt() != 63525) {
@@ -43909,7 +43953,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_retained_payee_receipts() != 8766) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_rotate_push_key() != 36188) {
+    if (uniffi_paykit_checksum_method_nativewallet_rotate_push_key() != 46351) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_send_extension() != 46057) {
@@ -44002,7 +44046,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_unblock() != 54766) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_unregister_push() != 26265) {
+    if (uniffi_paykit_checksum_method_nativewallet_unregister_push() != 63961) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_update_history() != 54954) {
