@@ -7,6 +7,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+### Wallet bindings
+
+- A call made at the very moment the wallet closes always answers `Closed`. In rare
+  cases it never returned.
+
 ## [0.2.0-rc17] - 2026-12-30
 
 Seventeenth published build of Paykit v0.2, for integration work. It is not the launch build.
