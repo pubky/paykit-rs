@@ -1241,8 +1241,8 @@ async fn serve(
     loop {
         // What a settle left to send: a call's own sends have started.
         senders.start(&mut app).await;
-        // Those that wait now, whatever comes meanwhile. A contact has one at most, so the next
-        // call waits for a short turn of each contact somebody waits for, and no longer.
+        // Those that wait now, whatever comes meanwhile. A contact as a rule has one at most, so
+        // the next call waits for a short turn of each contact somebody waits for, and no longer.
         let mut waiting = turns.count();
         while let Some(turn) = turns.next_short(&mut waiting) {
             turn.run(&mut app).await;

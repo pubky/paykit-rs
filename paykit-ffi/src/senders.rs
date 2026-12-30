@@ -60,8 +60,9 @@ impl Turn {
     }
 }
 
-/// The turns that wait for the wallet's worker, in the order they came. A contact has one of its
-/// sends at most, so the messages to one contact keep their order whichever goes first.
+/// The turns that wait for the wallet's worker, in the order they came. The messages to one contact
+/// keep their order whichever goes first: a contact has one turn of its sends at most, or two once a
+/// request outlived its time limit, as when the device slept, and then only one of them goes on.
 pub(crate) struct Turns {
     queue: mpsc::UnboundedReceiver<Turn>,
     waiting: VecDeque<Turn>,

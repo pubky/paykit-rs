@@ -269,7 +269,8 @@ async fn requests_go_without_their_caller(world: &World) -> TestResult {
     let panicked = soon(ask(&wallet, peer, "second")).await??.msg_id;
     let told = soon(wallet.message_delivery_after_try(panicked.clone())).await?;
     assert_eq!(told, Some(QUEUED));
-    homes.asked(2).await;
+    // It was begun, and again if the wallet took a call after the panic and before the try's end.
+    assert!(homes.asked.lock().unwrap().len() > 1);
     homes.panics.store(false, Ordering::SeqCst);
     homes.gate.close();
     let sent = soon(ask(&wallet, peer, "third")).await??;
