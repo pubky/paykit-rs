@@ -313,11 +313,11 @@ impl NativeWallet {
     /// Register again with the relay URL and device token the app keeps, when its
     /// registration isn't set at its current service, such as after a provider change. The
     /// registration as it stands when it is set already; `None` when the app keeps no push
-    /// setting. For a new device token call `register_push`, whose text also says how to go on
-    /// after an interrupted push call: the setting kept here may be an earlier one. When a first
-    /// read is owed, the call makes it first, as `register_push` does. Refused as
-    /// `client_not_now` when the registration kept changing, or another push call came ahead of
-    /// it, as for `register_push`. Fails with
+    /// setting. For a new device token, if the user still wants alerts, call `register_push`,
+    /// whose text also says how to go on after an interrupted push call: the setting kept here
+    /// may be an earlier one. When a first read is owed, the call makes it first, as
+    /// `register_push` does. Refused as `client_not_now` when the registration kept changing, or
+    /// another push call came ahead of it, as for `register_push`. Fails with
     /// `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
     /// valid one, as for `register_push`. The saved relay URL and device token it repeats
     /// aren't checked here, since the Dispatch client keeps them to itself: a relay origin on
