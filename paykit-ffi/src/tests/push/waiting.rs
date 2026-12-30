@@ -302,6 +302,72 @@ fn test_push_removed_while_a_registration_waits_stays_removed_on_postgresql() {
     }
 }
 
+/// A push call made while a registration waits for the relay.
+#[derive(Clone, Copy, PartialEq)]
+enum Later {
+    Removal,
+    OtherGateway,
+    /// Then one for the first gateway again, which doesn't reach the service.
+    OtherGatewayAndBack,
+}
+
+/// A removal, or a registration for another APNs gateway, stands from its beginning: a registration
+/// that waits for the relay meanwhile sets no handle, also when the service's answer to the later
+/// call is lost.
+async fn later_call_loses_its_answer(world: &World, later: Later) -> TestResult {
+    let removes = later == Later::Removal;
+    let root = tempfile::tempdir()?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
+    let others = Others::new(world, &scripted);
+    let begin = |env| register_for(&wallet, PushPlatform::Apns { env }, "device-token");
+    let waiting = others.waiting(&wallet, Wait::Relay, |_| begin(None)).await;
+    world.lose_answer("PUT", "/push");
+    let lost = if removes {
+        soon(wallet.clone().unregister_push()).await.err()
+    } else {
+        soon(begin(Some(ApnsEnv::Sandbox))).await?.err()
+    };
+    assert!(
+        matches!(lost, Some(WalletError::OutcomeUnknown { .. })),
+        "{lost:?}"
+    );
+    if later == Later::OtherGatewayAndBack {
+        world.unreachable("PUT", "/push");
+        assert!(soon(begin(None)).await?.is_err());
+    }
+    others.go_on();
+    refused(soon(waiting).await?, "retry_later", "client_not_now")?;
+    let before = scripted.handles_written();
+    assert!(before.iter().all(|handles| *handles == 0), "{before:?}");
+
+    // The host makes the later call again.
+    let handles = if removes {
+        soon(wallet.clone().unregister_push()).await?;
+        0
+    } else {
+        soon(begin(Some(ApnsEnv::Sandbox))).await??.handles
+    };
+    assert_eq!(handles, u64::from(!removes));
+    let written = scripted.handles_written();
+    assert!(written.len() > before.len());
+    assert_eq!(written.last(), Some(&usize::from(!removes)));
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_later_call_stands_though_its_answer_is_lost() {
+    for later in [
+        Later::Removal,
+        Later::OtherGateway,
+        Later::OtherGatewayAndBack,
+    ] {
+        run(Backend::Scripted, async move |world| {
+            later_call_loses_its_answer(world, later).await
+        });
+    }
+}
+
 /// Pushes the user turns off while a registration or a rotation waits stay off when the relay then
 /// fails, also once the host has removed them again, as after any call that was interrupted.
 async fn removed_before_the_relay_fails(world: &World, rotates: bool) -> TestResult {

@@ -87,10 +87,30 @@ struct CheckedRelay {
     platform: app::PushPlatform,
 }
 
-/// Held by the push call that makes turns: one at a time, except while the relay is asked. It
-/// holds the platform of the registration that was started last, which the push setting the
-/// Dispatch client keeps doesn't name.
-pub(crate) type PushTurns = Arc<Mutex<Option<app::PushPlatform>>>;
+/// Held by the push call that makes turns: one at a time, except while the relay is asked.
+pub(crate) type PushTurns = Arc<Mutex<PushIntent>>;
+
+/// What the push call that began last wants. The push setting the Dispatch client keeps doesn't
+/// name the platform, and changes only with an answer from the service.
+#[derive(Default)]
+pub(crate) struct PushIntent {
+    /// A registration for this platform, or none after a removal.
+    platform: Option<app::PushPlatform>,
+    /// How often that changed. A registration that waited for the relay sees by it that a later
+    /// call wanted something else, also when one after that wants the same as it again.
+    changes: u64,
+}
+
+impl PushIntent {
+    /// Note what a call that begins wants. Returns the changes until then, its own among them.
+    fn begin(&mut self, platform: Option<app::PushPlatform>) -> u64 {
+        if self.platform != platform {
+            self.platform = platform;
+            self.changes += 1;
+        }
+        self.changes
+    }
+}
 
 impl NativeWallet {
     /// The relay at `relay`'s origin, sending through this wallet's transport. Fails with
@@ -154,8 +174,9 @@ impl NativeWallet {
     /// One push call at a time makes turns, in the order the host made the calls, so that the
     /// service gets their requests in that order. The relay's request changes nothing at the
     /// service: another push call goes ahead of it, and what the wallet keeps afterwards decides
-    /// whether this one goes on ([`app::App::push_turn`]). It doesn't when a registration for
-    /// another platform or APNs gateway was started meanwhile: that one's handle has to stand.
+    /// whether this one goes on ([`app::App::push_turn`]). It doesn't once a removal began, or a
+    /// registration for another platform or APNs gateway, whatever becomes of that call: the
+    /// service may have done it although its answer was lost.
     async fn register_in_turns(
         self: Arc<Self>,
         CheckedRelay {
@@ -168,18 +189,16 @@ impl NativeWallet {
         runtime::run_while_waited(move || async move {
             let turns = async {
                 let mut turns = place.await;
+                let begun = turns.begin(Some(platform));
                 loop {
                     call = match self.push_turn(call, rotates_at.take()).await? {
-                        PushTurn::Next(call) => {
-                            *turns = Some(platform);
-                            call
-                        }
+                        PushTurn::Next(call) => call,
                         PushTurn::Relay(ask) => {
                             drop(turns);
                             let call = ask.ask(&relay).await?;
                             turns = self.push_turns.clone().lock_owned().await;
-                            if *turns != Some(platform) {
-                                let why = "a later push call is for another platform or gateway";
+                            if turns.changes != begun {
+                                let why = "a later push call wanted something else";
                                 return Err(app::AppError::Refused(app::Refusal::NotNow(
                                     why.into(),
                                 ))
@@ -307,10 +326,11 @@ impl NativeWallet {
     /// at the service. `unregister_push`, or a registration made in that time, stands: this call
     /// then changes nothing any more. It is refused with `client_not_now`, unless the other one
     /// registered the same relay URL and device token already, for the same platform and APNs
-    /// gateway, or fails as the relay does. Don't make it again by itself: the user may have
-    /// turned pushes off. It ends with `Closed` when the wallet does, and once its wait is
-    /// dropped, after the step under way: a cancelled Kotlin coroutine drops it, a cancelled Swift
-    /// task doesn't.
+    /// gateway, or fails as the relay does. A removal, or a registration for another platform or
+    /// APNs gateway, stands also when it fails itself: make that one again. Don't make this call
+    /// again by itself: the user may have turned pushes off. It ends with `Closed` when the wallet
+    /// does, and once its wait is dropped, after the step under way: a cancelled Kotlin coroutine
+    /// drops it, a cancelled Swift task doesn't.
     ///
     /// The relay's requests go through this wallet's own transport. Fails, before any call
     /// and with the registration in place left as it is, with `InvalidInput` naming
@@ -401,7 +421,8 @@ impl NativeWallet {
         // It goes on when the host stops waiting: nothing would finish it.
         runtime::run(move || async move {
             let turns = async {
-                let _turns = place.await;
+                let mut turns = place.await;
+                turns.begin(None);
                 let mut call = PushCall::unregister();
                 while let PushTurn::Next(next) = self.push_turn(call, None).await? {
                     call = next;
