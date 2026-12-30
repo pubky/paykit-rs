@@ -7,6 +7,13 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+### Contacts and lists
+
+- A call for many lists (`queueLists`, `Paykit::lists_turn`) stores the choices of a turn
+  in one commit. Sharing a list with 200 new contacts takes 102 commits instead of 277.
+  If that commit fails, each list the turn changed has the error, and none of them is
+  stored: call again.
+
 ## [0.2.0-rc17] - 2026-12-30
 
 Seventeenth published build of Paykit v0.2, for integration work. It is not the launch build.

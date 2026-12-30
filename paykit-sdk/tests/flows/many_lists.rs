@@ -21,11 +21,11 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::Fault;
-use pubky_dispatch_client::transport::Transport;
+use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
 use std::collections::BTreeSet;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// `count` counterparties that have published no `identity.json`.
@@ -169,7 +169,7 @@ async fn overtake(w: &World, shop: &Paykit, to: &[u8; 32]) -> impl FnOnce() + Se
 }
 
 /// Each of `payers` has one new version, above that of another copy for those `overtaken`.
-/// Its counter names the message that `answers` gives for it, which is queued.
+/// Its counter names the message that `answers` gives for it, which is queued or has arrived.
 async fn each_reserved_once(
     w: &World,
     shop: &Paykit,
@@ -184,7 +184,11 @@ async fn each_reserved_once(
         let above = if overtaken.contains(&place) { 3 } else { 2 };
         assert_eq!(counter(w, shop, to).await, above, "list {place}");
         assert_eq!(reserved(shop, to).await.msg_id, msg_id, "list {place}");
-        assert!(waiting.contains(&msg_id), "list {place}");
+        let arrived = matches!(
+            delivery(shop, &msg_id).await,
+            MessageDelivery::Accepted { .. }
+        );
+        assert!(arrived || waiting.contains(&msg_id), "list {place}");
     }
 }
 
@@ -360,13 +364,17 @@ async fn test_many_lists_one_refused_leaves_the_others() {
     ));
     assert_eq!(queued(&shop).await.len(), 4);
 
-    // An endpoint taken back earlier in the call can be offered again, as after a single call.
+    // An endpoint taken back earlier in the call can be offered again, as after a single call:
+    // whether or not the call has compared another list before.
     let to = [payers[6], payers[0], payers[5]];
-    let calls = vec![
-        share(to[0], "lno1other"),
-        ListCall::Withdraw { recipient: to[1] },
-        share_once(to[2], "lno1offer0"),
-    ];
+    let mut calls = vec![share(to[0], "lno1other")];
+    calls.extend(withdraw_all(&to[1..2]));
+    calls.push(share_once(to[2], "lno1offer0"));
+    let refused = errors(queue(&mut shop, &to, calls).await);
+    assert!(refused.is_empty(), "{refused:?}");
+    let to = [payers[5], payers[0]];
+    let mut calls = withdraw_all(&to[..1]);
+    calls.push(share_once(to[1], "lno1offer0"));
     let refused = errors(queue(&mut shop, &to, calls).await);
     assert!(refused.is_empty(), "{refused:?}");
 }
@@ -494,29 +502,45 @@ async fn test_many_lists_in_a_kept_batch_refused_later_all_go_anew() {
     }
 }
 
-/// Queue another list for each of eight counterparties with the shop's store stopping at
-/// `fault`, go on from what was committed, and make the same calls again. Returns whether the
-/// fault was hit.
+/// A shop with a list for each of seven counterparties, still queued, and one that reached alice,
+/// loaded again on a store that has `fault`. With it the eight, alice last, and the calls that
+/// change the seven lists and take back hers.
+async fn shop_to_fail(
+    w: &World,
+    base: &Arc<dyn StateStore>,
+    fault: StoreFault,
+) -> (Paykit, Arc<FaultStore>, Vec<[u8; 32]>, Vec<ListCall>) {
+    let mut shop = shop_with_alice(w, Arc::clone(base)).await;
+    let mut to = payers(w, 7);
+    messages(queue(&mut shop, &to, share_all(&to)).await);
+    let mut calls = change_all(&to);
+    calls.extend(withdraw_all(&[w.alice_id()]));
+    to.push(w.alice_id());
+    let id = shop.app_id();
+    drop(shop);
+    let faulty = Arc::new(FaultStore::new(Arc::clone(base), fault));
+    let fails = Arc::clone(&faulty) as Arc<dyn StateStore>;
+    let shop = load(w, &w.bob, fails, id).await;
+    (shop, faulty, to, calls)
+}
+
+/// Change seven lists and take back one that arrived with the shop's store stopping at `fault`,
+/// go on from what was committed, and make the same calls again. Returns whether the fault was
+/// hit.
 async fn stop_and_queue_again(fault: StoreFault) -> bool {
     let w = World::new();
     let base = store();
-    let mut shop = contacts_shop(&w, Arc::clone(&base)).await;
-    let payers = payers(&w, 8);
-    messages(queue(&mut shop, &payers, share_all(&payers)).await);
-    let id = shop.app_id();
-    drop(shop);
-    let faulty = Arc::new(FaultStore::new(Arc::clone(&base), fault));
-    let stops = Arc::clone(&faulty) as Arc<dyn StateStore>;
-    let mut stopping = load(&w, &w.bob, stops, id).await;
-    let mut call = ListsCall::new(change_all(&payers));
+    let (mut stopping, faulty, to, calls) = shop_to_fail(&w, &base, fault).await;
+    let id = stopping.app_id();
+    let mut call = ListsCall::new(calls.clone());
     let _ = stopping.lists_turn(&mut call).await;
     let hit = faulty.stopped();
     drop(stopping);
 
     let mut shop = load(&w, &w.bob, base, id).await;
     shop.send_kept().await.unwrap();
-    let answers = queue(&mut shop, &payers, change_all(&payers)).await;
-    each_reserved_once(&w, &shop, &payers, None, answers).await;
+    let answers = queue(&mut shop, &to, calls).await;
+    each_reserved_once(&w, &shop, &to, None, answers).await;
     hit
 }
 
@@ -526,9 +550,109 @@ async fn stop_and_queue_again(fault: StoreFault) -> bool {
 async fn test_many_lists_reserve_each_once_after_a_crash_at_every_commit() {
     let points = every_commit(stop_and_queue_again).await;
     assert!(
-        points > 10,
-        "eight choices, the batch and its answer: {points}"
+        points > 6,
+        "the choices, what arrived, the batch, its answer and the withdrawal: {points}"
     );
+}
+
+/// A commit of a call for eight lists fails, each in turn, and the store then works again. The
+/// choices are stored together, so none is without the others, and nothing is sent for them. Only
+/// what is about the withdrawal alone fails alone. The same calls then make one version of each.
+#[tokio::test]
+async fn test_many_lists_failed_commit_fails_those_it_was_for() {
+    let mut failed = Vec::new();
+    for n in 1.. {
+        let w = World::new();
+        let base = store();
+        let fault = StoreFault::FailBefore(n);
+        let (mut shop, faulty, to, calls) = shop_to_fail(&w, &base, fault).await;
+        let from = w.router.log().len();
+        let answers = queue(&mut shop, &to, calls.clone()).await;
+        if faulty.commits() < n {
+            assert!(errors(answers).is_empty());
+            break;
+        }
+        let places: Vec<_> = errors(answers).iter().map(|(place, _)| *place).collect();
+        failed.push((places, asked(&w, from, "/ops")));
+        shop.send_kept().await.unwrap();
+        let answers = queue(&mut shop, &to, calls).await;
+        each_reserved_once(&w, &shop, &to, None, answers).await;
+    }
+    let all: Vec<_> = (0..8).collect();
+    assert_eq!(failed[0], (all, 0), "{failed:?}");
+    assert!(failed.contains(&(vec![7], 1)), "{failed:?}");
+
+    // A list that is as it was has nothing to store, and is answered.
+    let w = World::new();
+    let (mut shop, faulty, to, mut calls) = shop_to_fail(&w, &store(), StoreFault::None).await;
+    calls[0] = share_all(&to).remove(0);
+    faulty.fail_put_once(b"p/paykit/lrec/");
+    let failed = errors(queue(&mut shop, &to, calls).await);
+    let places: Vec<_> = failed.iter().map(|(place, _)| *place).collect();
+    assert_eq!(places, (1..8).collect::<Vec<_>>());
+}
+
+/// The shop's Dispatch, whose answer to an operation batch never comes. The batch `arrives` all
+/// the same, or doesn't.
+struct NoAnswer {
+    inner: Arc<dyn Transport>,
+    arrives: bool,
+    armed: AtomicBool,
+}
+
+impl Transport for NoAnswer {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        let lost =
+            request.path_and_query.ends_with("/ops") && self.armed.swap(false, Ordering::SeqCst);
+        Box::pin(async move {
+            if lost && !self.arrives {
+                return std::future::pending().await;
+            }
+            let answer = self.inner.send(request).await;
+            if lost {
+                return std::future::pending().await;
+            }
+            answer
+        })
+    }
+}
+
+/// A call for eight lists is dropped while its batch is on its way, which reached the Dispatch or
+/// didn't. The app goes on, and the same calls make one version of each.
+#[tokio::test]
+async fn test_many_lists_dropped_with_the_batch_on_its_way_go_once() {
+    for arrives in [true, false] {
+        let w = World::new();
+        let base = store();
+        let (shop, _, to, calls) = shop_to_fail(&w, &base, StoreFault::None).await;
+        let id = shop.app_id();
+        drop(shop);
+        let through = Arc::new(NoAnswer {
+            inner: Arc::clone(&w.router) as Arc<dyn Transport>,
+            arrives,
+            armed: AtomicBool::new(true),
+        });
+        let transport = Arc::clone(&through) as Arc<dyn Transport>;
+        let mut shop = w.load_with_transport(&w.bob, base, id, transport).await;
+        let mut call = ListsCall::new(calls.clone());
+        let on_its_way = async {
+            while through.armed.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            made = shop.lists_turn(&mut call) => panic!("{made:?}"),
+            () = on_its_way => {}
+        }
+        shop.send_kept().await.unwrap();
+        let answers = queue(&mut shop, &to, calls).await;
+        each_reserved_once(&w, &shop, &to, None, answers).await;
+    }
 }
 
 /// While a write of an earlier call still gets no answer, a call for many tries that once more,
@@ -866,7 +990,7 @@ async fn test_many_lists_refuse_one_blocked_between_two_turns() {
 #[tokio::test]
 async fn test_many_lists_of_a_turn_share_one_look_at_the_deny_list() {
     let w = World::new();
-    let aging = AgingStore::new(&w, b"p/paykit/lrec/");
+    let aging = AgingStore::at_second_read(&w, b"p/paykit/lrec/");
     let mut shop = contacts_shop(&w, Arc::clone(&aging) as Arc<dyn StateStore>).await;
     shop.allow_list().await.unwrap();
     let mut call = ListsCall::new(share_all(&payers(&w, 24)));
@@ -1163,13 +1287,15 @@ async fn test_many_lists_go_on_once_the_kept_batch_went() {
 
 /// Eight lists are a turn, so whatever waits for the wallet goes after those under way. What it
 /// changes counts for the turns that follow: an endpoint for one payment that it offered isn't
-/// offered to anyone else.
+/// offered to anyone else, and one that it took back can be.
 #[tokio::test]
 async fn test_many_lists_let_other_calls_go_after_eight() {
     let w = World::new();
     let mut shop = contacts_shop(&w, store()).await;
     let to = payers(&w, 12);
-    let mut call = ListsCall::new(share_all(&to[..11]));
+    let mut calls = share_all(&to[..11]);
+    calls[10] = share_once(to[10], "lno1offer0");
+    let mut call = ListsCall::new(calls);
     let first = shop.lists_turn(&mut call).await.unwrap();
     let named: Vec<_> = first.iter().map(|answer| answer.recipient).collect();
     assert_eq!(named, to[..8]);
@@ -1180,6 +1306,7 @@ async fn test_many_lists_let_other_calls_go_after_eight() {
     }
     let between = shop.queue_list(share_once(to[11], "lno1offer9"));
     between.await.unwrap();
+    shop.withdraw_list_from(to[0]).await.unwrap();
     let refused = errors(shop.lists_turn(&mut call).await.unwrap());
     assert!(call.is_done());
     let [(1, error)] = &refused[..] else {

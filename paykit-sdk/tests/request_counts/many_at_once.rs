@@ -38,6 +38,7 @@ struct Cost {
     theirs: u64,
     rounds: u64,
     store_calls: u64,
+    commits: u64,
     /// How often the app looked through all entries of a kind, by their key family.
     scans: BTreeMap<String, u64>,
 }
@@ -55,6 +56,7 @@ fn cost(span: &ActionSpan, calls: &[Call]) -> TestResult<Cost> {
         theirs: 0,
         rounds: rounds(end.ms - span.start.ms),
         store_calls: 0,
+        commits: 0,
         scans: BTreeMap::new(),
     };
     for call in calls {
@@ -65,8 +67,12 @@ fn cost(span: &ActionSpan, calls: &[Call]) -> TestResult<Cost> {
             },
             CallKind::Store(store) => {
                 cost.store_calls += 1;
-                if store.method == StoreMethod::Scan {
-                    *cost.scans.entry(store.family.clone()).or_default() += 1;
+                match store.method {
+                    StoreMethod::Scan => {
+                        *cost.scans.entry(store.family.clone()).or_default() += 1;
+                    }
+                    StoreMethod::Commit | StoreMethod::CommitIf => cost.commits += 1,
+                    StoreMethod::Get | StoreMethod::Acquire => {}
                 }
             }
             _ => {}
@@ -226,6 +232,12 @@ async fn many_contacts(lab: &Lab) -> TestResult {
         for (cost, expected) in [(shared, lists + 1), (withdrawn, lists)] {
             assert_eq!(cost.own, expected, "{count} contacts");
         }
+        // A batch stores its choices, which of the lists it replaces arrived, itself, its answer
+        // and what follows in one commit each, however many lists it has.
+        let batches = contacts.div_ceil(ENTRIES);
+        assert_eq!(shared.commits, 4 * batches + counters, "{count} contacts");
+        let commits = 6 * batches + counters;
+        assert_eq!(withdrawn.commits, commits, "{count} contacts");
         for cost in [added, shared, withdrawn, removed] {
             // Every request waits for the one before it, and no contact's server is asked.
             assert_eq!((cost.rounds, cost.theirs), (cost.own, 0));
