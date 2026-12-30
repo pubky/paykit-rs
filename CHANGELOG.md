@@ -7,6 +7,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc17] - 2026-12-30
+
+Seventeenth published build of Paykit v0.2, for integration work. It is not the launch build.
+
 ### Contacts and lists
 
 - One call for many contacts, such as after an import or when a profile is deleted:
