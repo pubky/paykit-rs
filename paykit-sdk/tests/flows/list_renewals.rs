@@ -754,7 +754,7 @@ async fn test_list_renewals_that_fail_keep_no_other_list_from_its_turn() {
 }
 
 /// Read while a call waits all the time. Returns whether the report says `more`.
-async fn receive_while_called(app: &mut Paykit) -> bool {
+pub(crate) async fn receive_while_called(app: &mut Paykit) -> bool {
     let calls = WaitingCalls::default();
     let _call = calls.add();
     let read = Box::pin(app.receive_until_called(&calls)).await.unwrap();

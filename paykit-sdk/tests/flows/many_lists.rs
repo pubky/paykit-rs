@@ -7,11 +7,11 @@ use crate::common::{
 };
 use crate::crash::{every_commit, load};
 use crate::list_delivery::share;
-use crate::list_renewals::{break_counter, contact, follow, moved};
+use crate::list_renewals::{break_counter, contact, follow, moved, receive_while_called};
 use crate::many_contacts::send_kept;
 use crate::publishing::{
-    ask_shop, contacts_shop, give_up_withdrawal, lists_signed_to, offered, target, unknown_list,
-    unknown_shown, version,
+    ask_shop, contacts_shop, give_up_withdrawal, lists_signed_to, offered, published, request_list,
+    target, unknown_list, unknown_shown, version,
 };
 use crate::resume::SilentHomeserver;
 use crate::sends::{asked, nobody};
@@ -30,6 +30,8 @@ use pubky_dispatch_core::http::ErrorCode;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+
+const MINUTE_MS: u64 = HOUR_MS / 60;
 
 /// `count` counterparties that have published no `identity.json`.
 fn payers(w: &World, count: usize) -> Vec<[u8; 32]> {
@@ -110,6 +112,24 @@ async fn counter(w: &World, shop: &Paykit, to: &[u8; 32]) -> u64 {
     let stored = w.bob.dispatch().record(&at).unwrap();
     assert_eq!(held.version, stored.state.version);
     reserved(shop, to).await.counter
+}
+
+/// Share a list with each of `count` new contacts, who hold it.
+async fn share_with_contacts(w: &World, shop: &mut Paykit, count: usize) -> Vec<[u8; 32]> {
+    let mut to = Vec::new();
+    for n in 0..count {
+        to.push(contact(w, shop, &format!("contact{n}")).await);
+    }
+    messages(queue(shop, &to, share_all(&to)).await);
+    shop.flush().await.unwrap();
+    to
+}
+
+/// `msg_id`, still queued, never leaves the shop, which knows it.
+async fn undelivered(shop: &mut Paykit, msg_id: &str) {
+    let taken = shop.app_mut().withdraw_message("paykit", msg_id).await;
+    assert!(taken.unwrap());
+    shop.receive(None).await.unwrap();
 }
 
 /// How often a single counter was read since the log had `from` entries.
@@ -466,7 +486,6 @@ async fn test_many_lists_take_another_listing_once_theirs_has_served_its_time() 
 /// arrive goes again once an hour is over, not before (Paykit spec 8.4, "Withdrawing a list").
 #[tokio::test]
 async fn test_many_lists_withdrawn_after_a_pause_are_dated_by_when_they_are_made() {
-    const MINUTE_MS: u64 = HOUR_MS / 60;
     for (pause, listings) in [
         (9 * MINUTE_MS, 0),
         (LISTS_REFRESH_MS - 1, 0),
@@ -475,19 +494,12 @@ async fn test_many_lists_withdrawn_after_a_pause_are_dated_by_when_they_are_made
     ] {
         let w = World::new();
         let mut shop = contacts_shop(&w, store()).await;
-        let mut to = Vec::new();
-        for n in 0..4 {
-            to.push(contact(&w, &mut shop, &format!("contact{n}")).await);
-        }
-        messages(queue(&mut shop, &to, share_all(&to)).await);
-        shop.flush().await.unwrap();
-
+        let to = share_with_contacts(&w, &mut shop, 4).await;
         w.clock.advance_ms(pause);
         let from = w.router.log().len();
         let sent = messages(queue(&mut shop, &to, withdraw_all(&to)).await);
         let listed = asked(&w, from, "records?collection");
-        let undelivered = shop.app_mut().withdraw_message("paykit", &sent[0]);
-        assert!(undelivered.await.unwrap());
+        undelivered(&mut shop, &sent[0]).await;
         let mut newest = Vec::new();
         // The time the listing itself took counts too, so the hour is over a little later.
         for wait in [0, 51 * MINUTE_MS, 9 * MINUTE_MS - 1, MINUTE_MS, 0] {
@@ -497,6 +509,134 @@ async fn test_many_lists_withdrawn_after_a_pause_are_dated_by_when_they_are_made
         }
         assert_eq!(newest, [2, 2, 2, 3, 3], "after {pause} ms");
         assert_eq!(listed, listings, "after {pause} ms");
+    }
+}
+
+/// A withdrawal that doesn't arrive goes again hourly for a day from when it was made, also where
+/// that was nine minutes after the listing it went by (Paykit spec 8.4, "Withdrawing a list").
+#[tokio::test]
+async fn test_many_lists_withdrawn_go_again_hourly_for_a_day_from_when_they_were_made() {
+    let w = World::new();
+    let mut shop = contacts_shop(&w, store()).await;
+    let to = share_with_contacts(&w, &mut shop, 4).await;
+    w.clock.advance_ms(9 * MINUTE_MS);
+    messages(queue(&mut shop, &to, withdraw_all(&to)).await);
+    // The last wait ends in the withdrawal's first day, but a day after the listing.
+    for (wait, newest) in [(23 * HOUR_MS - 5 * MINUTE_MS, 3), (HOUR_MS, 4)] {
+        let msg_id = reserved(&shop, &to[0]).await.msg_id;
+        undelivered(&mut shop, &msg_id).await;
+        assert_eq!(counter(&w, &shop, &to[0]).await, newest - 1);
+        w.clock.advance_ms(wait);
+        shop.receive(None).await.unwrap();
+        assert_eq!(counter(&w, &shop, &to[0]).await, newest);
+    }
+}
+
+/// The device clock alone jumps ahead between two turns, and the second one only has a withdrawal
+/// to send again. That one reads its counter, so it is dated by that read and not by the age of the
+/// listing the first turn used: its next try goes an hour later.
+#[tokio::test]
+async fn test_many_lists_withdrawal_that_read_its_counter_is_dated_by_that_read() {
+    let mut newest = Vec::new();
+    for jump in [9 * MINUTE_MS, HOUR_MS] {
+        let w = World::new();
+        let on = store();
+        let id = contacts_shop(&w, Arc::clone(&on)).await.app_id();
+        let device = w.device_clock(w.clock.now_ms());
+        let mut shop = w.load_on_clock(&w.bob, on, id, Arc::clone(&device)).await;
+        let to = share_with_contacts(&w, &mut shop, 1).await;
+        let sent = messages(queue(&mut shop, &to, withdraw_all(&to)).await);
+        undelivered(&mut shop, &sent[0]).await;
+        let pass = |ms| {
+            w.clock.advance_ms(ms);
+            device.advance_ms(ms);
+        };
+        pass(HOUR_MS);
+        let mut calls = share_all(&payers(&w, 8));
+        calls.extend(withdraw_all(&to));
+        let mut call = ListsCall::new(calls);
+        messages(shop.lists_turn(&mut call).await.unwrap());
+        device.advance_ms(jump);
+        let sent = messages(shop.lists_turn(&mut call).await.unwrap());
+        assert!(call.is_done());
+        undelivered(&mut shop, &sent[0]).await;
+        for wait in [HOUR_MS - 1, 1] {
+            pass(wait);
+            shop.receive(None).await.unwrap();
+            newest.push(counter(&w, &shop, &to[0]).await);
+        }
+    }
+    assert_eq!(newest, [3, 4, 3, 4]);
+}
+
+/// Behind a batch without an answer, only a list whose counter is known is kept: one a listing
+/// shows, while that one serves.
+#[tokio::test]
+async fn test_many_lists_behind_an_unanswered_batch_go_by_no_listing_past_its_time() {
+    for (pause, kept) in [(9 * MINUTE_MS, true), (LISTS_REFRESH_MS, false)] {
+        let w = World::new();
+        let mut shop = contacts_shop(&w, store()).await;
+        let to = share_with_contacts(&w, &mut shop, 4).await;
+        let path = "/ops".to_owned();
+        let unanswered = Fault::Unanswered { path, after: 0 };
+        w.bob.dispatch().fail_next(unanswered);
+        let mut calls = share_all(&payers(&w, 8));
+        calls.extend(withdraw_all(&to));
+        let mut call = ListsCall::new(calls);
+        let first = errors(shop.lists_turn(&mut call).await.unwrap());
+        assert_eq!(first.len(), 8);
+        w.clock.advance_ms(pause);
+        let behind = errors(shop.lists_turn(&mut call).await.unwrap());
+        assert_eq!(behind.len(), 4);
+        for (_, error) in behind {
+            assert_eq!(error.kept_batch().is_some(), kept, "after {pause} ms");
+        }
+    }
+}
+
+/// A restored shop shares its lists again in two calls, and the second goes by the listing the first
+/// made nine minutes before. The backup misses what went again until then, so none goes again in the
+/// hour after that second call (Paykit spec 8.4, "Answering a list request").
+#[tokio::test]
+async fn test_many_lists_shared_after_a_restore_go_again_an_hour_after_they_were_made() {
+    let w = World::new();
+    let mut buyer = w.wallet("wallet").await;
+    buyer.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut shop = contacts_shop(&w, store()).await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let mut to = payers(&w, 7);
+    to.push(w.alice_id());
+    messages(queue(&mut shop, &to, share_all(&to)).await);
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let (env, config) = (w.env(&w.bob, store()), PaykitConfig::default());
+    let restored = Paykit::restore(env, config, &backup, w.rail.clone(), w.timer());
+    let mut shop = restored.await.unwrap();
+    // Each receive gives way to a call, so once one list is taken back the buyer's still isn't.
+    let at = |to| shop.app().record_key(&target(&shop, to, 1)).unwrap();
+    let records: Vec<_> = to.iter().map(at).collect();
+    let taken_back = |key: &[u8; 32]| w.record_writes(&w.bob, key) == 2;
+    while !records.iter().any(taken_back) {
+        receive_while_called(&mut shop).await;
+    }
+    assert!(!taken_back(&records[7]));
+
+    let mut calls = share_all(&to);
+    let second = calls.split_off(4);
+    messages(queue(&mut shop, &to[..4], calls).await);
+    w.clock.advance_ms(9 * MINUTE_MS);
+    let from = w.router.log().len();
+    messages(queue(&mut shop, &to[4..], second).await);
+    assert_eq!(asked(&w, from, "records?collection"), 0);
+    assert_eq!(counters_read(&w, from), 0);
+    shop.flush().await.unwrap();
+    // The first wait ends an hour after the listing.
+    for (wait, repeats) in [(55 * MINUTE_MS, 0), (5 * MINUTE_MS, 1)] {
+        w.clock.advance_ms(wait);
+        let publisher = shop.app_id();
+        request_list(&mut buyer, &mut shop, publisher, Some(version(1))).await;
+        let newest = published(&shop, &buyer).await.pop().unwrap();
+        assert_eq!((newest.version, newest.repeats), (version(2), repeats));
     }
 }
 

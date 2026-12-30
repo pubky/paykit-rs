@@ -1489,7 +1489,8 @@ impl Paykit {
     /// An earlier listing doesn't tell a first version, so it serves a call only until a turn has
     /// one. The call then lists anew, however few counters the turn needs, and so it does once the
     /// listing it used has served its time. The new one serves the rest of the call, as one made at
-    /// its start would have.
+    /// its start would have. Where that time ends within a turn, the rest of that turn's counters
+    /// are read one by one ([`Paykit::publication_base`]).
     async fn list_counters_for(&mut self, owed: &[&ListRecipient], run: &mut ListRun) {
         let (generation, now) = (self.app.own_identity().generation(), self.now());
         let since = web_time::Instant::now();
@@ -2613,8 +2614,9 @@ impl Paykit {
     /// Current counter and unknown members for a new list, with the conditions its batch
     /// carries. One that repeats an earlier version additionally names the exact application
     /// of the app's newest, and has no base (`None`) once the app reserved a newer one
-    /// ([`Paykit::repeated_base`]). Once every counter was listed for `run`, one is read again
-    /// only if the listing doesn't decide it ([`Paykit::listed_base`]).
+    /// ([`Paykit::repeated_base`]). While a listing serves `run`, a counter is read again only if
+    /// that one doesn't decide it ([`Paykit::listed_base`]). The listing that decided it is
+    /// returned too, and `None` for a counter read now.
     async fn publication_base(
         &mut self,
         recipient: &[u8; 32],
@@ -2623,7 +2625,7 @@ impl Paykit {
         reason: IssueFor,
         report: Option<&ReceiveReport>,
         run: &mut ListRun,
-    ) -> Result<Option<(u64, UnknownMembers, Vec<Condition>)>> {
+    ) -> Result<Option<(u64, UnknownMembers, Vec<Condition>, Option<Listed>)>> {
         // A version that repeats what an earlier one offered or withdrew is built on exactly
         // the app's newest: whatever another copy of the app reserved since stays the newest.
         let newest = match reason {
@@ -2642,27 +2644,30 @@ impl Paykit {
             {
                 run.failed = base.as_ref().err().cloned();
             }
-            return base;
+            let read = |(counter, unknown, conditions)| (counter, unknown, conditions, None);
+            return Ok(base?.map(read));
         }
         let target = target(&self.app_id(), recipient, generation);
         let key = self.app.record_key(&target)?;
         let first = previous.is_none_or(|issue| issue.generation < generation);
-        if let Some(listed) = run.listed.filter(|listed| listed.generation == generation) {
+        let now = self.now();
+        if let Some(listed) = run.listed.filter(|listed| listed.serves(generation, now)) {
             let first = first && !listed.earlier;
             if let Some((counter, unknown)) = self.listed_base(&key, first).await? {
-                return Ok(Some((counter, unknown, Vec::new())));
+                return Ok(Some((counter, unknown, Vec::new(), Some(listed))));
             }
         }
         match self.read_counter(&target, run).await? {
             RecordRead::Fresh(held) => {
                 let current = self.publication_at(&held).await?;
-                Ok(Some((current.counter, current.unknown, Vec::new())))
+                let (counter, unknown) = (current.counter, current.unknown);
+                Ok(Some((counter, unknown, Vec::new(), None)))
             }
             RecordRead::Kept {
                 record: None,
                 reason: KeptReason::NotFound,
             } if first && !self.counter_seen(&key).await? => {
-                Ok(Some((0, UnknownMembers::default(), Vec::new())))
+                Ok(Some((0, UnknownMembers::default(), Vec::new(), None)))
             }
             _ => Err(counter_unavailable().into()),
         }
@@ -2704,13 +2709,18 @@ impl Paykit {
         let publisher = self.app_id();
         let target = target(&publisher, &recipient, generation);
 
-        let Some((counter, unknown, conditions)) = self
+        let Some((counter, unknown, conditions, listed)) = self
             .publication_base(&recipient, generation, previous, reason, report, run)
             .await?
         else {
             return Ok(None);
         };
         let now = self.service_time().ok_or_else(counter_unavailable)?;
+        // When this version is made. The service may have told no time since the listing that
+        // decided the counter, so the time since then counts. What waits an hour counts from here:
+        // a withdrawal's next try and the first repeat after a restore (Paykit spec 8.4).
+        let device = self.now();
+        let made = listed.map_or(now, |listed| listed.service_time(now, device));
         let accepted = previous.and_then(|r| choice.answers.first(r));
         // The app's newest version, which `publication_base` read, by generation and counter.
         let mut sent = match (reason, previous) {
@@ -2738,20 +2748,21 @@ impl Paykit {
         if revision.is_none() && predecessors == Payable::NeverSent && !choice.await_repeat_time {
             // Nothing is written then, so no condition refuses a listed counter that moved since:
             // it is read now, and another copy's version is withdrawn (Paykit spec 8.4.1).
-            let Some(listed) = run.listed.take() else {
+            if listed.is_none() {
                 return Ok(None);
-            };
+            }
+            let listed = run.listed.take();
             let read =
                 self.sign_version(choice, endpoints, reason, previous, unqueued, report, run);
             let read = Box::pin(read).await;
-            run.listed = Some(listed);
+            run.listed = listed;
             return read;
         }
         if choice.await_repeat_time {
-            // A repeat after the backup advances no permanent counter. This covering read
-            // supplies the upper bound on the missing hour independently of fresh issues. It is
-            // kept before the version is recorded: the app can stop then and start hours later.
-            choice.answers.bound_repeat(now);
+            // A repeat after the backup advances no permanent counter. The time this version is
+            // made supplies the upper bound on the missing hour independently of fresh issues. It
+            // is kept before the version is recorded: the app can stop then and start hours later.
+            choice.answers.bound_repeat(made);
             self.local_put(&key::list_recipient(&recipient), choice)
                 .await?;
         }
@@ -2789,10 +2800,6 @@ impl Paykit {
             .record_op(&target, Some(&publication.to_json()?), conditions)
             .await?;
         let at = key::list_reservation(&recipient);
-        // A withdrawal's next try goes an hour after this one at the earliest (Paykit spec 8.4,
-        // "Withdrawing a list"), so the time since the listing in use counts.
-        let device = self.now();
-        let made = (run.listed).map_or(now, |listed| listed.service_time(now, device));
         // The host's next set in place of a single-use one answers what the counterparty
         // asked, as an answer the app signs does (Paykit spec 8.4, "Answering a list request").
         // A withdrawal offers nothing to pay, so no version waits on it.
@@ -2824,7 +2831,7 @@ impl Paykit {
                             IssueFor::RetryWithdrawal | IssueFor::Confirmed | IssueFor::Unsent(_)
                         )
                     })
-                    .map_or(now, |w| w.first);
+                    .map_or(made, |w| w.first);
                 // The clock of the service the account moved to can be behind the last one's.
                 let issued = made.max(first);
                 Withdrawal { first, issued }
