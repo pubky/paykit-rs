@@ -1302,8 +1302,7 @@ impl Paykit {
                 run.unanswered = None;
             }
         }
-        let later = &call.left.make_contiguous()[count..];
-        Box::pin(self.queue_turn(turn, later, alone, run, &mut call.turn)).await;
+        Box::pin(self.queue_turn(turn, alone, run, &mut call.turn)).await;
         let refused = |one: &ListAnswer| one.answer.clone().err().filter(refuses_app);
         if let Some(error) = call.turn.iter().flatten().find_map(refused) {
             // The Dispatch no longer takes this app, for whomever a list is. The answers stay in
@@ -1325,8 +1324,7 @@ impl Paykit {
         Ok(answers.into_iter().flatten().collect())
     }
 
-    /// [`Paykit::lists_turn`] for `calls`, each for another counterparty, with those of the
-    /// `later` turns, which only the listing of the counters looks at. Their answers go into
+    /// [`Paykit::lists_turn`] for `calls`, each for another counterparty. Their answers go into
     /// `decided`, each as soon as it is known. The answer stays `None` for each whose version was
     /// in a batch that was refused for what it holds: it reserved nothing, so each of them is to go
     /// `alone`, on a counter read again ([`Paykit::resolve_publications`]), and the one that was
@@ -1334,7 +1332,6 @@ impl Paykit {
     async fn queue_turn(
         &mut self,
         calls: Vec<ListCall>,
-        later: &[ListCall],
         alone: bool,
         run: &mut ListRun,
         decided: &mut [Option<ListAnswer>],
@@ -1393,7 +1390,7 @@ impl Paykit {
             });
         }
         let choices: Vec<_> = owed.iter().map(|(_, choice, _)| choice).collect();
-        self.list_counters_for(&choices, later, run).await;
+        self.list_counters_for(&choices, run).await;
         let (mut places, mut versions) = (Vec::new(), Vec::new());
         for (decided, choice, tells_unknown) in owed {
             let to = choice.recipient;
@@ -1473,45 +1470,36 @@ impl Paykit {
     /// use of the listing. A move, a change of the identity's key and a provider loss each begin
     /// another generation, and a restored app is loaded anew.
     ///
-    /// A first version isn't told by an earlier listing. So once the turn has one, those of the
-    /// `later` turns count with it: from [`LISTED_FROM`] on, one new listing serves them all.
-    async fn list_counters_for(
-        &mut self,
-        owed: &[&ListRecipient],
-        later: &[ListCall],
-        run: &mut ListRun,
-    ) {
+    /// An earlier listing doesn't tell a first version, so it serves a call only until a turn has
+    /// one. The call then lists anew, however few counters the turn needs, and so it does once the
+    /// listing it used has served its time. The new one serves the rest of the call, as one made at
+    /// its start would have.
+    async fn list_counters_for(&mut self, owed: &[&ListRecipient], run: &mut ListRun) {
         let (generation, now) = (self.app.own_identity().generation(), self.now());
-        run.listed = run.listed.filter(|listed| listed.serves(generation, now));
-        let listed = run.listed.is_some_and(|listed| !listed.earlier);
-        if run.stopped().is_some() || listed || !self.holds(SCOPE) {
+        let serves = |listed: &Listed| listed.serves(generation, now);
+        let used = run.listed.filter(serves);
+        let own = used.is_some_and(|listed| !listed.earlier);
+        if run.stopped().is_some() || own || !self.holds(SCOPE) {
             return;
         }
-        let one_if_first = |held: Option<ListReservation>| {
-            usize::from(held.is_none_or(|issue| issue.generation < generation))
-        };
-        let (mut needed, mut first) = (0, 0);
+        let (mut needed, mut first) = (0, false);
         for choice in owed {
-            let held = self.newest_version(&choice.recipient).await;
-            if held.as_ref().is_some_and(|issue| issue.signs(choice)) {
+            let at = key::list_reservation(&choice.recipient);
+            let held = self.local_get::<ListReservation>(&at).await;
+            let held = held.as_ref().ok().and_then(Option::as_ref);
+            if held.is_some_and(|issue| issue.signs(choice)) {
                 continue;
             }
             needed += 1;
-            first += one_if_first(held);
+            first |= held.is_none_or(|issue| issue.generation < generation);
         }
-        if needed < LISTED_FROM {
+        let ended = run.listed.is_some() && (first || used.is_none());
+        let from = if ended { 1 } else { LISTED_FROM };
+        if needed < from {
             return;
         }
-        run.listed = (self.counters_listed).filter(|listed| listed.serves(generation, now));
-        for call in later {
-            if run.listed.is_none() || !(1..LISTED_FROM).contains(&first) {
-                break;
-            }
-            if let ListCall::Publish { recipient, .. } = call {
-                first += one_if_first(self.newest_version(recipient).await);
-            }
-        }
-        if run.listed.is_some() && first < LISTED_FROM {
+        run.listed = self.counters_listed.filter(serves);
+        if run.listed.is_some() && !first {
             return;
         }
         // The generation the counters are of (Paykit spec 8.4.1 step 1).
@@ -1546,12 +1534,6 @@ impl Paykit {
             Err(AppError::Transport(_)) => run.failed = Some(counter_unavailable().into()),
             Err(error) => run.failed = Some(error.into()),
         }
-    }
-
-    /// The version signed last for `recipient`; `None` also when it doesn't read.
-    async fn newest_version(&self, recipient: &[u8; 32]) -> Option<ListReservation> {
-        let held = self.local_get(&key::list_reservation(recipient)).await;
-        held.ok().flatten()
     }
 
     /// The counter at `key` as the listing left it, by the checks of a read of its own:

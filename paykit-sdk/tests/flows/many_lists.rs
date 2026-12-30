@@ -348,7 +348,7 @@ async fn test_many_lists_counter_moved_between_two_calls_is_not_overwritten() {
 
 /// Another copy of the app published to counterparties this app never had a list for, after this
 /// one listed its counters. That listing doesn't show that they have none (Dispatch spec 10.3.1,
-/// "Absence"): a few are read one by one, and for four or more the call takes a listing of its own.
+/// "Absence"), so a call with one of them or more takes a listing of its own.
 #[tokio::test]
 async fn test_many_lists_listing_of_an_earlier_call_shows_no_first_version() {
     for new in [1, 4] {
@@ -364,16 +364,37 @@ async fn test_many_lists_listing_of_an_earlier_call_shows_no_first_version() {
         }
         let from = w.router.log().len();
         let answers = queue(&mut shop, &payers, change_all(&payers)).await;
-        let (listings, reads) = if new == 1 { (0, 1) } else { (1, 0) };
-        assert_eq!(asked(&w, from, "records?collection"), listings);
-        assert_eq!(counters_read(&w, from), reads);
+        assert_eq!(asked(&w, from, "records?collection"), 1);
+        assert_eq!(counters_read(&w, from), 0);
         assert_eq!(asked(&w, from, "/ops"), 1);
         each_reserved_once(&w, &shop, &payers, None, answers).await;
     }
 }
 
-/// Known and new counterparties in every turn of a call, with few new ones in each. The first
-/// versions of the whole call count: a few are read one by one, and for four or more one listing
+/// Another copy's write cuts the call's own listing short, so that one decides nothing. The counters
+/// the app holds are those of the earlier listing, and that of a new counterparty is read alone.
+#[tokio::test]
+async fn test_many_lists_first_version_is_read_alone_after_a_listing_cut_short() {
+    let w = World::new();
+    let (mut shop, hook, known) = hooked(&w, 7).await;
+    messages(queue(&mut shop, &known, change_all(&known)).await);
+    let new = nobody(&w, "new");
+    let mut first = reserved(&shop, &known[0]).await;
+    (first.recipient, first.counter) = (new, 1);
+    hook.after_read("records?collection", reserve_elsewhere(&w, &shop, first));
+    let payers = [&known[..], &[new]].concat();
+    let from = w.router.log().len();
+    messages(queue(&mut shop, &payers, share_all(&payers)).await);
+    assert!(hook.fired());
+    assert_eq!(asked(&w, from, "records?collection"), 1);
+    assert_eq!(counters_read(&w, from), 1);
+    assert_eq!(asked(&w, from, "/ops"), 1);
+    for (to, version) in payers.iter().zip([3, 3, 3, 3, 3, 3, 3, 2]) {
+        assert_eq!(counter(&w, &shop, to).await, version);
+    }
+}
+
+/// Known and new counterparties in every turn of a call, with few new ones in each: one listing
 /// serves all its turns.
 #[tokio::test]
 async fn test_many_lists_with_new_counterparties_in_every_turn_take_one_listing() {
@@ -387,11 +408,57 @@ async fn test_many_lists_with_new_counterparties_in_every_turn_take_one_listing(
         let from = w.router.log().len();
         let answers = queue(&mut shop, &payers, change_all(&payers)).await;
         assert_eq!(messages(answers).len(), 16);
-        let (listings, reads) = if new == 1 { (0, 2) } else { (1, 0) };
-        assert_eq!(asked(&w, from, "records?collection"), listings);
-        assert_eq!(counters_read(&w, from), reads);
+        assert_eq!(asked(&w, from, "records?collection"), 1);
+        assert_eq!(counters_read(&w, from), 0);
         assert_eq!(asked(&w, from, "/ops"), 2);
     }
+}
+
+/// An earlier listing serves the first turn, which changes eight known lists. Each later turn has
+/// three new counterparties and five lists that stay as they are: the first of them lists anew for
+/// its three, and that listing serves the rest.
+#[tokio::test]
+async fn test_many_lists_with_new_counterparties_after_the_first_turn_take_one_listing() {
+    let w = World::new();
+    let mut shop = contacts_shop(&w, store()).await;
+    let payers = payers(&w, 24);
+    let (mut known, mut lists) = (Vec::new(), Vec::new());
+    for (n, list) in share_all(&payers).into_iter().enumerate() {
+        if n < 8 || n % 8 >= 3 {
+            known.push(payers[n]);
+            lists.push(list);
+        }
+    }
+    messages(queue(&mut shop, &known, lists).await);
+    let mut calls = change_all(&payers[..8]);
+    calls.extend(share_all(&payers).split_off(8));
+    let from = w.router.log().len();
+    assert_eq!(messages(queue(&mut shop, &payers, calls).await).len(), 24);
+    assert_eq!(asked(&w, from, "records?collection"), 1);
+    assert_eq!(counters_read(&w, from), 0);
+    assert_eq!(asked(&w, from, "/ops"), 3);
+}
+
+/// The listing a call uses has served its time before the last turn: that one lists anew, also for
+/// a single counter.
+#[tokio::test]
+async fn test_many_lists_take_another_listing_once_theirs_has_served_its_time() {
+    let w = World::new();
+    let mut shop = contacts_shop(&w, store()).await;
+    let payers = payers(&w, 16);
+    messages(queue(&mut shop, &payers, share_all(&payers)).await);
+    let mut calls = change_all(&payers[..9]);
+    calls.extend(share_all(&payers).split_off(9));
+    let mut call = ListsCall::new(calls);
+    for listings in [0, 1] {
+        let from = w.router.log().len();
+        messages(shop.lists_turn(&mut call).await.unwrap());
+        assert_eq!(asked(&w, from, "records?collection"), listings);
+        assert_eq!(counters_read(&w, from), 0);
+        assert_eq!(asked(&w, from, "/ops"), 1);
+        w.clock.advance_ms(LISTS_REFRESH_MS);
+    }
+    assert!(call.is_done());
 }
 
 /// A listing serves the later calls for ten minutes, and after a longer pause the next call takes

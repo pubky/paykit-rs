@@ -353,19 +353,32 @@ async fn test_request_counts_lists_for_known_and_new_contacts_take_one_listing()
 }
 
 /// A call that changes the lists of known contacts and shares one with new ones, three among each
-/// eight, reads the counters of all of them at once, however many turns it takes.
+/// eight, reads the counters of all of them at once, however many turns it takes. So does one whose
+/// first eight are known, and whose later known ones keep the list they have.
 async fn known_and_new(lab: &Lab) -> TestResult {
-    for count in [16, 40] {
-        let name = format!("mixed-{count}");
+    for (count, every_turn) in [(16, true), (40, true), (24, false), (40, false)] {
+        let name = format!("mixed-{count}-{every_turn}");
         let (mut wallet, contacts) = wallet_and_contacts(lab, &name, count).await?;
         all_turns(&mut wallet, PeersCall::keep(&contacts)).await?;
-        let turns = contacts.chunks(8);
-        let known: Vec<_> = turns.flat_map(|turn| &turn[3..]).copied().collect();
-        queue(&mut wallet, lists_for(&known)?).await?;
+        let (mut shared, mut lists) = (Vec::new(), Vec::new());
+        for (n, shared_first) in lists_for(&contacts)?.into_iter().enumerate() {
+            let new = n % 8 < 3 && (every_turn || n >= 8);
+            if !new {
+                shared.push(shared_first.clone());
+            }
+            lists.push(if !new && (every_turn || n < 8) {
+                ListCall::Publish {
+                    recipient: contacts[n],
+                    endpoints: list("btc-lightning-bolt12", &format!("lno1changed{n}"))?,
+                }
+            } else {
+                shared_first
+            });
+        }
+        queue(&mut wallet, shared).await?;
         send(&mut wallet).await?;
-        let lists = lists_for(&contacts)?;
         let (messages, cost) = measured(lab, queue(&mut wallet, lists)).await?;
-        println!("{count} known and new: {cost:?}");
+        println!("{count} known and new, {every_turn}: {cost:?}");
         assert_eq!(messages.len(), count);
         // One listing reads the counters, after the own directory.
         let batches = (count as u64).div_ceil(ENTRIES);
