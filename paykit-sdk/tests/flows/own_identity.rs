@@ -148,7 +148,7 @@ async fn test_own_identity_not_read_for_a_quote() {
 }
 
 /// Alice's Homeserver serves another body at the version her wallet holds.
-fn publish_another_body(w: &World, wallet: &Paykit) {
+pub(crate) fn publish_another_body(w: &World, wallet: &Paykit) {
     let mut body = wallet.app().own_identity().body().clone();
     body.data_epoch += 1;
     let other = IdentityDoc::sign(w.alice.identity().key(), body).unwrap();
@@ -230,14 +230,14 @@ async fn test_own_identity_removing_the_wallet_opens_no_attempt() {
 }
 
 /// The reads of alice's Dispatch at a path holding `part`, from the request at `from` on.
-fn asked(w: &World, from: usize, part: &str) -> usize {
+pub(crate) fn asked(w: &World, from: usize, part: &str) -> usize {
     let log = w.router.log();
     let read = |line: &&String| line.starts_with("GET") && line.contains(part);
     log[from..].iter().filter(read).count()
 }
 
 /// Alice's Dispatch can't be reached for the next request at a path holding `part`.
-fn unreachable(w: &World, part: &str) {
+pub(crate) fn unreachable(w: &World, part: &str) {
     w.alice.dispatch().fail_next(Fault::Unreachable {
         path: part.into(),
         after: 0,
@@ -245,7 +245,7 @@ fn unreachable(w: &World, part: &str) {
 }
 
 /// A part of the path of the record of `request`'s first Billing Period, as `wallet` keys it.
-fn period_path(wallet: &Paykit, request: &RequestRef) -> String {
+pub(crate) fn period_path(wallet: &Paykit, request: &RequestRef) -> String {
     records_path(&period_key(wallet, request, january()))
 }
 

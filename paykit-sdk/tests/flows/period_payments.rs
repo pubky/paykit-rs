@@ -19,7 +19,7 @@ use paykit_sdk::{
     PeriodPrice, Rail, Refusal, RequestDraft, RequestRef, RequestStatus,
 };
 use pubky_dispatch_client::app::{
-    Collection as DispatchCollection, OpBatch, RecordTarget, UserConfirmed,
+    Alarm, AppError, Collection as DispatchCollection, OpBatch, RecordTarget, UserConfirmed,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{MemoryStore, StateStore, Write, WriteBatch};
@@ -28,6 +28,7 @@ use pubky_dispatch_core::claims::{ClaimStatus, ClaimType};
 use pubky_dispatch_core::ops::{Condition, OpKind};
 
 use crate::common::{btc, endpoint, store, FinishRestore, World, HOUR_MS};
+use crate::own_identity::{asked, period_path, publish_another_body, unreachable};
 use crate::provider_loss::doubt_of;
 
 const DAY_MS: u64 = 24 * HOUR_MS;
@@ -1171,11 +1172,21 @@ enum PaidBefore {
 async fn paid_and_not_recorded(
     before: PaidBefore,
 ) -> (World, Paykit, Paykit, RequestRef, AttemptId, [u8; 32]) {
+    let mut paid = paid_and_not_read(before).await;
+    paid.2.receive(None).await.unwrap();
+    paid
+}
+
+/// The same, the phone having read the subscription and nothing since.
+async fn paid_and_not_read(
+    before: PaidBefore,
+) -> (World, Paykit, Paykit, RequestRef, AttemptId, [u8; 32]) {
     let w = World::new();
     let mut shop = w.shop().await;
     let mut wallet = w.wallet("wallet").await;
     let mut phone = w.wallet("phone").await;
     let (request, sale) = subscribed(&w, &mut shop, &mut wallet).await;
+    phone.receive(None).await.unwrap();
     if before == PaidBefore::WithDetails {
         shop.send_period_details(
             &sale,
@@ -1193,7 +1204,6 @@ async fn paid_and_not_recorded(
     let attempt = paid.unwrap().attempt_id();
     let obligation = period_obligation(&wallet, january()).await;
     w.clock.advance_ms(4201 * 1000);
-    phone.receive(None).await.unwrap();
     (w, wallet, phone, request, attempt, obligation)
 }
 
@@ -1260,6 +1270,90 @@ async fn done_without_a_proof(before: PaidBefore, gone: bool) {
     let by_hand = refusal(&by_hand.unwrap_err());
     assert_eq!(by_hand, Refusal::AlreadyPaid, "{case}");
     assert_eq!(w.rail.all_pay_calls().len(), 1, "{case}");
+}
+
+#[tokio::test]
+async fn test_period_payments_users_done_told_though_the_own_identity_stops_the_app() {
+    // The user said on the wallet that january was paid. The phone hasn't read it: the period's
+    // record shows no proof, and the own identity.json read beside it and its claim stops the
+    // phone. That january is paid, or left to the user, is told before the alarm, as where the
+    // claim is judged (Paykit spec 7.2): by the claim read, or once the service deleted that, by
+    // the mark that it was settled.
+    for before in [
+        PaidBefore::ByHand,
+        PaidBefore::WithDetails,
+        PaidBefore::ByPolicy,
+    ] {
+        for automatic in [false, true] {
+            for deleted in [false, true] {
+                Box::pin(done_and_stopped(before, automatic, deleted)).await;
+            }
+        }
+    }
+}
+
+async fn done_and_stopped(before: PaidBefore, automatic: bool, deleted: bool) {
+    let case = format!("{before:?}, automatic: {automatic}, deleted: {deleted}");
+    let (w, mut wallet, mut phone, request, obligation) = done_and_not_read(before).await;
+    if deleted {
+        let seen = phone.app_mut().read_claim(&obligation).await.unwrap();
+        assert_eq!(seen.unwrap().view.status, ClaimStatus::Settled, "{case}");
+        w.clock.advance_ms(400 * DAY_MS);
+        let left = wallet.app_mut().read_claim(&obligation).await.unwrap();
+        assert!(left.is_none(), "{case}: {left:?}");
+    }
+    publish_another_body(&w, &phone);
+    let from = w.router.log().len();
+    let refused = if automatic {
+        by_policy(&mut phone, &request, january()).await
+    } else {
+        by_user(&mut phone, &request, january(), PayOptions::default()).await
+    };
+    let expected = if automatic && before != PaidBefore::ByPolicy {
+        Refusal::ManualOnly
+    } else {
+        Refusal::AlreadyPaid
+    };
+    assert_eq!(refusal(&refused.unwrap_err()), expected, "{case}");
+    assert_eq!(asked(&w, from, "/claims/"), 1, "{case}");
+    let alarm = phone.app().alarm();
+    assert!(
+        matches!(alarm, Some(Alarm::Equivocation { .. })),
+        "{case}: {alarm:?}"
+    );
+    assert_eq!(w.rail.all_pay_calls().len(), 1, "{case}");
+}
+
+/// January's payment, which the user said on the wallet was made: the claim is settled, and the
+/// phone hasn't read it.
+async fn done_and_not_read(before: PaidBefore) -> (World, Paykit, Paykit, RequestRef, [u8; 32]) {
+    let (w, mut wallet, phone, request, attempt, obligation) = paid_and_not_read(before).await;
+    let done = paykit_sdk::Resolution::Done;
+    wallet
+        .resolve_attempt(&obligation, attempt, done, UserConfirmed::new())
+        .await
+        .unwrap();
+    (w, wallet, phone, request, obligation)
+}
+
+#[tokio::test]
+async fn test_period_payments_alarm_told_over_a_record_not_read_beside_a_settled_claim() {
+    // The record that decides first can't be read, so the claim isn't judged: the alarm of the own
+    // identity.json, which stopped the phone, is told, and not that the record can't be read now.
+    let (w, _wallet, mut phone, request, _) =
+        Box::pin(done_and_not_read(PaidBefore::ByPolicy)).await;
+    publish_another_body(&w, &phone);
+    unreachable(&w, &period_path(&phone, &request));
+    let stopped = by_user(&mut phone, &request, january(), PayOptions::default()).await;
+    let stopped = stopped.unwrap_err();
+    assert!(
+        matches!(
+            stopped,
+            PaykitError::Client(AppError::Alarm(Alarm::Equivocation { .. }))
+        ),
+        "{stopped:?}"
+    );
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
 #[tokio::test]

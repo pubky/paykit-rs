@@ -28,6 +28,7 @@ use crate::common::{
     day_window, draft, request_from, store, FailingRecordReads, FinishRestore, World,
 };
 use crate::divergent::{confirm, set_divergent, shown_paused};
+use crate::own_identity::asked;
 use crate::period_payments::{
     by_user, january, monthly, natural_target, request_record, write_payer_record,
 };
@@ -246,6 +247,27 @@ impl Setup {
         assert!(self.w.rail.all_pay_calls().is_empty(), "{case}");
     }
 
+    /// The refusal of an automatic payment of `period`, whose record the wallet doesn't hold. That
+    /// record alone is read for it: neither its claim nor the own `identity.json`.
+    async fn period_refused_by_its_record(
+        &mut self,
+        period: &PeriodRef,
+        case: &str,
+    ) -> PaykitError {
+        let alice = self.w.alice_id();
+        let from = self.w.router.log().len();
+        let identity_reads = self.w.homeserver.identity_reads(&alice);
+        let paid = self
+            .wallet
+            .pay_period_under_allowance(&self.request, period);
+        let error = Box::pin(paid).await.outcome.unwrap_err();
+        assert_eq!(asked(&self.w, from, "/records/"), 1, "{case}");
+        assert_eq!(asked(&self.w, from, "/claims/"), 0, "{case}");
+        let read_now = self.w.homeserver.identity_reads(&alice);
+        assert_eq!(read_now, identity_reads, "{case}");
+        error
+    }
+
     async fn pay_by_hand(&mut self) -> paykit_sdk::Result<PayOutcome> {
         let paid = self
             .wallet
@@ -440,8 +462,7 @@ async fn test_rejection_refused_over_an_automatic_acceptance_holds_every_period(
                 // An automatic payment waits for a read of this load (Paykit spec 8.1).
                 s.receive().await;
             }
-            let paid = s.wallet.pay_period_under_allowance(&s.request, &period);
-            let error = Box::pin(paid).await.outcome.unwrap_err();
+            let error = s.period_refused_by_its_record(&period, &case).await;
             assert!(left_to_the_user(&error), "{case}: {error:?}");
             s.receive().await;
             assert_eq!(s.kept_answers().await, 1, "{case}");
@@ -458,6 +479,35 @@ async fn test_rejection_refused_over_an_automatic_acceptance_holds_every_period(
         Stop::Cancellation.send(&mut s).await.unwrap();
         s.receive().await;
         assert_eq!(s.kept_answers().await, 0, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn test_rejection_refused_leaves_a_period_paid_elsewhere_told_first() {
+    // The rejection leaves the subscription's periods to the user. The phone has paid january
+    // since, or left it unfinished, which the wallet hasn't read: its record is told first.
+    for (paid, told) in [(true, Refusal::AlreadyPaid), (false, Refusal::ManualOnly)] {
+        let case = format!("paid: {paid}");
+        let period = january();
+        let mut s = Setup::with(true).await;
+        s.unanswered(0);
+        s.accept_automatically().await.unwrap();
+        let error = Stop::Rejection.send(&mut s).await.unwrap_err();
+        assert_eq!(error.refusal(), Some(&Refusal::Subscribed), "{case}");
+        s.phone.receive(None).await.unwrap();
+        if !paid {
+            s.w.rail.next(Behaviour::Hang);
+        }
+        let by_phone = by_user(&mut s.phone, &s.request, period, PayOptions::default());
+        let by_phone = Box::pin(by_phone).await.unwrap();
+        assert_eq!(
+            matches!(by_phone, PayOutcome::Paid { .. }),
+            paid,
+            "{case}: {by_phone:?}"
+        );
+        let error = s.period_refused_by_its_record(&period, &case).await;
+        assert_eq!(error.refusal(), Some(&told), "{case}");
+        assert_eq!(s.kept_answers().await, 1, "{case}");
     }
 }
 

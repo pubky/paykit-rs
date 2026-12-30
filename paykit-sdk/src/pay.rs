@@ -1117,14 +1117,34 @@ pub(crate) struct ClaimForPayment {
 
 impl ClaimForPayment {
     /// An alarm the reads raised: it stopped the app, so neither a refusal nor a failed read is
-    /// told instead of it (Dispatch spec 10.1). Any other failure is told where the claim is
-    /// judged.
-    pub(crate) fn unless_alarm(self) -> Result<Self> {
+    /// told instead of it (Dispatch spec 10.1). One of the own `identity.json` waits where the
+    /// claim is known SETTLED and is judged next, as the period's record was `read`: that the
+    /// obligation is paid is told before it (Paykit spec 7.2). Any other failure is told where
+    /// the claim is judged.
+    pub(crate) fn unless_alarm(self, read: bool) -> Result<Self> {
+        let waits = read && self.shows_settled();
         match self.read {
             Err(alarm @ PaykitError::Client(AppError::Alarm(_))) => Err(alarm),
-            Ok((_, Some(Err(alarm @ AppError::Alarm(_))))) => Err(alarm.into()),
+            Ok((_, Some(Err(alarm @ AppError::Alarm(_))))) if !waits => Err(alarm.into()),
             read => Ok(Self { read, ..self }),
         }
+    }
+
+    /// Whether the own `identity.json` stopped the app and [`Self::unless_alarm`] let it wait:
+    /// nothing more can be read, and [`Paykit::payable_claim`] refuses whatever is judged until
+    /// then.
+    pub(crate) fn stopped_though_settled(&self) -> bool {
+        self.shows_settled() && matches!(self.read, Ok((_, Some(Err(AppError::Alarm(_))))))
+    }
+
+    /// Whether the claim was SETTLED, as the read shows it or the mark says.
+    fn shows_settled(&self) -> bool {
+        let read = self
+            .read
+            .as_ref()
+            .ok()
+            .and_then(|(claim, _)| claim.as_ref());
+        self.settled.is_some() || read.is_some_and(|read| read.view.status == ClaimStatus::Settled)
     }
 }
 

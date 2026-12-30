@@ -1736,14 +1736,21 @@ impl Paykit {
         let left_by_request = automatic
             && (payer == PeriodPayer::Executor && funding_id.is_none()
                 || automatic_period_held(&record, &period, funding_id.as_ref()));
+        // The user's rejection, not recorded, over an acceptance under an Allowance: the
+        // subscription's periods are paid by hand (Paykit spec 8.1, "An answer not recorded
+        // yet").
+        let stopped_by_user = automatic && self.user_stopped(&target, Some(&record)).await?;
         // A record not held is read only now, so that a turn that stops for the payee leaves
         // that read to the next one. The claim and the own `identity.json` are read at the same
         // time (Paykit spec 14) and judged where a payment that holds the record reads them, but
-        // for an alarm. They aren't asked for a payment refused already unless the record shows
-        // the period paid, nor for a quote.
+        // for an alarm. They aren't asked for a payment that the app's own state refuses already
+        // unless the record shows the period paid, nor for a quote.
         let mut claim_asked = None;
         if held_period.is_none() {
-            let beside = reads == Reads::Writing && !options.quote_only && !left_by_request;
+            let beside = reads == Reads::Writing
+                && !options.quote_only
+                && !left_by_request
+                && !stopped_by_user;
             let shown = if beside {
                 let at = period_target.record_target();
                 let (read, claim) = Box::pin(self.record_beside_claim(&at, &obligation)).await?;
@@ -1756,9 +1763,17 @@ impl Paykit {
             if matches!(&shown, Ok(Some(held)) if held.shows_paid()) {
                 return Err(Refusal::AlreadyPaid.into());
             }
-            claim_asked = claim_asked.map(ClaimForPayment::unless_alarm).transpose()?;
+            claim_asked = claim_asked
+                .map(|claim| claim.unless_alarm(shown.is_ok()))
+                .transpose()?;
             held_period = shown?;
         }
+        // Stopped by the own `identity.json`, but known as paid, which is told where the claim is
+        // judged: nothing more is asked until then, as a stopped app is answered nothing.
+        let stopped = claim_asked
+            .as_ref()
+            .is_some_and(ClaimForPayment::stopped_though_settled);
+        let rest = if stopped { Reads::Only } else { reads };
         if left_by_request
             || automatic
                 && held_period
@@ -1767,10 +1782,7 @@ impl Paykit {
         {
             return Err(Refusal::ManualOnly.into());
         }
-        // The user's rejection, not recorded, over an acceptance under an Allowance: the
-        // subscription's periods are paid by hand (Paykit spec 8.1, "An answer not recorded
-        // yet").
-        if automatic && self.user_stopped(&target, Some(&record)).await? {
+        if stopped_by_user {
             return Err(Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into());
         }
         if automatic
@@ -1800,7 +1812,7 @@ impl Paykit {
         // the request's record, read after the delete, still doesn't note the period (Paykit spec
         // 6.1, "Not here"). An automatic payment is refused for the delete either way.
         let deleted = records[1].1.as_ref().is_some_and(read_deleted);
-        if deleted && !automatic && reads == Reads::Writing {
+        if deleted && !automatic && rest == Reads::Writing {
             let read = self.read_note_after_delete(&target, &period_target, period);
             if let Some(now) = Box::pin(read).await? {
                 if now.paid_periods.notes(period.start_secs()) {
@@ -1818,19 +1830,20 @@ impl Paykit {
         let own_mark = held_period.as_ref().map(|held| held.manual_only);
         let mark = Some(record.manual_only);
         let by_note = request_decides(&record, parent.as_ref(), own.as_ref());
-        let may_be_moved = self
-            .record_moved_for_payment(&stored, None, parent.as_ref(), mark, by, None)
-            .await?
-            || self
-                .record_moved_for_payment(
-                    &stored,
-                    Some(period),
-                    own.as_ref(),
-                    own_mark,
-                    by,
-                    by_note,
-                )
-                .await?;
+        let may_be_moved = !stopped
+            && (self
+                .record_moved_for_payment(&stored, None, parent.as_ref(), mark, by, None)
+                .await?
+                || self
+                    .record_moved_for_payment(
+                        &stored,
+                        Some(period),
+                        own.as_ref(),
+                        own_mark,
+                        by,
+                        by_note,
+                    )
+                    .await?);
         if automatic {
             let pauses = Box::pin(self.pauses_held(&records)).await?;
             if let Some(at) = pauses.into_iter().position(Pause::blocks_automatic) {
@@ -1883,7 +1896,7 @@ impl Paykit {
             false
         } else {
             // An automatic payment reads the list again before its handoff.
-            self.denied_reading(&request.payee, reads).await?
+            self.denied_reading(&request.payee, rest).await?
         };
         if unanswered {
             refuse_blocked_acceptance(blocked, request, &body, None)?;
