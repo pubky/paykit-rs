@@ -42,6 +42,18 @@ fn share_all(to: &[[u8; 32]]) -> Vec<ListCall> {
         .collect()
 }
 
+/// A list for `recipient` with `payload` as a single-use endpoint.
+fn share_once(recipient: [u8; 32], payload: &str) -> ListCall {
+    let mut endpoints = offered(payload);
+    for endpoint in endpoints.values_mut() {
+        endpoint.single_use = true;
+    }
+    ListCall::Publish {
+        recipient,
+        endpoints,
+    }
+}
+
 fn withdraw_all(from: &[[u8; 32]]) -> Vec<ListCall> {
     let withdraw = |recipient: &[u8; 32]| ListCall::Withdraw {
         recipient: *recipient,
@@ -240,7 +252,8 @@ async fn test_many_lists_answers_name_the_withdrawal_of_each() {
 
 /// Two counters another copy of the app moves after the listing refuse the batch with the versions
 /// built on them, and nothing of that batch is reserved. Each of its lists then goes alone, on its
-/// counter read again, so those that moved hold up no other, and get their list as well.
+/// counter read again, so those that moved hold up no other, and get their list as well. One that
+/// was refused before keeps its answer, in its place, also with its endpoint free by then.
 #[tokio::test]
 async fn test_many_lists_counter_moved_after_the_listing_is_read_again() {
     let w = World::new();
@@ -251,13 +264,22 @@ async fn test_many_lists_counter_moved_after_the_listing_is_read_again() {
         one();
         other();
     });
+    // Held for one whose list changes later in the same turn.
+    let (mut to, mut calls) = (payers.clone(), change_all(&payers));
+    to.insert(2, nobody(&w, "new"));
+    calls.insert(2, share_once(to[2], "lno1offer5"));
     let from = w.router.log().len();
-    let answers = queue(&mut shop, &payers, change_all(&payers)).await;
+    let mut answers = queue(&mut shop, &to, calls).await;
     assert!(hook.fired());
+    let refused = answers.remove(2).answer.unwrap_err();
+    assert!(matches!(
+        refused.refusal(),
+        Some(Refusal::EndpointReused { .. })
+    ));
     assert_eq!(asked(&w, from, "records?collection"), 1);
-    // The refused batch, its eight lists, and the batch of the last two.
-    assert_eq!(asked(&w, from, "/ops"), 10);
-    assert_eq!(counters_read(&w, from), 8);
+    // The refused batch, its seven lists, and the batch of the last three.
+    assert_eq!(asked(&w, from, "/ops"), 9);
+    assert_eq!(counters_read(&w, from), 7);
     each_reserved_once(&w, &shop, &payers, [5, 6], answers).await;
 }
 
@@ -320,17 +342,7 @@ async fn test_many_lists_one_refused_leaves_the_others() {
     let mut to = payers.clone();
     to[3] = own;
     let mut calls = share_all(&to);
-    let single_use = |recipient| {
-        let mut endpoints = offered("lno1offer0");
-        for endpoint in endpoints.values_mut() {
-            endpoint.single_use = true;
-        }
-        ListCall::Publish {
-            recipient,
-            endpoints,
-        }
-    };
-    calls[5] = single_use(to[5]);
+    calls[5] = share_once(to[5], "lno1offer0");
     let answers = queue(&mut shop, &to, calls).await;
     let refused = errors(answers);
     let places: Vec<_> = refused.iter().map(|(place, _)| *place).collect();
@@ -353,7 +365,7 @@ async fn test_many_lists_one_refused_leaves_the_others() {
     let calls = vec![
         share(to[0], "lno1other"),
         ListCall::Withdraw { recipient: to[1] },
-        single_use(to[2]),
+        share_once(to[2], "lno1offer0"),
     ];
     let refused = errors(queue(&mut shop, &to, calls).await);
     assert!(refused.is_empty(), "{refused:?}");
@@ -658,6 +670,25 @@ async fn test_many_lists_that_go_alone_wait_for_no_dispatch_twice() {
     assert_eq!((refused, w.router.log().len()), (8, from));
 }
 
+/// Another call changes the list of one whose batch was refused, before it goes alone. The later
+/// choice stands, and its message is the answer.
+#[tokio::test]
+async fn test_many_lists_that_go_alone_replace_no_later_choice() {
+    let w = World::new();
+    let (mut shop, hook, payers) = hooked(&w, 8).await;
+    hook.after_read("/directory", overtake(&w, &shop, &payers[5]).await);
+    let mut call = ListsCall::new(change_all(&payers));
+    assert!(shop.lists_turn(&mut call).await.unwrap().is_empty());
+    assert!(hook.fired());
+    let later = shop.queue_list(share(payers[0], "lno1later"));
+    later.await.unwrap();
+    let later = reserved(&shop, &payers[0]).await.msg_id;
+    let first = shop.lists_turn(&mut call).await.unwrap().remove(0);
+    assert_eq!(first.recipient, payers[0]);
+    assert_eq!(first.answer, Ok(Some(later)));
+    assert_eq!(counter(&w, &shop, &payers[0]).await, 2);
+}
+
 /// Alice's list ended with its delivery unknown: the call that sends it again.
 async fn send_again_to_alice(w: &World, shop: &mut Paykit) -> ListCall {
     let alice = w.alice_id();
@@ -717,25 +748,46 @@ async fn test_many_lists_sent_again_ask_nothing_after_an_unanswered_batch() {
 }
 
 /// Another copy of the shop publishes to a counterparty between two turns: the list the user has
-/// sent again to it goes above that version, as in a call of its own.
+/// sent again to it goes above that version, as in a call of its own. So does the withdrawal of a
+/// list that never left this copy, which has nothing to send only by the counter as it is then:
+/// without that one the withdrawal stays owed.
 #[tokio::test]
-async fn test_many_lists_sent_again_go_above_a_version_made_between_two_turns() {
-    let w = World::new();
-    let _buyer = w.wallet("wallet").await;
-    let mut shop = contacts_shop(&w, store()).await;
-    let alice = w.alice_id();
-    let again = send_again_to_alice(&w, &mut shop).await;
-    let mut calls = share_all(&payers(&w, 8));
-    calls.push(again);
-    let mut call = ListsCall::new(calls);
-    let from = w.router.log().len();
-    assert_eq!(messages(shop.lists_turn(&mut call).await.unwrap()).len(), 8);
-    assert_eq!(asked(&w, from, "records?collection"), 1);
-    let moves = overtake(&w, &shop, &alice).await;
-    moves();
-    messages(shop.lists_turn(&mut call).await.unwrap());
-    assert!(call.is_done());
-    assert_eq!(counter(&w, &shop, &alice).await, 3);
+async fn test_many_lists_go_above_a_version_made_between_two_turns() {
+    for (withdrawn, unread) in [(false, false), (true, false), (true, true)] {
+        let w = World::new();
+        let _buyer = w.wallet("wallet").await;
+        let mut shop = contacts_shop(&w, store()).await;
+        let alice = w.alice_id();
+        let withdrawal = ListCall::Withdraw { recipient: alice };
+        let last = if withdrawn {
+            let unsent = shop.queue_list(share(alice, "lno1first"));
+            unsent.await.unwrap();
+            withdrawal.clone()
+        } else {
+            send_again_to_alice(&w, &mut shop).await
+        };
+        let mut calls = share_all(&payers(&w, 8));
+        calls.push(last);
+        let mut call = ListsCall::new(calls);
+        let from = w.router.log().len();
+        assert_eq!(messages(shop.lists_turn(&mut call).await.unwrap()).len(), 8);
+        assert_eq!(asked(&w, from, "records?collection"), 1);
+        let moves = overtake(&w, &shop, &alice).await;
+        moves();
+        if unread {
+            w.bob.dispatch().fail_next(Fault::Error {
+                path: "/records/".into(),
+                code: ErrorCode::RateLimited,
+                current: serde_json::Value::Null,
+            });
+            assert_eq!(errors(shop.lists_turn(&mut call).await.unwrap()).len(), 1);
+            assert!(call.is_done());
+            call = ListsCall::new([withdrawal]);
+        }
+        messages(shop.lists_turn(&mut call).await.unwrap());
+        assert!(call.is_done());
+        assert_eq!(counter(&w, &shop, &alice).await, 3);
+    }
 }
 
 /// Another of the user's apps blocks a counterparty between two turns. The turn after the deny
@@ -1095,15 +1147,7 @@ async fn test_many_lists_let_other_calls_go_after_eight() {
         let at = shop.app().record_key(&target(&shop, to, 1)).unwrap();
         assert_eq!(w.bob.dispatch().record(&at).is_some(), place < 8);
     }
-    let mut endpoints = offered("lno1offer9");
-    for endpoint in endpoints.values_mut() {
-        endpoint.single_use = true;
-    }
-    let recipient = to[11];
-    let between = shop.queue_list(ListCall::Publish {
-        recipient,
-        endpoints,
-    });
+    let between = shop.queue_list(share_once(to[11], "lno1offer9"));
     between.await.unwrap();
     let refused = errors(shop.lists_turn(&mut call).await.unwrap());
     assert!(call.is_done());

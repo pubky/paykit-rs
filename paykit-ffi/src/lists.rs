@@ -120,7 +120,8 @@ pub struct ListAnswer {
     /// withdrawal is queued: its answer is missing, or the wallet stopped before it could tell.
     /// With any other error this call queued nothing for it, though a later `receive` can still
     /// bring the counterparty the list the wallet was given ([`NativeWallet::publish_list_to`]).
-    /// Making the same calls again is always safe, and answers with the message of each.
+    /// Calling again is safe only with the last wanted choice of each counterparty: an earlier one
+    /// would replace it.
     pub error: Option<WalletError>,
 }
 
@@ -390,10 +391,11 @@ impl NativeWallet {
     /// Each call gets its own answer, in the order given, with the ID of its message
     /// ([`ListAnswer`]). One that can't be made, also one with invalid input, keeps no other from
     /// being made, and no counterparty is asked or waited for here. Two calls for the same
-    /// counterparty follow each other as two single calls do. Calling again with the same calls
-    /// sends nothing twice. What refuses the whole call, such as `app_removed`, fails it. When the
-    /// wallet can't go on after some are done, as when it is closed, each of the others has that
-    /// error.
+    /// counterparty follow each other as two single calls do. Calling again is safe only with the
+    /// last wanted choice of each counterparty: an earlier one would replace it. A choice signed
+    /// already isn't signed again. What refuses the whole call, such as `app_removed`, fails it.
+    /// When the wallet can't go on after some are done, as when it is closed, each of the others
+    /// has that error.
     ///
     /// Eight lists are a turn of their own, so every other call, such as a payment or a `receive`,
     /// waits for the ones under way and goes before the rest. A cancelled Kotlin coroutine leaves
