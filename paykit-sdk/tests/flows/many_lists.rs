@@ -13,12 +13,14 @@ use crate::publishing::{
     ask_shop, contacts_shop, give_up_withdrawal, lists_signed_to, offered, target, unknown_list,
     unknown_shown, version,
 };
+use crate::resume::SilentHomeserver;
 use crate::sends::{asked, nobody};
 use paykit_lib::records::ListPublicationRecord;
 use paykit_sdk::{
     AppScopes, HeldForUserReason, ListAnswer, ListCall, ListsCall, MessageDelivery, Paykit,
     PaykitConfig, PaykitError, Refusal, UserConfirmed, LISTS_REFRESH_MS,
 };
+use pubky_dispatch_client::app::HomeserverReader;
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
@@ -734,15 +736,20 @@ impl Transport for NoAnswer {
 /// Drop the next turn of `call` while its batch is on its way.
 async fn drop_turn(shop: &mut Paykit, through: &NoAnswer, call: &mut ListsCall) {
     through.armed.store(true, Ordering::SeqCst);
-    let on_its_way = async {
-        while through.armed.load(Ordering::SeqCst) {
+    drop_turn_once(shop, call, || !through.armed.load(Ordering::SeqCst)).await;
+}
+
+/// Drop the next turn of `call` where it waits once `stuck` holds.
+async fn drop_turn_once(shop: &mut Paykit, call: &mut ListsCall, stuck: impl Fn() -> bool) {
+    let waits = async {
+        while !stuck() {
             tokio::task::yield_now().await;
         }
     };
     tokio::select! {
         biased;
         made = shop.lists_turn(call) => panic!("{made:?}"),
-        () = on_its_way => {}
+        () = waits => {}
     }
 }
 
@@ -835,6 +842,32 @@ async fn test_many_lists_dropped_turn_tells_what_was_decided() {
     let decided = call.decided();
     assert!(refused(&decided[1]), "{decided:?}");
     assert_eq!(decided.iter().flatten().count(), 1);
+}
+
+/// The Dispatch refuses the app, and the turn is dropped while the app looks up whether the user
+/// removed it: each list has the refusal as its answer already.
+#[tokio::test]
+async fn test_many_lists_dropped_turn_tells_what_the_dispatch_refused() {
+    let w = World::new();
+    let base = store();
+    let shop = contacts_shop(&w, Arc::clone(&base)).await;
+    let id = shop.app_id();
+    drop(shop);
+    let homeserver = SilentHomeserver::new(&w);
+    let reads = Arc::clone(&homeserver) as Arc<dyn HomeserverReader>;
+    let mut shop = w.load_with_homeserver(&w.bob, base, id, reads).await;
+    let to = payers(&w, 5);
+    messages(queue(&mut shop, &to, share_all(&to)).await);
+
+    w.bob.dispatch().revoke(id).unwrap();
+    homeserver.silence(Some(w.bob_id()));
+    let mut call = ListsCall::new(change_all(&to));
+    let looks_up = || homeserver.asked.load(Ordering::SeqCst) > 0;
+    drop_turn_once(&mut shop, &mut call, looks_up).await;
+    let decided = call.decided().into_iter().flatten();
+    let refused = decided.filter(|one| one.answer.is_err());
+    let refused: Vec<_> = refused.map(|one| one.recipient).collect();
+    assert_eq!(refused, to);
 }
 
 /// While a write of an earlier call still gets no answer, a call for many tries that once more,

@@ -1291,17 +1291,18 @@ impl Paykit {
             }
         }
         Box::pin(self.queue_turn(turn, alone, run, &mut call.turn)).await;
-        let mut answers = std::mem::take(&mut call.turn);
         let refused = |one: &ListAnswer| one.answer.clone().err().filter(refuses_app);
-        if let Some(error) = answers.iter().flatten().find_map(refused) {
-            // The Dispatch no longer takes this app, for whomever a list is.
+        if let Some(error) = call.turn.iter().flatten().find_map(refused) {
+            // The Dispatch no longer takes this app, for whomever a list is. The answers stay in
+            // the call while this waits: the turn can be dropped here too.
             let told = self.told_if_removed(error).await;
-            let answers = answers.iter_mut().flatten();
+            let answers = call.turn.iter_mut().flatten();
             for one in answers.filter(|one| refused(one).is_some()) {
                 one.answer = Err(told.clone());
             }
             call.run.failed = Some(told);
         }
+        let answers = std::mem::take(&mut call.turn);
         if answers.iter().any(Option::is_none) {
             call.refused = answers.into();
             return Ok(Vec::new());
