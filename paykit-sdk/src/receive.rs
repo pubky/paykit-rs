@@ -4877,21 +4877,27 @@ impl Paykit {
     pub(crate) async fn deny_list_now(
         &mut self,
     ) -> crate::error::Result<(Vec<[u8; 32]>, Option<FeedPosition>)> {
-        self.before_deny_list().await?;
+        self.before_deny_list(false).await?;
         let answer = self.app.allow_list_with_head().await;
         self.take_deny_list(answer).await
     }
 
-    /// What goes before the request of a [`Paykit::deny_list_now`].
+    /// What goes before the request of a [`Paykit::deny_list_now`]. A caller that may drop the
+    /// answer has the copy count as not known until one is kept (`unknown_until_kept`): the next
+    /// send or payment that would go by it reads the lists first (Paykit spec 8.1, "Messages
+    /// already queued").
     ///
     /// # Errors
     ///
     /// What refuses the read: nothing is asked then.
-    pub(crate) async fn before_deny_list(&mut self) -> crate::error::Result<()> {
+    pub(crate) async fn before_deny_list(
+        &mut self,
+        unknown_until_kept: bool,
+    ) -> crate::error::Result<()> {
         if self.floor_write_is_kept().await? {
             return Err(crate::floor::unreadable_floor());
         }
-        self.before_lists().await
+        self.before_lists(unknown_until_kept).await
     }
 
     /// Take the `answer` to the request of a [`Paykit::deny_list_now`]. The copy is as old as
@@ -4928,7 +4934,7 @@ impl Paykit {
     ) -> crate::error::Result<
         std::result::Result<pubky_dispatch_client::client::answers::AllowList, AppError>,
     > {
-        self.before_lists().await?;
+        self.before_lists(false).await?;
         let answer = self.app.allow_list_with_head().await;
         Ok(self.with_owed_denies(answer).await.map(|(lists, _)| lists))
     }
@@ -4938,15 +4944,19 @@ impl Paykit {
     /// marked behind the lists first (`lf`), and only the commit that keeps the read
     /// (`record_lists`) clears the mark: a read that fails, isn't kept, or is kept only by the
     /// client never leaves a stored request judged on a copy older than the client's (Paykit
-    /// spec 8.1, "When it is judged"; Paykit wire 4.1).
+    /// spec 8.1, "When it is judged"; Paykit wire 4.1). With `unknown_until_kept` nothing at all
+    /// is judged on the copy until then ([`Paykit::before_deny_list`]).
     ///
     /// # Errors
     ///
     /// [`crate::Refusal::AppRemoved`] in a removed app, or the mark's commit.
-    async fn before_lists(&mut self) -> crate::error::Result<()> {
+    async fn before_lists(&mut self, unknown_until_kept: bool) -> crate::error::Result<()> {
         self.refuse_removed()?;
         let mut behind = Tx::default();
         behind.put(key::FLAGGED_BEHIND, &true)?;
+        if unknown_until_kept {
+            behind.delete(key::LISTS_READ);
+        }
         self.local_commit(behind).await?;
         self.lists_asked_at = self.now();
         Ok(())

@@ -17,8 +17,10 @@ use serde_json::{json, Value};
 
 use crate::certificate::{is_not_now, list, renew, store_bundle};
 use crate::common::{
-    inject_raw_value, inject_value_sealed_at, list_version, FinishRestore, World, HOUR_MS,
+    inject_raw_value, inject_value_sealed_at, list_version, FinishRestore, World, BOB_ORIGIN,
+    HOUR_MS,
 };
+use crate::pushes::Inbox;
 
 pub(crate) fn terms() -> AllowanceTerms {
     AllowanceTerms::from_json(&json!({
@@ -1374,7 +1376,7 @@ async fn test_allowances_acceptance_in_the_outbox_never_delivered() {
     let acceptance = Box::pin(own_acceptance_recorded(&mut wallet, &mine)).await;
     let msg_id = wallet
         .app_mut()
-        .queue_stored(acceptance.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .queue_stored(acceptance.plaintext(), ReplyGrantOnRelease::IfOwed, false)
         .await
         .unwrap();
     wallet.flush().await.unwrap();
@@ -6446,7 +6448,9 @@ async fn crossing_end_held(how: SendsHeld) {
         assert_eq!(Box::pin(taken(&mut shop, "paykit.allowance_end")).await, 0);
     }
     Box::pin(release_sends(&w, &mut wallet, how)).await;
+    let to_bob = Inbox::of(&w, &w.bob, BOB_ORIGIN);
     wallet.receive(None).await.unwrap();
+    assert_eq!(to_bob.pushes(), [true], "{how:?}");
     assert!(wallet
         .app()
         .protocol_scan("paykit", b"eo/")
@@ -12268,7 +12272,7 @@ async fn place_competing_proposal(change: PendingChange) {
     Box::pin(records_proposal(&mut shop, &other, &id)).await;
     let msg_id = shop
         .app_mut()
-        .queue_stored(other.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .queue_stored(other.plaintext(), ReplyGrantOnRelease::IfOwed, true)
         .await
         .unwrap();
     assert_eq!(msg_id, other.message().msg_id);
@@ -12426,13 +12430,13 @@ async fn test_pending_proposal_conflict_restore_preserves_the_first_proposal_and
     Box::pin(records_proposal(&mut shop, &p2, &id)).await;
     let original_id = wallet
         .app_mut()
-        .queue_stored(p.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .queue_stored(p.plaintext(), ReplyGrantOnRelease::IfOwed, true)
         .await
         .unwrap();
     wallet.flush().await.unwrap();
     let before = wallet.backup().await.unwrap();
     shop.app_mut()
-        .queue_stored(p2.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .queue_stored(p2.plaintext(), ReplyGrantOnRelease::IfOwed, true)
         .await
         .unwrap();
     shop.flush().await.unwrap();
@@ -14370,7 +14374,7 @@ async fn held_pending_replies(by: PendingReplyCase) {
     // The shop receives the original envelope before either counterparty app responds.
     let original_id = wallet
         .app_mut()
-        .queue_stored(p.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .queue_stored(p.plaintext(), ReplyGrantOnRelease::IfOwed, true)
         .await
         .unwrap();
     assert_eq!(original_id, p.message().msg_id);
@@ -14713,7 +14717,7 @@ async fn held_pending_replies(by: PendingReplyCase) {
         Box::pin(records_proposal(&mut shop, &second, &id)).await;
         let msg_id = shop
             .app_mut()
-            .queue_stored(second.plaintext(), ReplyGrantOnRelease::IfOwed)
+            .queue_stored(second.plaintext(), ReplyGrantOnRelease::IfOwed, true)
             .await
             .unwrap();
         assert_eq!(msg_id, second.message().msg_id);

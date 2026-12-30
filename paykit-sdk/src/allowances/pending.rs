@@ -683,7 +683,7 @@ impl Paykit {
                 }
                 // Queue first. A stop before the local release still leaves the identical
                 // signed original recoverable from the applied delete.
-                let queued = (self.app).queue_stored(msg.plaintext(), ReplyGrantOnRelease::IfOwed);
+                let queued = self.queue_from_record(&msg, ReplyGrantOnRelease::IfOwed);
                 match queued.await {
                     Ok(id) => Some((id, batch.retirement)),
                     Err(pubky_dispatch_client::app::AppError::Refused(

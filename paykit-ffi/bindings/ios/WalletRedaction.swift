@@ -215,6 +215,12 @@ extension InviteCodeStatus: CustomStringConvertible, CustomDebugStringConvertibl
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
+extension ListAnswer: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "ListAnswer(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
 extension ListEndpoint: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "ListEndpoint(<redacted>)" }
     public var debugDescription: String { description }
@@ -331,6 +337,12 @@ extension PaymentOptions: CustomStringConvertible, CustomDebugStringConvertible,
 
 extension PaymentResult: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "PaymentResult(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension PeerAnswer: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "PeerAnswer(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
@@ -463,6 +475,12 @@ extension RequestDraft: CustomStringConvertible, CustomDebugStringConvertible, C
 
 extension RequestId: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "RequestId(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension RequestLists: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "RequestLists(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
@@ -847,6 +865,12 @@ extension KeyEvent: CustomStringConvertible, CustomDebugStringConvertible, Custo
 
 extension LimitPeriod: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "LimitPeriod(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension ListCall: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "ListCall(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }

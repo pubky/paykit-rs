@@ -221,23 +221,23 @@ async fn many_contacts(lab: &Lab) -> TestResult {
     for count in SIZES {
         let costs = Box::pin(journey(lab, count)).await?;
         println!("{count} contacts: {costs:?}");
-        let [added, shared, _, withdrawn, withdrawals_sent, removed] = &costs;
+        let [added, shared, lists_sent, withdrawn, withdrawals_sent, removed] = &costs;
         let contacts = count as u64;
-        // One listing reads the counters, and may read the own directory first; a few are read
-        // one by one.
+        // One listing reads the counters, after the own directory; a few are read one by one.
         let counters = if count < 4 { contacts } else { 2 };
         let lists = counters + contacts.div_ceil(ENTRIES);
         let batches = contacts.div_ceil(ENTRIES);
         let turns = batches.div_ceil(AT_ONCE);
         // More than four contacts: one read of the lists, and only what is there is written.
         let read = u64::from(count > 4);
-        for (cost, most, rounds) in [
+        for (cost, requests, rounds) in [
             (added, batches, turns),
-            (shared, lists + 1, shared.own),
-            (withdrawn, lists, withdrawn.own),
+            // Sharing looks at the deny list first.
+            (shared, lists + 1, lists + 1),
+            (withdrawn, lists, lists),
             (removed, read + batches, read + turns),
         ] {
-            assert!(cost.own <= most, "{count} contacts: {} of {most}", cost.own);
+            assert_eq!(cost.own, requests, "{count} contacts");
             // Only the batches of a turn go at the same time, and no contact's server is asked.
             assert_eq!((cost.rounds, cost.theirs), (rounds, 0));
         }
@@ -253,10 +253,13 @@ async fn many_contacts(lab: &Lab) -> TestResult {
                 "{shared:?} {withdrawn:?}"
             );
         }
-        // One request to each contact, as many at the same time as there are places.
-        assert_eq!(withdrawals_sent.theirs, contacts);
+        // One request to each contact, as many at the same time as there are places. Before the
+        // first message to a contact, four more look its service up.
         let turns = contacts.div_ceil(PEERS_ASKED_AT_ONCE as u64);
-        assert!(withdrawals_sent.rounds <= turns, "{withdrawals_sent:?}");
+        for (cost, each) in [(lists_sent, 5), (withdrawals_sent, 1)] {
+            assert_eq!((cost.own, cost.theirs), (0, each * contacts));
+            assert!(cost.rounds <= each * turns, "{count} contacts: {cost:?}");
+        }
         of_each.push(costs.map(|cost| cost.store_calls / contacts));
     }
     let [_, some, many] = &of_each[..] else {

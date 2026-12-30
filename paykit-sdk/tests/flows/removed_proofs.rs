@@ -19,6 +19,7 @@ use crate::common::{
 use crate::list_reads::ReadStore;
 use crate::message_size::Recording;
 use crate::period_payments::{by_user, january, subscribed};
+use crate::pushes::Inbox;
 use crate::removed_app::remove;
 use crate::restore_held::reply_grants;
 
@@ -168,7 +169,8 @@ async fn payer_record(w: &World, app: &Paykit) -> ([u8; 32], ActivityRecord) {
 #[tokio::test]
 async fn test_removed_proofs_never_sent_goes_once_from_an_app_approved_later() {
     // The wallet paid and recorded its proof, and was removed before it sent it. The user's new
-    // app sends one, once: the payee shows the payment, credits it and is told nothing else.
+    // app sends one, once and with no push: the payee shows the payment, credits it and is told
+    // nothing else.
     for what in EVERY_KIND {
         let w = World::new();
         let mut wallet = w.wallet("wallet").await;
@@ -178,7 +180,9 @@ async fn test_removed_proofs_never_sent_goes_once_from_an_app_approved_later() {
         assert_eq!(proofs(&mut shop).await, 0, "{what:?}");
         assert!(proven(&shop).await.is_empty(), "{what:?}");
 
+        let to_bob = Inbox::of(&w, &w.bob, BOB_ORIGIN);
         let mut phone = app(&w, "phone").await;
+        assert_eq!(to_bob.pushes(), [false], "{what:?}");
         assert_eq!(proofs(&mut shop).await, 1, "{what:?}");
         let record = the_payment(&w, &shop).await;
         assert!(shop.confirm_payment(&record).await.unwrap().is_some());

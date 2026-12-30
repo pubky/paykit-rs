@@ -359,15 +359,17 @@ async fn given_up_in_the_first_turn(world: &World) -> TestResult {
         );
     }
 
-    // One given up before its turn came does nothing.
-    let (held, ()) = tokio::join!(wallet.lend(async |_| ()), async {
+    // One given up before its turn came does nothing. The wallet is held until it is given up.
+    let (given_up, until) = tokio::sync::oneshot::channel();
+    let (held, ()) = tokio::join!(wallet.lend(async |_| until.await), async {
         tokio::select! {
             biased;
             removed = wallet.remove_peers(peers.clone()) => panic!("{removed:?}"),
             () = std::future::ready(()) => {}
         }
+        given_up.send(()).unwrap();
     });
-    held?;
+    held??;
     assert!(wallet.admits(peers[0].clone()).await?);
     wallet.shutdown().await?;
     Ok(())

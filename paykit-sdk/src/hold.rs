@@ -1650,8 +1650,8 @@ impl Paykit {
                         )
                         .await?;
                     }
-                    let (plaintext, grant) = (stored.plaintext(), ReplyGrantOnRelease::IfOwed);
-                    match self.app.queue_stored(plaintext, grant).await {
+                    let queued = self.queue_from_record(stored, ReplyGrantOnRelease::IfOwed);
+                    match queued.await {
                         Ok(msg_id) => {
                             if let Err(error) =
                                 self.send_message(&msg_id, Initiator::Automatic).await
@@ -1866,18 +1866,16 @@ impl Paykit {
         })
     }
 
-    /// Queue `stored`, a message this app signed that a record stores, again with its signed
-    /// plaintext, to be sent right after the call ([`Paykit::send_owed_ends`]). One the client
-    /// refuses for good, or as not this app's own, is neither queued nor told, and isn't
-    /// asked for again; a store failure is the call's error. `reply_grant` says whether its
-    /// delivery may write the recipient's reply grant.
+    /// Queue `stored` again ([`Paykit::queue_from_record`]), to be sent right after the call
+    /// ([`Paykit::send_owed_ends`]). One the client refuses for good, or as not this app's
+    /// own, is neither queued nor told, and isn't asked for again; a store failure is the
+    /// call's error.
     pub(crate) async fn queue_stored_again(
         &mut self,
         stored: &paykit_lib::records::StoredMessage,
         reply_grant: ReplyGrantOnRelease,
     ) -> Result<()> {
-        let queued = (self.app).queue_stored(stored.plaintext(), reply_grant);
-        match queued.await {
+        match self.queue_from_record(stored, reply_grant).await {
             Ok(msg_id) => {
                 if let Err(error) = self.send_message(&msg_id, Initiator::Automatic).await {
                     crate::pay::unless_stop(error)?;

@@ -2125,7 +2125,7 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "paykit-browser"
-version = "0.2.0-rc16"
+version = "0.2.0-rc17"
 dependencies = [
  "chacha20poly1305 0.10.1",
  "futures-channel",
@@ -2150,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "paykit-browser-harness"
-version = "0.2.0-rc16"
+version = "0.2.0-rc17"
 dependencies = [
  "js-sys",
  "paykit-browser",
@@ -2166,7 +2166,7 @@ dependencies = [
 
 [[package]]
 name = "paykit-ffi"
-version = "0.2.0-rc16"
+version = "0.2.0-rc17"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2195,7 +2195,7 @@ dependencies = [
 
 [[package]]
 name = "paykit-lib"
-version = "0.2.0-rc16"
+version = "0.2.0-rc17"
 dependencies = [
  "paykit-lib",
  "proc-macro2",
@@ -2208,7 +2208,7 @@ dependencies = [
 
 [[package]]
 name = "paykit-router"
-version = "0.2.0-rc16"
+version = "0.2.0-rc17"
 dependencies = [
  "bitcoin",
  "lightning-invoice",
@@ -2220,7 +2220,7 @@ dependencies = [
 
 [[package]]
 name = "paykit-sdk"
-version = "0.2.0-rc16"
+version = "0.2.0-rc17"
 dependencies = [
  "futures-util",
  "miniz_oxide",
@@ -2378,7 +2378,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=94dbb698b533f19361ba771d9d11f34f6df4b794#94dbb698b533f19361ba771d9d11f34f6df4b794"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=1375e56bd70215db18ff7fc8f1a2ca943be44612#1375e56bd70215db18ff7fc8f1a2ca943be44612"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2410,7 +2410,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-client"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=94dbb698b533f19361ba771d9d11f34f6df4b794#94dbb698b533f19361ba771d9d11f34f6df4b794"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=1375e56bd70215db18ff7fc8f1a2ca943be44612#1375e56bd70215db18ff7fc8f1a2ca943be44612"
 dependencies = [
  "blake3",
  "bytes",
@@ -2418,6 +2418,7 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "getrandom 0.3.4",
+ "h2",
  "http-body-util",
  "httpdate",
  "hyper",
@@ -2438,7 +2439,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-core"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=94dbb698b533f19361ba771d9d11f34f6df4b794#94dbb698b533f19361ba771d9d11f34f6df4b794"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=1375e56bd70215db18ff7fc8f1a2ca943be44612#1375e56bd70215db18ff7fc8f1a2ca943be44612"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -2457,7 +2458,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-harness"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=94dbb698b533f19361ba771d9d11f34f6df4b794#94dbb698b533f19361ba771d9d11f34f6df4b794"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=1375e56bd70215db18ff7fc8f1a2ca943be44612#1375e56bd70215db18ff7fc8f1a2ca943be44612"
 dependencies = [
  "axum",
  "futures-util",
@@ -2476,7 +2477,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-signer"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=94dbb698b533f19361ba771d9d11f34f6df4b794#94dbb698b533f19361ba771d9d11f34f6df4b794"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=1375e56bd70215db18ff7fc8f1a2ca943be44612#1375e56bd70215db18ff7fc8f1a2ca943be44612"
 dependencies = [
  "pubky-dispatch-client",
  "pubky-dispatch-core",
@@ -2749,6 +2750,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -3558,7 +3560,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "swap-protocol"
 version = "0.1.0"
-source = "git+https://github.com/coreyphillips/pubky-swap?rev=53362a6f4d7da6de076e40f655601d3764056068#53362a6f4d7da6de076e40f655601d3764056068"
+source = "git+https://github.com/coreyphillips/pubky-swap?rev=30b0eaeb963ca71670d00f9af9c69338c0329be7#30b0eaeb963ca71670d00f9af9c69338c0329be7"
 dependencies = [
  "pubky-dispatch-client",
  "pubky-dispatch-core",

@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 
 use crate::common::{store, ListsStore, World};
 
-fn offer() -> ExtensionKind {
+pub(crate) fn offer() -> ExtensionKind {
     ExtensionKind::new("paykit-cap.offer").unwrap()
 }
 
@@ -20,20 +20,20 @@ fn prefix() -> ExtensionPrefix {
     ExtensionPrefix::parse("paykit-cap").unwrap()
 }
 
-fn body(n: u64) -> Map<String, Value> {
+pub(crate) fn body(n: u64) -> Map<String, Value> {
     json!({ "price": "1.5", "n": n })
         .as_object()
         .cloned()
         .unwrap()
 }
 
-fn handling() -> PaykitConfig {
+pub(crate) fn handling() -> PaykitConfig {
     PaykitConfig::default().with_extension_kinds(vec![offer()])
 }
 
 /// Bob's shop holding `paykit_request`, `paykit_contacts` and `paykit_ext:paykit-cap`, on `store`, with `config`,
 /// taking alice's messages.
-async fn shop_on(w: &World, config: PaykitConfig, store: Arc<dyn StateStore>) -> Paykit {
+pub(crate) async fn shop_on(w: &World, config: PaykitConfig, store: Arc<dyn StateStore>) -> Paykit {
     let mut shop = w
         .join_with(
             &w.bob,
@@ -53,7 +53,7 @@ async fn shop_on(w: &World, config: PaykitConfig, store: Arc<dyn StateStore>) ->
 }
 
 /// Alice's app holding `paykit_pay`, `paykit_contacts` and `paykit_ext:paykit-cap`.
-async fn sender(w: &World) -> Paykit {
+pub(crate) async fn sender(w: &World) -> Paykit {
     sender_on(w, PaykitConfig::default(), store()).await
 }
 

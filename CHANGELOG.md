@@ -9,29 +9,74 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ### Contacts and lists
 
-- One call for many contacts, such as after an import or when a profile is deleted:
-  `NativeWallet.keepPeers` adds them and `removePeers` removes them with their reply
-  grants. In the SDK that is a `PeersCall`, made in turns with `Paykit::peers_turn`.
-  Each contact gets its own answer (`PeerAnswer`), and one that fails keeps no other
-  from being done. The calls for one contact stay as they are.
-- One call for many lists: `NativeWallet.queueLists` (`ListsCall` and
-  `Paykit::lists_turn` in the SDK) shares a Private Payment List with each contact or
-  withdraws it, for one `flush` afterwards. A `ListAnswer` has the `msgId` of the list
-  or withdrawal, so `messageDelivery` tells after the `flush` which contacts got it. The
-  host guide says how to read it ("When the user signs out").
-- For 200 contacts, adding them takes 25 requests instead of 200, removing them 50
-  instead of 400, and sharing a list with each or withdrawing it fewer than 30 instead
-  of 400. Any other call, such as a payment or a `receive`, waits for eight of them at
-  most. As a rule, a Dispatch that doesn't answer is waited for once in the whole call.
-- Sending to many contacts right after they were added takes about 180 store calls for
-  each of them. It took more for each, the more there were. And a `receive` that another
-  call cuts short no longer looks at every list that is still on its way.
 - Removing more than four contacts in one call reads the lists first and removes only what
   is there: 200 contacts take 26 requests instead of 50. If that read fails, nothing is
   removed or kept for later, and the host makes the call again.
 - A call for many contacts sends up to four requests at the same time, so adding 200 waits
   for 7 round trips instead of 25, and takes 46 commits of the wallet's store instead of
   275. Any other call, such as a payment, waits for one such round at most.
+
+### Messages
+
+- Only a Payment Request, an Allowance proposal, a cancellation and the end of an
+  Allowance ask the recipient's Dispatch for a push (Paykit spec 5). Every message
+  did, so a phone could show an alert for lists, acceptances, proofs and receipts
+  too. A Dispatch also takes only 20 messages to push a minute from one sender, so
+  after a burst of payments acceptances and proofs arrived up to a minute late.
+  A message queued again from the copy a record keeps follows the same rule.
+
+### Push notifications
+
+- `registerPush`, `reregisterPush` and `rotatePushKey` no longer hold up the wallet
+  while the push relay answers, up to its time limit when it doesn't: a payment made
+  meanwhile goes on at once. While one of them waits for Dispatch, another call waits
+  for the step under way, and no longer for the whole registration. A step is at most
+  one write, with a look at the wallet's own entry right before it where it needs one.
+  A payment needs the wallet more than once, so it can wait for more than one step.
+  Only the first read that a restore owes is still made whole before the other call
+  goes on.
+- Of two push calls the later one stands, in the order the app makes them. So
+  `unregisterPush`, or another registration, made while a registration waits for the
+  relay goes ahead of it. The earlier call is then refused with `client_not_now`, or
+  fails as the relay does: the host guide says when not to repeat it.
+- Closing the wallet or signing out ends a push call that waits. A cancelled Kotlin
+  coroutine now ends a registration after the step under way. A cancelled Swift task
+  doesn't, and a removal goes on in both.
+- If a push call was interrupted or the relay failed, and the user still wants alerts,
+  call `registerPush` with the current device token. It finishes a registration and a
+  rotation alike. If the user turned alerts off, call `unregisterPush` until it
+  succeeds, whichever call was interrupted.
+
+### Wallet bindings
+
+- A call made at the very moment the wallet closes always answers `Closed`. In rare
+  cases it never returned.
+
+## [0.2.0-rc17] - 2026-12-30
+
+Seventeenth published build of Paykit v0.2, for integration work. It is not the launch build.
+
+### Contacts and lists
+
+- One call for many contacts, such as after an import or when a profile is deleted:
+  `NativeWallet.keepPeers` adds them and `removePeers` removes them with their reply
+  grants. In the SDK that is a `PeersCall`, made in turns with `Paykit::peers_turn`.
+  Each contact gets its own answer (`PeerAnswer`), and as a rule one that fails keeps
+  no other from being done. The calls for one contact stay as they are.
+- One call for many lists: `NativeWallet.queueLists` (`ListsCall` and
+  `Paykit::lists_turn` in the SDK) shares a Private Payment List with each contact or
+  withdraws it, for one `flush` afterwards. A `ListAnswer` has the `msgId` of the list
+  or withdrawal, so `messageDelivery` tells after the `flush` what is known of its
+  delivery. Only `Accepted` is a sure yes. The host guide says how to read it ("When the
+  user signs out").
+- For 200 contacts, adding them takes 25 requests to the wallet's own Dispatch instead
+  of 200, removing them 50 instead of 400, and sharing a list with each or withdrawing it
+  fewer than 30 instead of 400. The `flush` still sends each contact its message. Any
+  other call, such as a payment or a `receive`, waits for eight of the contacts at most.
+  As a rule, a Dispatch that doesn't answer is waited for once in the whole call.
+- Sending to many contacts right after they were added takes about 180 store calls for
+  each of them. It took more for each, the more there were. And a `receive` that another
+  call cuts short no longer looks one by one at the lists that are still on their way.
 
 ### Payments
 
@@ -41,9 +86,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ### Stores and Dispatch
 
-- Dispatch is pinned to `94dbb698b533f19361ba771d9d11f34f6df4b794`, and
+- Dispatch is pinned to `1375e56bd70215db18ff7fc8f1a2ca943be44612`, and
   `pubky-swap` moves with it. The stores keep their versions, and the service
   needs no update.
+- A `receive` that stopped for another call, such as a payment, normally goes on
+  with the rest of the page it had instead of downloading it again. On a slow
+  connection that was most of the wait when many requests had arrived.
+- An app approved shortly before another one was removed gets the new keys as it
+  joins. Before, it could neither read nor write with them until the identity's
+  signer answered its request. Joining takes one more request. The signer can't
+  read rc16's record of a removal or renewal of an app that is still under way, so
+  finish it before updating.
+- The wallet uses HTTP/2 to its own Dispatch where the server offers it.
 
 ### Wallet bindings
 
@@ -52,8 +106,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   after the other read every request record twice.
 - `payment` reads one payment by its attempt, as `payments` shows it, without
   reading the others.
-- A call made at the very moment the wallet closes always answers `Closed`. In rare
-  cases it never returned.
 
 ## [0.2.0-rc16] - 2026-12-29
 

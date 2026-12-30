@@ -277,6 +277,8 @@ pub struct NativeWallet {
     pub(crate) home: Arc<dyn HistoryHomeserver>,
     /// What [`NativeWallet::update_history`] goes on with.
     pub(crate) history: std::sync::Mutex<Option<HistoryWork>>,
+    /// Held by the push call that makes turns: one at a time, except while the relay is asked.
+    pub(crate) push_turns: Arc<tokio::sync::Mutex<()>>,
     /// Which addresses that host contacts for another party's URL.
     pub(crate) relays: crate::relay::Relays,
     /// The app records of swap providers read while the wallet is open: one older than those isn't
@@ -334,6 +336,7 @@ impl NativeWallet {
             transport,
             home,
             history: std::sync::Mutex::default(),
+            push_turns: Arc::default(),
             relays,
             swap_records_seen: Default::default(),
         }))
@@ -641,16 +644,11 @@ impl NativeWallet {
         C: Send + 'static,
         A: Send + 'static,
     {
-        let caller = Arc::new(());
         let mut answers = Vec::new();
         loop {
-            let waited_for = Arc::downgrade(&caller);
             let made = self
-                .with_wallet(move |app| {
+                .turn(move |app| {
                     Box::pin(async move {
-                        if waited_for.strong_count() == 0 {
-                            return Err(WalletError::Closed);
-                        }
                         let answers = turn(app, &mut call).await?;
                         Ok((call, answers))
                     })
@@ -668,6 +666,29 @@ impl NativeWallet {
                 return Ok((answers, None));
             }
         }
+    }
+
+    /// [`Self::with_wallet`] for one turn of a call that makes several: it doesn't begin once
+    /// nobody waits for the call.
+    pub(crate) async fn turn<T, F>(&self, call: F) -> Result<T, WalletError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+    {
+        let caller = Arc::new(());
+        let waited_for = Arc::downgrade(&caller);
+        let made = self
+            .with_wallet(move |app| {
+                Box::pin(async move {
+                    if waited_for.strong_count() == 0 {
+                        return Err(WalletError::Closed);
+                    }
+                    call(app).await
+                })
+            })
+            .await;
+        drop(caller);
+        made
     }
 
     /// [`Self::with_wallet`] for a read of the feed, which `call` ends while one of the calls it
