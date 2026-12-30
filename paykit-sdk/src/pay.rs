@@ -12450,13 +12450,14 @@ impl Paykit {
         };
 
         // The floor's answer is kept before the lists' is: an unblock those show has this app
-        // raise the floor itself.
+        // raise the floor itself. Its only errors are wallet-wide stops, told before anything of
+        // the other answers is kept.
         let floor = match reads_floor {
             true => {
                 let read = reads.pop().ok_or_else(PaykitError::corrupt)?;
-                on_heap(|| self.take_floor_read(read.map_err(Into::into))).await
+                on_heap(|| self.take_floor_read(read.map_err(Into::into))).await?
             }
-            false => Ok(None),
+            false => None,
         };
         let mut reads = reads
             .into_iter()
@@ -12500,8 +12501,6 @@ impl Paykit {
                 Err(error) => Err(error),
             });
         }
-        // Its only errors are wallet-wide stops.
-        let floor = floor?;
         let mut judged: Vec<_> = shown
             .into_iter()
             .map(|shown| shown.map(|shown| (!shown).then(|| withheld(kind))))
