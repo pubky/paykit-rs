@@ -537,7 +537,7 @@ async fn change_comes_before_the_list(world: &World, change: Change) -> TestResu
     b.dispatches.silence(ROUTES[1]);
     let flushing = flush(&b.wallet);
     b.dispatches.asked(ROUTES[1], 1).await;
-    let told = b.told(msg_id).await?;
+    let told = b.told(msg_id.clone()).await?;
 
     let stopped = stop(&b.wallet, &b.stops).await;
     b.stops.came(1).await;
@@ -556,19 +556,29 @@ async fn change_comes_before_the_list(world: &World, change: Change) -> TestResu
     };
     let changing = queued(async move {
         match calls {
-            None => wallet.withdraw_list_from(to.into()).await,
-            Some(calls) => wallet.queue_lists(calls).await.map(drop),
+            None => wallet.withdraw_list_from(to.into()).await.map(|()| None),
+            Some(calls) => wallet.queue_lists(calls).await.map(|mut made| made.pop()),
         }
     });
     let changing = changing.await;
     b.stops.let_go();
     soon(stopped).await??;
-    soon(changing).await??;
+    let changed = soon(changing).await??;
     soon(told).await?;
     soon(flushing).await??;
     soon(b.wallet.flush()).await?;
-    let expected = usize::from(matches!(change, Change::Replace));
-    b.dispatches.asked(ROUTES[2], expected).await;
+    let replaced = matches!(change, Change::Replace);
+    b.dispatches.asked(ROUTES[2], usize::from(replaced)).await;
+    let old = b.wallet.message_delivery(msg_id).await?;
+    assert!(!is_accepted(&old), "{old:?}");
+    if let Some(changed) = changed {
+        assert!(changed.error.is_none(), "{:?}", changed.error);
+        if replaced {
+            let new = changed.msg_id.ok_or("no replacement")?;
+            let new = b.wallet.message_delivery(new).await?;
+            assert!(is_accepted(&new), "{new:?}");
+        }
+    }
     b.wallet.shutdown().await?;
     Ok(())
 }

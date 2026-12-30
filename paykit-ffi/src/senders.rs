@@ -71,7 +71,9 @@ pub(crate) struct Turns {
 
 impl Turns {
     /// The next turn: the first of a send somebody waits for, or else the first of all. It waits
-    /// for one while there is none, and loses none where that wait is dropped.
+    /// for one while there is none, and loses none where that wait is dropped. The others would wait
+    /// for ever only in a host that keeps waiting for sends to ever new contacts and never reads:
+    /// such a send is one action of the user with a few turns, and each receive takes all that wait.
     pub(crate) async fn next(&mut self) -> Option<Turn> {
         if self.count() == 0 {
             let turn = self.queue.recv().await?;
