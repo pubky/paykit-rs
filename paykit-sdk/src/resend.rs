@@ -414,16 +414,10 @@ impl Paykit {
         &self,
     ) -> Result<std::collections::BTreeSet<[u8; 32]>> {
         use crate::journal::Stage;
-        use crate::requests::{PayeeStatus, RequestStatus};
+        use crate::requests::PayeeStatus;
         let mut counterparties = std::collections::BTreeSet::new();
         for view in self.held_requests().await? {
-            if !matches!(
-                view.status,
-                RequestStatus::Paid
-                    | RequestStatus::Cancelled
-                    | RequestStatus::Rejected
-                    | RequestStatus::Expired
-            ) {
+            if view.asks_payee_again() {
                 counterparties.insert(view.request.payee);
             }
         }
