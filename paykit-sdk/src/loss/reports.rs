@@ -107,8 +107,9 @@ impl Paykit {
 
     /// [`Paykit::claim_and_own_identity`] with the record at `target` read at the same time
     /// (`App::read_record_claim_and_identity`): the first result, which the caller judges before
-    /// the other. Only a record shown not to be there has the call wait for the Homeserver: one that
-    /// is there, or can't be read, may end the attempt, and the Homeserver may stay silent.
+    /// the other. The call waits for the Dispatch alone: what the caller judges next can end the
+    /// attempt without the Homeserver, which may stay silent. An own `identity.json` that isn't
+    /// there by then is `None`, and an attempt that goes on reads it again.
     ///
     /// # Errors
     ///
@@ -120,9 +121,7 @@ impl Paykit {
     ) -> Result<(Result<RecordRead>, Result<ClaimAndIdentity>)> {
         let read = self
             .app
-            .read_record_claim_and_identity(target, claim_key, |record| {
-                record.as_ref().is_ok_and(crate::history::shows_none)
-            })
+            .read_record_claim_and_identity(target, claim_key, |_| false)
             .await;
         let (record, read) = read?;
         let read = self.note_claim_and_own_identity(claim_key, read).await;
