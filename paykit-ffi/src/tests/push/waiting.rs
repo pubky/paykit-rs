@@ -6,12 +6,14 @@ use super::{
     TestResult, RELAY_URL,
 };
 use crate::{
+    push::{ApnsEnv, PushPlatform},
     tests::{
         lookups::soon,
         periods::{paid, Wallets},
         wallet::enrolled_payer,
     },
     DeliveryEvent, LeaveOutcome, NativeWallet, PaymentOptions, WalletError, WalletPushRegistration,
+    WalletPushRelay,
 };
 use pubky_dispatch_harness::{Backend, World};
 use serde_json::Value;
@@ -56,9 +58,21 @@ fn until(met: impl Fn() -> bool) -> impl Future<Output = ()> {
 }
 
 fn register(wallet: &Arc<NativeWallet>, token: &str) -> Call<WalletPushRegistration> {
+    register_for(wallet, PushPlatform::Fcm, token)
+}
+
+fn register_for(
+    wallet: &Arc<NativeWallet>,
+    platform: PushPlatform,
+    token: &str,
+) -> Call<WalletPushRegistration> {
+    let relay = WalletPushRelay {
+        platform,
+        ..relay()
+    };
     let call = wallet
         .clone()
-        .register_push(relay(), RELAY_URL.into(), token.into());
+        .register_push(relay, RELAY_URL.into(), token.into());
     tokio::spawn(call)
 }
 
@@ -244,9 +258,9 @@ async fn removed_while_it_waits(world: &World, wait: Wait) -> TestResult {
     let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
     let others = Others::new(world, &scripted);
     let registering = others.registering(&wallet, wait).await;
-    let removing = tokio::spawn(wallet.clone().unregister_push());
+    let removing = wallet.clone().unregister_push();
     if wait == Wait::Relay {
-        soon(removing).await??;
+        soon(removing).await?;
         assert!(!registering.is_finished());
         others.go_on();
         refused(soon(registering).await?, "retry_later", "client_not_now")?;
@@ -255,8 +269,9 @@ async fn removed_while_it_waits(world: &World, wait: Wait) -> TestResult {
             .iter()
             .any(|e| matches!(e, DeliveryEvent::PushRegistered { .. })));
     } else {
+        let removing = begun(removing).await;
         others.go_on();
-        soon(removing).await??;
+        soon(removing).await?;
         // It may have been done before the removal.
         let _ = soon(registering).await?;
     }
@@ -283,6 +298,72 @@ fn test_push_removed_while_a_registration_waits_stays_removed_on_postgresql() {
     for wait in WAITS {
         run(Backend::Service, async move |world| {
             removed_while_it_waits(world, wait).await
+        });
+    }
+}
+
+/// A push call made while a registration waits for the relay.
+#[derive(Clone, Copy, PartialEq)]
+enum Later {
+    Removal,
+    OtherGateway,
+    /// Then one for the first gateway again, which doesn't reach the service.
+    OtherGatewayAndBack,
+}
+
+/// A removal, or a registration for another APNs gateway, stands from its beginning: a registration
+/// that waits for the relay meanwhile sets no handle, also when the service's answer to the later
+/// call is lost.
+async fn later_call_loses_its_answer(world: &World, later: Later) -> TestResult {
+    let removes = later == Later::Removal;
+    let root = tempfile::tempdir()?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
+    let others = Others::new(world, &scripted);
+    let begin = |env| register_for(&wallet, PushPlatform::Apns { env }, "device-token");
+    let waiting = others.waiting(&wallet, Wait::Relay, |_| begin(None)).await;
+    world.lose_answer("PUT", "/push");
+    let lost = if removes {
+        soon(wallet.clone().unregister_push()).await.err()
+    } else {
+        soon(begin(Some(ApnsEnv::Sandbox))).await?.err()
+    };
+    assert!(
+        matches!(lost, Some(WalletError::OutcomeUnknown { .. })),
+        "{lost:?}"
+    );
+    if later == Later::OtherGatewayAndBack {
+        world.unreachable("PUT", "/push");
+        assert!(soon(begin(None)).await?.is_err());
+    }
+    others.go_on();
+    refused(soon(waiting).await?, "retry_later", "client_not_now")?;
+    let before = scripted.handles_written();
+    assert!(before.iter().all(|handles| *handles == 0), "{before:?}");
+
+    // The host makes the later call again.
+    let handles = if removes {
+        soon(wallet.clone().unregister_push()).await?;
+        0
+    } else {
+        soon(begin(Some(ApnsEnv::Sandbox))).await??.handles
+    };
+    assert_eq!(handles, u64::from(!removes));
+    let written = scripted.handles_written();
+    assert!(written.len() > before.len());
+    assert_eq!(written.last(), Some(&usize::from(!removes)));
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_later_call_stands_though_its_answer_is_lost() {
+    for later in [
+        Later::Removal,
+        Later::OtherGateway,
+        Later::OtherGatewayAndBack,
+    ] {
+        run(Backend::Scripted, async move |world| {
+            later_call_loses_its_answer(world, later).await
         });
     }
 }
@@ -551,13 +632,14 @@ async fn registered_while_a_removal_waits(world: &World) -> TestResult {
     others.hold("GET", "/directory");
     let removing = tokio::spawn(wallet.clone().unregister_push());
     others.is_held().await;
-    let registering = register(&wallet, "device-token");
     // It comes to its turn after the removal, which waits for the service.
-    let early = tokio::time::timeout(Duration::from_millis(50), until(|| wallet.call_waits()));
-    let _ = early.await;
+    let again = wallet
+        .clone()
+        .register_push(relay(), RELAY_URL.into(), "device-token".into());
+    let registering = begun(again).await;
     others.go_on();
     soon(removing).await??;
-    assert_eq!(soon(registering).await??.handles, 1);
+    assert_eq!(soon(registering).await?.handles, 1);
     let handles = scripted.handles.lock().unwrap().clone();
     assert_eq!(handles.last().map(Vec::len), Some(1));
     let kept = wallet.clone().reregister_push(relay()).await?;
@@ -571,13 +653,20 @@ fn test_push_registered_while_a_removal_waits_stays_registered() {
     run(Backend::Scripted, registered_while_a_removal_waits);
 }
 
-/// Of two registrations with different device tokens, the later one stands.
-async fn registered_twice_at_once(world: &World) -> TestResult {
+/// Of two registrations with different device tokens, or for different APNs gateways, the later one
+/// stands.
+async fn registered_twice_at_once(world: &World, other_token: bool) -> TestResult {
     let root = tempfile::tempdir()?;
     let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
     let others = Others::new(world, &scripted);
-    let first = others.registering(&wallet, Wait::Relay).await;
-    let second = register(&wallet, "later-token");
+    let begin = |wallet: &_, token, env| register_for(wallet, PushPlatform::Apns { env }, token);
+    let earlier = |wallet: &_| begin(wallet, "device-token", None);
+    let first = others.waiting(&wallet, Wait::Relay, earlier).await;
+    let second = if other_token {
+        begin(&wallet, "later-token", None)
+    } else {
+        begin(&wallet, "device-token", Some(ApnsEnv::Sandbox))
+    };
     until(|| scripted.calls() == 2).await;
     others.go_on();
     refused(soon(first).await?, "retry_later", "client_not_now")?;
@@ -593,9 +682,17 @@ async fn registered_twice_at_once(world: &World) -> TestResult {
 
 #[test]
 fn test_push_registered_twice_at_once_keeps_the_later_one_on_scripted() {
-    run(Backend::Scripted, registered_twice_at_once);
+    for other_token in [true, false] {
+        run(Backend::Scripted, async move |world| {
+            registered_twice_at_once(world, other_token).await
+        });
+    }
 }
 #[test]
 fn test_push_registered_twice_at_once_keeps_the_later_one_on_postgresql() {
-    run(Backend::Service, registered_twice_at_once);
+    for other_token in [true, false] {
+        run(Backend::Service, async move |world| {
+            registered_twice_at_once(world, other_token).await
+        });
+    }
 }

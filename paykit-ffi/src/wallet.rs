@@ -277,8 +277,8 @@ pub struct NativeWallet {
     pub(crate) home: Arc<dyn HistoryHomeserver>,
     /// What [`NativeWallet::update_history`] goes on with.
     pub(crate) history: std::sync::Mutex<Option<HistoryWork>>,
-    /// Held by the push call that makes turns: one at a time, except while the relay is asked.
-    pub(crate) push_turns: Arc<tokio::sync::Mutex<()>>,
+    /// The turns of the push calls.
+    pub(crate) push_turns: crate::push::PushTurns,
     /// Which addresses that host contacts for another party's URL.
     pub(crate) relays: crate::relay::Relays,
     /// The app records of swap providers read while the wallet is open: one older than those isn't

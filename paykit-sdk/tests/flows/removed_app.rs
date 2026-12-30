@@ -587,9 +587,9 @@ async fn test_removed_app_is_refused_before_the_reload_of_a_failing_store() {
 #[tokio::test]
 async fn test_removed_app_found_by_the_first_read_of_a_restore_does_nothing_more() {
     // The app is removed between its restore and its first read, which confirms the own identity
-    // before anything else. That read learns of the removal, whether the client then asks for a
-    // new data epoch's keys, which the Dispatch refuses it, or not. The work after it never
-    // starts: its first step scans this app's block marks, and that scan would fail here.
+    // before anything else. That read learns of the removal and asks for nothing more, a new data
+    // epoch's keys included. The work after it never starts: its first step scans this app's
+    // block marks, and that scan would fail here.
     for (blocks, epoch_rises) in [(false, false), (false, true), (true, false), (true, true)] {
         let w = World::new();
         let scopes = AppScopes::new().pay().manage_contacts().build().unwrap();
@@ -628,9 +628,7 @@ async fn test_removed_app_found_by_the_first_read_of_a_restore_does_nothing_more
         }
         assert!(restored.app_removed());
         let after = w.router.log().split_off(sent);
-        let keys = |read: &String| read.starts_with("GET ") && read.ends_with("/keys");
-        assert_eq!(after.len(), usize::from(epoch_rises), "{after:?}");
-        assert!(after.iter().all(keys), "{after:?}");
+        assert!(after.is_empty(), "{after:?}");
     }
 }
 
