@@ -2,7 +2,8 @@
 
 use super::offers::{ListOffer, OfferNamed};
 use super::{
-    counter_unavailable, FirstDelivery, ListRecipient, ListReservation, Visit, HOUR, SCOPE,
+    counter_unavailable, FirstDelivery, IssueFor, ListRecipient, ListReservation, ListRun, Visit,
+    HOUR, SCOPE,
 };
 use crate::error::{PaykitError, Result};
 use crate::rail::ProofCheck;
@@ -773,14 +774,16 @@ impl Paykit {
 
     /// Send `issue` again for the requests it answers, while it is still the newest version
     /// the app reserved for this recipient. Once another copy of the app reserved a newer
-    /// one, the requests are left to that copy.
+    /// one, the requests are left to that copy. What it reads of the Dispatch is `run`'s.
     pub(super) async fn repeat_list(
         &mut self,
         recipient: &mut ListRecipient,
         issue: &ListReservation,
         report: Option<&ReceiveReport>,
+        run: &mut ListRun,
     ) -> Result<Visit> {
-        self.refuse_while_sends_held(&recipient.recipient).await?;
+        self.refuse_list_while_held(&recipient.recipient, run)
+            .await?;
         match self.app.delivery(&issue.id).await? {
             Some(Delivery::Accepted { .. }) => {}
             Some(_) => return Ok(Visit::Nothing),
@@ -798,11 +801,10 @@ impl Paykit {
         }
         self.own_identity_confirmed(false).await??;
         let generation = self.app.own_identity().generation();
-        if self
-            .repeated_base(&issue.recipient, issue.version()?, generation, report)
-            .await?
-            .is_none()
-        {
+        let to = &issue.recipient;
+        let base =
+            self.publication_base(to, generation, Some(issue), IssueFor::Answer, report, run);
+        if base.await?.is_none() {
             self.leave_requests(recipient).await?;
             return Ok(Visit::Asked);
         }

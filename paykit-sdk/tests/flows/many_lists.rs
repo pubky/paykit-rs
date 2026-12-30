@@ -10,7 +10,7 @@ use crate::list_delivery::share;
 use crate::list_renewals::break_counter;
 use crate::many_contacts::send_kept;
 use crate::publishing::{
-    contacts_shop, give_up_withdrawal, lists_signed_to, offered, target, unknown_list,
+    ask_shop, contacts_shop, give_up_withdrawal, lists_signed_to, offered, target, unknown_list,
     unknown_shown, version,
 };
 use crate::sends::{asked, nobody};
@@ -909,6 +909,76 @@ async fn shop_with_alice(w: &World, store: Arc<dyn StateStore>) -> Paykit {
     first.await.unwrap();
     assert!(queued(&shop).await.is_empty());
     shop
+}
+
+/// The Dispatch goes away once the withdrawal is prepared, and the list changed after it finds
+/// that out at the deny list. So the withdrawal isn't sent either: it goes with a later receive.
+#[tokio::test]
+async fn test_many_lists_prepared_before_the_dispatch_went_away_ask_it_nothing() {
+    let w = World::new();
+    let (mut shop, hook, payers) = hooked(&w, 1).await;
+    let mut alice = w.wallet("wallet").await;
+    alice.app_mut().invite(&w.bob_id()).await.unwrap();
+    let alice = alice.identity();
+    let first = shop.publish_list_to(alice, offered("lno1alice"));
+    first.await.unwrap();
+    w.clock.advance_ms(LISTS_REFRESH_MS);
+    let router = Arc::clone(&w.router);
+    hook.after_read("/records/", move || router.remove(BOB_ORIGIN));
+    let mut calls = withdraw_all(&[alice]);
+    calls.extend(change_all(&payers));
+    let from = w.router.log().len();
+    let refused = errors(shop.lists_turn(&mut ListsCall::new(calls)).await.unwrap());
+    assert!(hook.fired());
+    assert_eq!((asked(&w, from, "/allow"), asked(&w, from, "/ops")), (1, 0));
+    let [(0, withdrawal), (1, change)] = &refused[..] else {
+        panic!("{refused:?}");
+    };
+    assert!(
+        matches!(withdrawal, PaykitError::Client(_)),
+        "{withdrawal:?}"
+    );
+    assert!(
+        matches!(change.refusal(), Some(Refusal::NotNow(_))),
+        "{change:?}"
+    );
+
+    w.router.add_dispatch(BOB_ORIGIN, w.bob.dispatch());
+    assert_eq!(counter(&w, &shop, &alice).await, 1);
+    shop.receive(None).await.unwrap();
+    assert_eq!(counter(&w, &shop, &alice).await, 2);
+}
+
+/// Alice asked for a list newer than her first, so sharing the second with her again sends it
+/// once more. Without a Dispatch that waits no second time, before and after another list, and
+/// whether the deny list is due or the counter is read first.
+#[tokio::test]
+async fn test_many_lists_with_one_to_send_again_wait_once() {
+    let w = World::new();
+    let mut shop = shop_with_alice(&w, store()).await;
+    let to = payers(&w, 3);
+    messages(queue(&mut shop, &to[..1], share_all(&to[..1])).await);
+    let again = || vec![share(w.alice_id(), "lno1second")];
+    messages(queue(&mut shop, &[w.alice_id()], again()).await);
+    shop.flush().await.unwrap();
+    ask_shop(&w, &shop, Some(version(1)));
+    shop.app_mut().receive(None).await.unwrap();
+    w.router.remove(BOB_ORIGIN);
+    for (new, after) in to[1..].iter().zip([0, LISTS_REFRESH_MS]) {
+        w.clock.advance_ms(after);
+        let before = [share_all(&[*new]), again()].concat();
+        let behind = [again(), change_all(&to[..1])].concat();
+        for calls in [before, behind] {
+            let from = w.router.log().len();
+            let refused = errors(shop.lists_turn(&mut ListsCall::new(calls)).await.unwrap());
+            assert_eq!(refused.len(), 2);
+            assert_eq!(w.router.log().len(), from + 1, "{refused:?}");
+        }
+    }
+    w.router.add_dispatch(BOB_ORIGIN, w.bob.dispatch());
+    let from = w.router.log().len();
+    messages(queue(&mut shop, &[w.alice_id()], again()).await);
+    assert_eq!((asked(&w, from, "/ops"), asked(&w, from, "/inbox")), (0, 1));
 }
 
 /// The store can't tell how old the copy of the deny list is. Only a new list needs that, and

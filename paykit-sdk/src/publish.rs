@@ -82,8 +82,8 @@ enum IssueFor {
 #[derive(Default)]
 struct ListRun {
     /// The one look of this turn at the deny list ([`Paykit::look_at_deny_list`]), or why it
-    /// failed. A turn is one batch, so all its new lists are judged as at that moment, also if
-    /// the copy gets due before the last of them.
+    /// failed. A turn is one batch, so all its lists that need one are judged as at that moment,
+    /// also if the copy gets due before the last of them.
     deny: Option<Result<()>>,
     /// The endpoints of each list this app holds, by its counterparty, once one was compared
     /// with them in this turn ([`Paykit::refuse_reused_endpoint`]).
@@ -1180,11 +1180,12 @@ impl Paykit {
     /// calls do. Calling again with the same lists signs nothing new, and answers with the same
     /// messages. A call that is dropped leaves undone what its turns didn't hold.
     ///
-    /// A Dispatch that doesn't answer is waited for once in the whole call. A list whose batch
-    /// got no answer has that error ([`crate::PaykitError::kept_batch`]): it stays kept and goes
-    /// again by itself, and no further version for that counterparty is signed before it is
-    /// decided. Those whose counter is known are kept behind it. Every other list has the reason
-    /// the call stopped for as its answer: it stays owed, and a later call or receive brings it.
+    /// As a rule, a Dispatch that doesn't answer is waited for once in the whole call. A list
+    /// whose batch got no answer has that error ([`crate::PaykitError::kept_batch`]): it stays
+    /// kept and goes again by itself, and no further version for that counterparty is signed
+    /// before it is decided. Those whose counter is known are kept behind it. Every other list
+    /// has the reason the call stopped for as its answer: it stays owed, and a later call or
+    /// receive brings it.
     ///
     /// The new lists of a turn share one look at the deny list, so one may be judged on a copy
     /// that became due during that turn. If the look failed, that is the answer of each of them,
@@ -1208,7 +1209,7 @@ impl Paykit {
             .collect();
         let count = turn.len();
         // Other calls and the time since the last turn can have changed these. What stopped the
-        // call stays, so a Dispatch that doesn't answer is waited for once.
+        // call stays, so no later turn waits for a Dispatch that doesn't answer.
         let run = &mut call.run;
         (run.deny, run.offers, run.queued) = (None, None, None);
         if let Some((batch, _)) = run.unanswered {
@@ -2021,8 +2022,8 @@ impl Paykit {
                         }
                         answers::Reply::Wait => return Ok(Prepared::Visited(Visit::Nothing)),
                         answers::Reply::Repeat => {
-                            let visit = self.repeat_list(&mut recipient, prior, report).await?;
-                            return Ok(Prepared::Visited(visit));
+                            let repeated = self.repeat_list(&mut recipient, prior, report, run);
+                            return Ok(Prepared::Visited(repeated.await?));
                         }
                     }
                 }
@@ -2112,6 +2113,7 @@ impl Paykit {
     /// Reserve `versions`, each for another counterparty, in one batch that also queues their
     /// messages: the Dispatch applies it for all of them or for none (Paykit spec 8.4.1). Once a
     /// batch of the call is kept without an answer, it is kept behind that one at once, unsent.
+    /// It isn't made when the call lost the Dispatch in another way since `versions` were prepared.
     async fn reserve_versions<'a>(
         &mut self,
         versions: impl IntoIterator<Item = &'a SignedVersion>,
@@ -2133,7 +2135,10 @@ impl Paykit {
                 .keep_id_at(version.marker.clone())
                 .locals(version.applied.iter().cloned());
         }
-        if run.unanswered.is_some() {
+        if let Some(error) = run.stopped() {
+            if run.unanswered.is_none() {
+                return Err(error.clone());
+            }
             batch = batch.may_wait();
         }
         let reserved = self.submit(batch).await;
