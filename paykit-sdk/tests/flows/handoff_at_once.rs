@@ -10,7 +10,8 @@ use paykit_lib::derive::natural_key;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    AppScopes, AttemptId, PayOptions, PayOutcome, Paykit, PaykitError, RequestRef, Stage,
+    AppScopes, AttemptId, PayOptions, PayOutcome, Paykit, PaykitError, RequestRef, ResendSelection,
+    Stage,
 };
 use pubky_dispatch_client::app::{AppError, Collection as DispatchCollection, RecordTarget};
 use pubky_dispatch_client::error::TransportError;
@@ -547,6 +548,35 @@ async fn test_handoff_at_once_store_failure_beside_a_failed_deny_list_ends_the_r
     assert!(is_store_failure(&resumed), "{resumed:?}");
     assert!(!s.disk.withdraw_failing_get());
     assert_eq!(s.w.rail.pay_calls(&attempt), 1);
+}
+
+#[tokio::test]
+async fn test_handoff_at_once_a_failed_floor_has_the_deny_list_read_again() {
+    // The store fails as the floor's answer is taken, which ends the check without keeping the
+    // deny list that came too. If that shows that the phone blocked bob, the next message to him
+    // is refused though the copy from before is young (Paykit spec 8.1).
+    for blocks in [true, false] {
+        let mut s = Paying::new(How::Allowance).await;
+        let bob = s.w.bob_id();
+        let (w, request, disk) = (Arc::clone(&s.w), s.request, Arc::clone(&s.disk));
+        let mut phone = s.phone.take().unwrap();
+        let store_fails = move || disk.fail_get(b"p/paykit/fk", 0);
+        *s.reads.after_first.lock().unwrap() = Some(Box::new(store_fails));
+        s.arm_at_attempted(&s.how.reads(), None, move || {
+            if blocks {
+                let block = Writes::Blocks;
+                aside(move || async move { block.run(&mut phone, &w, &request, None).await });
+            }
+        });
+        let outcome = s.pays().await;
+        let case = format!("blocks {blocks}: {outcome:?}");
+        assert!(is_store_failure(&outcome), "{case}");
+        s.assert_asked_once(&case);
+        s.reads.arm(Vec::new());
+        let selection = ResendSelection::default().with_accepted_from_ms(0);
+        let asked = s.wallet.request_resend(bob, selection).await;
+        assert_eq!(asked.is_err(), blocks, "{case}: {asked:?}");
+    }
 }
 
 #[tokio::test]

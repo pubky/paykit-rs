@@ -12427,7 +12427,9 @@ impl Paykit {
         }
         let reads_lists = automatic || self.deny_copy_for_user(&entry.payee).await?.is_none();
         let lists_refused = match reads_lists {
-            true => self.before_deny_list().await.err(),
+            // A stop the floor's answer tells of drops the deny list that came beside it, which
+            // may show a new block.
+            true => self.before_deny_list(reads_floor).await.err(),
             false => None,
         };
         if let Some(stop) = lists_refused.as_ref().filter(|error| stops_resume(error)) {
