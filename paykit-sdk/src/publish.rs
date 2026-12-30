@@ -97,9 +97,9 @@ struct ListRun {
     /// once, so nothing else in it queues or withdraws a list for them, and to withdraw a
     /// message that left the queue meanwhile does nothing.
     queued: Option<Vec<OwedMessage>>,
-    /// The generation of which one listing showed every counter of this app
+    /// The listing that decides the counters of this app in this call
     /// ([`Paykit::list_counters_for`]).
-    listed: Option<u64>,
+    listed: Option<Listed>,
     /// Why no further version can be prepared in this call, whomever it is for: the own
     /// `identity.json` or the Dispatch can't be read now, or the Dispatch takes no write. The
     /// first counterparty waited for it, and no other does.
@@ -108,6 +108,16 @@ struct ListRun {
     /// one is settled. The later ones are kept behind it at once ([`OpBatch::may_wait`]), and no
     /// counter is read for them.
     unanswered: Option<([u8; 16], crate::PaykitError)>,
+}
+
+/// One listing of every counter of this app, in the generation it was made in.
+#[derive(Clone, Copy)]
+struct Listed {
+    generation: u64,
+    /// Made by an earlier call of this handle. It decides only counters this app holds. That one
+    /// isn't there says nothing of now, so a first version needs a listing of its own call or a
+    /// read (Paykit spec 8.4.1 step 2).
+    earlier: bool,
 }
 
 impl ListRun {
@@ -1363,6 +1373,8 @@ impl Paykit {
         if !alone && (versions.len() > 1 || run.listed.is_some()) {
             if let Some(crate::PaykitError::Client(error)) = &error {
                 if refuses_the_batch(error) && !none_goes_now(error) {
+                    // Another copy of the app may have moved more of them.
+                    self.counters_listed = None;
                     versions.clear();
                     for at in places.drain(..) {
                         outcomes[at].1 = None;
@@ -1411,23 +1423,46 @@ impl Paykit {
             .map(|issue| issue.id))
     }
 
-    /// List this app's counters once in a call, when at least [`LISTED_FROM`] versions of the turn
-    /// need theirs. A listing that stops early, as when another of the identity's apps writes
+    /// List this app's counters once, when at least [`LISTED_FROM`] versions of the turn need
+    /// theirs. A listing that stops early, as when another of the identity's apps writes
     /// meanwhile, decides nothing: the turn's counters are read one by one then, and the next
     /// turn's listing goes on. One that fails ends the call's reads, whatever the error: a read
     /// for each counterparty would get the same answer.
+    ///
+    /// A complete listing serves the later calls of this handle too, in its generation, for the
+    /// counters this app holds ([`Listed::earlier`]). It read them from the service, and the app's
+    /// own writes and the feed keep them current. If one moved without the app knowing, nothing is
+    /// written over it: each version is conditioned on the write it was built on, so its batch is
+    /// refused and queues nothing, and its lists then go on counters read again (Paykit spec
+    /// 8.4.1). More may have moved, so that also ends the use of the listing. A move, a change of
+    /// the identity's key and a provider loss each begin another generation, and a restored app is
+    /// loaded anew.
     async fn list_counters_for(&mut self, owed: &[(usize, ListRecipient)], run: &mut ListRun) {
         let generation = self.app.own_identity().generation();
-        if run.stopped().is_some() || run.listed == Some(generation) || !self.holds(SCOPE) {
+        let listed = |listed: Listed| listed.generation == generation && !listed.earlier;
+        if run.stopped().is_some() || run.listed.is_some_and(listed) || !self.holds(SCOPE) {
             return;
         }
-        let mut needed = 0;
+        let (mut needed, mut first) = (0, 0);
         for (_, choice) in owed {
             let at = key::list_reservation(&choice.recipient);
             let held = self.local_get::<ListReservation>(&at).await;
-            needed += usize::from(!matches!(held, Ok(Some(issue)) if issue.signs(choice)));
+            let held = held.as_ref().ok().and_then(Option::as_ref);
+            if held.is_some_and(|issue| issue.signs(choice)) {
+                continue;
+            }
+            needed += 1;
+            first += usize::from(held.is_none_or(|issue| issue.generation < generation));
         }
         if needed < LISTED_FROM {
+            return;
+        }
+        let earlier = self.counters_listed == Some(generation);
+        run.listed = earlier.then_some(Listed {
+            generation,
+            earlier,
+        });
+        if earlier && first < LISTED_FROM {
             return;
         }
         // The generation the counters are of (Paykit spec 8.4.1 step 1).
@@ -1448,18 +1483,26 @@ impl Paykit {
         let listed = self.app.list_collection(&collection()).await;
         let generation = self.app.own_identity().generation();
         match listed {
-            Ok(page) => run.listed = (!page.more).then_some(generation),
+            Ok(page) if page.more => {}
+            Ok(_) => {
+                self.counters_listed = Some(generation);
+                run.listed = Some(Listed {
+                    generation,
+                    earlier: false,
+                });
+            }
             // As a counter that can't be read now (`Paykit::read_counter`).
             Err(AppError::Transport(_)) => run.failed = Some(counter_unavailable().into()),
             Err(error) => run.failed = Some(error.into()),
         }
     }
 
-    /// The counter at `key` as this call's listing left it, by the checks of a read of its own:
+    /// The counter at `key` as the listing left it, by the checks of a read of its own:
     /// the publisher's write, bound to its key, and no older than one this app holds
-    /// ([`Paykit::publication_at`]); or none, for the `first` version of a generation, when the
-    /// listing covered the key without showing it (Dispatch spec 10.3.1, "Absence") and nothing
-    /// this app holds contradicts that. `None` when it isn't decided: the counter is read then.
+    /// ([`Paykit::publication_at`]); or none, for the `first` version of a generation, when a
+    /// listing of this call covered the key without showing it (Dispatch spec 10.3.1, "Absence")
+    /// and nothing this app holds contradicts that. `None` when it isn't decided: the counter is
+    /// read then.
     /// The write that follows is conditioned on this version, so a counter that changed since
     /// refuses it (Paykit spec 8.4.1).
     async fn listed_base(
@@ -2470,8 +2513,8 @@ impl Paykit {
     /// Current counter and unknown members for a new list, with the conditions its batch
     /// carries. One that repeats an earlier version additionally names the exact application
     /// of the app's newest, and has no base (`None`) once the app reserved a newer one
-    /// ([`Paykit::repeated_base`]). Once `run` listed every counter, one is read again only if
-    /// the listing doesn't decide it ([`Paykit::listed_base`]).
+    /// ([`Paykit::repeated_base`]). Once every counter was listed for `run`, one is read again
+    /// only if the listing doesn't decide it ([`Paykit::listed_base`]).
     async fn publication_base(
         &mut self,
         recipient: &[u8; 32],
@@ -2504,7 +2547,8 @@ impl Paykit {
         let target = target(&self.app_id(), recipient, generation);
         let key = self.app.record_key(&target)?;
         let first = previous.is_none_or(|issue| issue.generation < generation);
-        if run.listed == Some(generation) {
+        if let Some(listed) = run.listed.filter(|listed| listed.generation == generation) {
+            let first = first && !listed.earlier;
             if let Some((counter, unknown)) = self.listed_base(&key, first).await? {
                 return Ok(Some((counter, unknown, Vec::new())));
             }

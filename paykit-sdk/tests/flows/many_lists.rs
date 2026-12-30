@@ -7,7 +7,7 @@ use crate::common::{
 };
 use crate::crash::{every_commit, load};
 use crate::list_delivery::share;
-use crate::list_renewals::break_counter;
+use crate::list_renewals::{break_counter, follow, moved};
 use crate::many_contacts::send_kept;
 use crate::publishing::{
     ask_shop, contacts_shop, give_up_withdrawal, lists_signed_to, offered, target, unknown_list,
@@ -128,7 +128,8 @@ async fn queued(shop: &Paykit) -> BTreeSet<String> {
     queued.into_iter().map(|message| message.msg_id).collect()
 }
 
-/// A shop whose reads go through the returned hook, with a list shared with each payer.
+/// A shop whose reads go through the returned hook, with a list shared with each payer. It was
+/// opened again since, so it listed its counters in no call yet.
 async fn hooked(w: &World, count: usize) -> (Paykit, Arc<ReadHook>, Vec<[u8; 32]>) {
     hooked_on(w, store(), count).await
 }
@@ -143,23 +144,37 @@ async fn hooked_on(
     let through = Arc::clone(&hook) as Arc<dyn Transport>;
     let scopes = AppScopes::new().request().build().unwrap();
     let config = PaykitConfig::default();
+    let on = Arc::clone(&store);
     let mut shop = w
-        .join_through(&w.bob, "shop", scopes, config, store, through)
+        .join_through(&w.bob, "shop", scopes, config, on, Arc::clone(&through))
         .await;
     let payers = payers(w, count);
     messages(queue(&mut shop, &payers, share_all(&payers)).await);
+    let id = shop.app_id();
+    drop(shop);
+    let shop = w.load_with_transport(&w.bob, store, id, through).await;
     (shop, hook, payers)
 }
 
 /// The next version of the counter of `to`, as another copy of the shop would reserve it: it is
 /// applied when the returned function is called.
 async fn overtake(w: &World, shop: &Paykit, to: &[u8; 32]) -> impl FnOnce() + Send + 'static {
-    let at = target(shop, to, 1);
-    let key = shop.app().record_key(&at).unwrap();
     let mut issue = reserved(shop, to).await;
     issue.counter += 1;
+    reserve_elsewhere(w, shop, issue)
+}
+
+/// `issue`, as another copy of the shop would reserve it for a message of its own: it is applied
+/// when the returned function is called.
+fn reserve_elsewhere(
+    w: &World,
+    shop: &Paykit,
+    mut issue: ListPublicationRecord,
+) -> impl FnOnce() + Send + 'static {
     issue.msg_id = "123e4567-e89b-42d3-a456-426614174000".into();
     issue.message_hash = [9; 32];
+    let at = target(shop, &issue.recipient, 1);
+    let key = shop.app().record_key(&at).unwrap();
     let write = put_sealed_at(&w.bob, shop, &at, &issue.to_json().unwrap(), &key);
     let keys = w.bob.identity().app_keys("shop");
     let service = Arc::clone(w.bob.dispatch());
@@ -194,15 +209,28 @@ async fn each_reserved_once(
 
 /// Four new lists or more take one listing in place of a read for each counter, and every one is
 /// signed once: the same calls again answer with the same messages and ask the Dispatch nothing.
+/// The calls after that take no listing for the counters the app holds, until it is opened again.
 #[tokio::test]
 async fn test_many_lists_read_the_counters_with_one_listing() {
     let w = World::new();
-    let mut shop = contacts_shop(&w, store()).await;
+    let base = store();
+    let mut shop = contacts_shop(&w, Arc::clone(&base)).await;
     let payers = payers(&w, 12);
-    for (calls, version) in [(share_all as fn(&_) -> _, 1), (change_all, 2)] {
+    for version in 1..=4 {
+        if version == 3 {
+            let id = shop.app_id();
+            drop(shop);
+            shop = load(&w, &w.bob, Arc::clone(&base), id).await;
+        }
+        let calls = if version % 2 == 1 {
+            share_all
+        } else {
+            change_all
+        };
         let from = w.router.log().len();
         let sent = messages(queue(&mut shop, &payers, calls(&payers)).await);
-        assert_eq!(asked(&w, from, "records?collection"), 1);
+        let listings = if version % 2 == 1 { 1 } else { 0 };
+        assert_eq!(asked(&w, from, "records?collection"), listings);
         assert_eq!(counters_read(&w, from), 0);
         assert_eq!(BTreeSet::from_iter(sent.clone()), queued(&shop).await);
         for to in &payers {
@@ -285,6 +313,82 @@ async fn test_many_lists_counter_moved_after_the_listing_is_read_again() {
     assert_eq!(asked(&w, from, "/ops"), 9);
     assert_eq!(counters_read(&w, from), 7);
     each_reserved_once(&w, &shop, &payers, [5, 6], answers).await;
+}
+
+/// Another copy of the app moves a counter between two calls, and the app hasn't heard of it. The
+/// second call takes no listing, and its batch, built on the version the app knew, is refused
+/// whole: nothing goes over the other copy's version. Each list then goes out on its counter
+/// read again. More can have moved, so the next call lists them all.
+#[tokio::test]
+async fn test_many_lists_counter_moved_between_two_calls_is_not_overwritten() {
+    let w = World::new();
+    let mut shop = contacts_shop(&w, store()).await;
+    let payers = payers(&w, 8);
+    messages(queue(&mut shop, &payers, share_all(&payers)).await);
+    let moves = overtake(&w, &shop, &payers[5]).await;
+    moves();
+    let from = w.router.log().len();
+    let answers = queue(&mut shop, &payers, change_all(&payers)).await;
+    assert_eq!(asked(&w, from, "records?collection"), 0);
+    // The refused batch and its eight lists.
+    assert_eq!(asked(&w, from, "/ops"), 9);
+    assert_eq!(counters_read(&w, from), 8);
+    each_reserved_once(&w, &shop, &payers, Some(5), answers).await;
+    for listings in [1, 0] {
+        let from = w.router.log().len();
+        let calls = if listings == 1 { share_all } else { change_all };
+        messages(queue(&mut shop, &payers, calls(&payers)).await);
+        assert_eq!(asked(&w, from, "records?collection"), listings);
+        assert_eq!(asked(&w, from, "/ops"), 1);
+    }
+}
+
+/// Another copy of the app published to counterparties this app never had a list for, after this
+/// one listed its counters. That listing doesn't show that they have none (Dispatch spec 10.3.1,
+/// "Absence"): a few are read one by one, and for four or more the call takes a listing of its own.
+#[tokio::test]
+async fn test_many_lists_listing_of_an_earlier_call_shows_no_first_version() {
+    for new in [1, 4] {
+        let w = World::new();
+        let mut shop = contacts_shop(&w, store()).await;
+        let payers = payers(&w, 8);
+        let (known, others) = payers.split_at(8 - new);
+        messages(queue(&mut shop, known, share_all(known)).await);
+        for to in others {
+            let mut first = reserved(&shop, &known[0]).await;
+            first.recipient = *to;
+            reserve_elsewhere(&w, &shop, first)();
+        }
+        let from = w.router.log().len();
+        let answers = queue(&mut shop, &payers, change_all(&payers)).await;
+        let (listings, reads) = if new == 1 { (0, 1) } else { (1, 0) };
+        assert_eq!(asked(&w, from, "records?collection"), listings);
+        assert_eq!(counters_read(&w, from), reads);
+        assert_eq!(asked(&w, from, "/ops"), 1);
+        each_reserved_once(&w, &shop, &payers, None, answers).await;
+    }
+}
+
+/// A listing counts for the generation it was made in: after the account moved, the first call
+/// for lists that have a counter there takes a listing of its own.
+#[tokio::test]
+async fn test_many_lists_listing_counts_for_its_generation() {
+    let w = World::new();
+    let mut shop = contacts_shop(&w, store()).await;
+    let payers = payers(&w, 4);
+    messages(queue(&mut shop, &payers, share_all(&payers)).await);
+    let _next = moved(&w, w.bob.dispatch(), 2);
+    follow(&mut shop).await;
+    for (n, to) in payers.iter().enumerate() {
+        let list = share(*to, &format!("lno1moved{n}"));
+        shop.queue_list(list).await.unwrap();
+    }
+    for (calls, listings) in [(share_all as fn(&_) -> _, 1), (change_all, 0)] {
+        let from = w.router.log().len();
+        messages(queue(&mut shop, &payers, calls(&payers)).await);
+        assert_eq!(asked(&w, from, "records?collection"), listings);
+        assert_eq!(counters_read(&w, from), 0);
+    }
 }
 
 /// A write of another copy during the listing ends it early, so it decides nothing. The counters
