@@ -20,10 +20,12 @@ use std::collections::{BTreeSet, VecDeque};
 
 use pubky_dispatch_client::app::{AppError, OpBatch, Refusal as ClientRefusal};
 use pubky_dispatch_core::admission::PeerReason;
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{OpKind, MAX_BATCH_ENTRIES};
 
 use crate::error::Result;
-use crate::paykit::{refuses_app, Paykit};
+use crate::paykit::{client_stopped, refuses_app, Paykit};
+use crate::receive::LossLists;
 
 /// What a call for several contacts came to for one of them ([`Paykit::peers_turn`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -42,33 +44,12 @@ pub struct PeerAnswer {
 enum Change {
     /// Keep the contact as a peer.
     Keep,
-    /// Remove both reasons it is admitted for (Dispatch spec 7), whatever the app's copy of the
-    /// lists shows: that copy can be older than the Dispatch's, and a contact left out by
-    /// mistake would stay admitted.
+    /// Remove each reason it is admitted for (Dispatch spec 7).
     Remove,
 }
 
-impl Change {
-    fn ops(self, pubky: [u8; 32]) -> Vec<OpKind> {
-        let (kept, reply) = (PeerReason::Kept, PeerReason::Reply);
-        let remove = |reason| OpKind::AllowDelete { pubky, reason };
-        match self {
-            Self::Keep => vec![OpKind::AllowPut {
-                pubky,
-                reason: kept,
-            }],
-            Self::Remove => vec![remove(kept), remove(reply)],
-        }
-    }
-
-    /// How many contacts one batch holds.
-    fn at_once(self) -> usize {
-        match self {
-            Self::Keep => MAX_BATCH_ENTRIES,
-            Self::Remove => MAX_BATCH_ENTRIES / 2,
-        }
-    }
-}
+/// What a contact can be admitted for (Dispatch spec 7). Each takes an operation to remove.
+const REASONS: [PeerReason; 2] = [PeerReason::Kept, PeerReason::Reply];
 
 /// A call that adds or removes many contacts, as after an import or when a profile is deleted:
 /// the contacts still to go, and what the turns so far say of the others ([`Paykit::peers_turn`]).
@@ -81,6 +62,9 @@ pub struct PeersCall {
     /// A batch is kept without an answer: the later ones are kept behind it at once, with no
     /// request of their own ([`OpBatch::may_wait`]).
     waits: bool,
+    /// A removal has read the Dispatch's lists, so the app's copy of them tells what each contact is
+    /// there for, also after a call between two turns changed that.
+    listed: bool,
 }
 
 impl PeersCall {
@@ -93,9 +77,13 @@ impl PeersCall {
     /// Remove each of `contacts` for the user: its kept reason and its reply grant, so that its
     /// messages are refused again (`allow.delete`; Dispatch spec 7). A contact on the deny list
     /// stays there, and one that isn't there, or only for one of the reasons, is removed as well.
-    /// Nothing is said to the contacts, and none of them is asked. A batch that removes something
-    /// which isn't there counts against the Dispatch's control rate, of 60 a minute, once for all
-    /// its contacts (Dispatch wire 6.4, 9.2).
+    /// Nothing is said to the contacts, and none of them is asked.
+    ///
+    /// With more contacts than one batch holds for both reasons, the call reads the Dispatch's
+    /// lists first and removes only what is there: a batch that removes something which isn't
+    /// counts against the Dispatch's control rate, of 60 a minute (Dispatch wire 6.4, 9.2). A grant
+    /// that another of the identity's apps writes while the call is made can stay, as one written
+    /// right after it does.
     #[must_use]
     pub fn remove(contacts: &[[u8; 32]]) -> Self {
         Self::new(contacts, Change::Remove)
@@ -111,6 +99,7 @@ impl PeersCall {
             left: left.collect(),
             alone: 0,
             waits: false,
+            listed: false,
         }
     }
 
@@ -123,7 +112,7 @@ impl PeersCall {
 
 /// Whether `error`, of a batch that isn't kept, refuses what the batch holds: nothing of it
 /// applied, and it isn't sent again. One entry can be the reason, so the others are written
-/// without it.
+/// without it, unless [`none_goes_now`].
 pub(crate) fn refuses_the_batch(error: &AppError) -> bool {
     matches!(
         error,
@@ -131,20 +120,36 @@ pub(crate) fn refuses_the_batch(error: &AppError) -> bool {
     )
 }
 
-/// Whether `error`, of a batch that isn't kept, says that the Dispatch takes no write of the app
-/// now, so that the next batch of the call would come to the same: it gave no answer, a batch
-/// kept from an earlier call goes first and still can't, or it no longer takes this app.
+/// Whether `error`, of a batch that isn't kept, says that no write of the app goes now, so that the
+/// next batch of the call would come to the same:
+/// - the Dispatch gave no answer, or a batch kept from an earlier call goes first and still can't;
+/// - the client is stopped or paused;
+/// - the Dispatch refuses the caller, whatever a batch holds (Dispatch wire 7.6). For a missing
+///   permission too: the batches of a call need the same one.
 pub(crate) fn none_goes_now(error: &AppError) -> bool {
-    matches!(error, AppError::Ahead { .. } | AppError::Transport(_))
-        || error.kept_batch().is_none() && refuses_app(&error.clone().into())
+    if error.kept_batch().is_some() {
+        return false;
+    }
+    let refuses_the_caller = matches!(
+        error.code(),
+        Some(ErrorCode::BadSignature | ErrorCode::NotAdmitted | ErrorCode::PermissionMissing)
+    );
+    let of_the_client = crate::PaykitError::from(error.clone());
+    matches!(
+        error,
+        AppError::Ahead { .. } | AppError::Transport(_) | AppError::Alarm(_)
+    ) || refuses_the_caller
+        || client_stopped(&of_the_client)
+        || refuses_app(&of_the_client)
 }
 
 impl Paykit {
-    /// Make the next turn of `call`: one batch, in one request, with up to eight contacts to add
-    /// or up to four to remove (Dispatch wire 6.4), so 200 contacts take 25 requests or 50. Call
-    /// it again until `call` is done, and let whatever else waits for the app go first each
-    /// time: so a payment and a read wait for one turn, and not for a whole import. A turn may
-    /// send one earlier batch again before its own.
+    /// Make the next turn of `call`: one batch, in one request, with up to eight contacts
+    /// (Dispatch wire 6.4), so 200 contacts take 25 requests. A contact to remove that is there for
+    /// both reasons counts twice, and a removal of more than four reads the lists first, in its
+    /// first turn. Call it again until `call` is done, and let whatever else waits for the app go
+    /// first each time: so a payment and a read wait for one turn, and not for a whole import. A
+    /// turn may send one earlier batch again before its own.
     ///
     /// ```
     /// # use paykit_sdk::{Paykit, PeerAnswer, PeersCall};
@@ -169,12 +174,13 @@ impl Paykit {
     /// # Errors
     ///
     /// For the turn, with nothing written and `call` as it was: [`crate::Refusal::ScopeMissing`]
-    /// without `paykit_manage_contacts`, [`crate::Refusal::AppRemoved`], and the first read's
-    /// failure. For a contact, in its answer: the Dispatch client's, such as a full limit of kept
-    /// peers. A change without an answer may have been applied, and otherwise stays kept and goes
-    /// again by itself ([`crate::PaykitError::kept_batch`]). Refused then, as a full limit
-    /// refuses it, it is lost for all the contacts of its batch, also for those there was room
-    /// for ([`pubky_dispatch_client::app::AppEvent::BatchRefused`]): make a call for them again.
+    /// without `paykit_manage_contacts`, [`crate::Refusal::AppRemoved`], and the failure of the
+    /// first read or of a removal's read of the lists. For a contact, in its answer: the Dispatch
+    /// client's, such as a full limit of kept peers. A change without an answer may have been
+    /// applied, and otherwise stays kept and goes again by itself
+    /// ([`crate::PaykitError::kept_batch`]). Refused then, as a full limit refuses it, it is lost
+    /// for all the contacts of its batch, also for those there was room for
+    /// ([`pubky_dispatch_client::app::AppEvent::BatchRefused`]): make a call for them again.
     pub async fn peers_turn(&mut self, call: &mut PeersCall) -> Result<Vec<PeerAnswer>> {
         // A delivery operation for the whole turn (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
@@ -182,34 +188,66 @@ impl Paykit {
         Box::pin(self.first_read_before_writing()).await?;
         self.require_manage_contacts()?;
         let at_once = match call.alone {
-            0 => call.change.at_once(),
+            0 => MAX_BATCH_ENTRIES,
             _ => 1,
         };
-        let group: Vec<_> = call.left.iter().take(at_once).copied().collect();
-        if group.is_empty() {
+        let contacts: Vec<_> = call.left.iter().take(at_once).copied().collect();
+        if contacts.is_empty() {
             return Ok(Vec::new());
         }
+        let listed = match call.change {
+            Change::Keep => false,
+            Change::Remove => self.lists_tell(call).await?,
+        };
         let (mut batch, mut added) = (OpBatch::new(), Vec::new());
-        for contact in &group {
-            for op in call.change.ops(*contact) {
-                batch = batch.op(op);
+        // How many of the contacts are in this batch.
+        let mut group = 0;
+        for contact in contacts {
+            let ops = match call.change {
+                Change::Keep => {
+                    // Nothing of a contact admitted already was refused.
+                    if matches!(self.app.admits(&contact).await, Ok(false)) {
+                        added.push(contact);
+                    }
+                    vec![OpKind::AllowPut {
+                        pubky: contact,
+                        reason: PeerReason::Kept,
+                    }]
+                }
+                Change::Remove => {
+                    let there = if listed {
+                        self.app.allow_reasons(&contact).await?
+                    } else {
+                        REASONS.to_vec()
+                    };
+                    let remove = |reason| OpKind::AllowDelete {
+                        pubky: contact,
+                        reason,
+                    };
+                    there.into_iter().map(remove).collect()
+                }
+            };
+            if batch.len() + ops.len() > MAX_BATCH_ENTRIES {
+                break;
             }
-            // Nothing of a contact admitted already was refused.
-            if call.change == Change::Keep && matches!(self.app.admits(contact).await, Ok(false)) {
-                added.push(*contact);
-            }
+            group += 1;
+            batch = ops.into_iter().fold(batch, OpBatch::op);
         }
         if call.waits {
             batch = batch.may_wait();
         }
-        let written = Box::pin(self.submit(batch)).await.map(drop);
-        let mut decided = group.len();
+        let written = match batch.is_empty() {
+            true => Ok(()),
+            false => Box::pin(self.submit(batch)).await.map(drop),
+        };
+        let mut decided = group;
         if let Err(error) = &written {
             call.waits |= error.kept_batch().is_some();
             if none_goes_now(error) {
                 decided = call.left.len();
-            } else if group.len() > 1 && refuses_the_batch(error) {
-                call.alone = group.len();
+            } else if group > 1 && refuses_the_batch(error) {
+                call.alone = group;
+                call.listed = false;
                 return Ok(Vec::new());
             }
         }
@@ -226,5 +264,88 @@ impl Paykit {
                 answer: answer.clone(),
             })
             .collect())
+    }
+
+    /// Whether a removal goes by the Dispatch's lists, read now unless `call` has read them. Not
+    /// where one batch takes both reasons of every contact left, so that a read would only be one
+    /// request more; nor while the lists don't tell what a contact will be there for:
+    /// - a batch of an earlier call is kept, which may add it again once it goes;
+    /// - a provider loss still owes the new service the lists (Dispatch spec 12.6).
+    ///
+    /// # Errors
+    ///
+    /// The read's: nothing is removed on what the app held before.
+    async fn lists_tell(&mut self, call: &mut PeersCall) -> Result<bool> {
+        if self.app.keeps_batches().await? || self.loss_lists().await? != LossLists::Settled {
+            return Ok(false);
+        }
+        if !call.listed && call.left.len() * REASONS.len() > MAX_BATCH_ENTRIES {
+            Box::pin(self.allow_list()).await?;
+            call.listed = true;
+        }
+        Ok(call.listed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pubky_dispatch_client::app::Alarm;
+    use pubky_dispatch_client::error::{ClientError, TransportError};
+
+    use super::*;
+
+    fn answered(code: ErrorCode) -> AppError {
+        AppError::Dispatch(ClientError::Dispatch {
+            status: 400,
+            code,
+            message: String::new(),
+            current: serde_json::Value::Null,
+            known_version: None,
+            retry_after: None,
+            head_present: false,
+        })
+    }
+
+    fn kept(error: AppError) -> AppError {
+        let error = Box::new(error);
+        AppError::Kept {
+            batch_id: [1; 16],
+            error,
+        }
+    }
+
+    #[test]
+    fn test_contacts_error_that_refuses_every_write_ends_the_call() {
+        for error in [
+            AppError::Alarm(Alarm::Equivocation { version: 1 }),
+            AppError::Refused(ClientRefusal::Stopped),
+            AppError::Refused(ClientRefusal::Paused),
+            AppError::Refused(ClientRefusal::Left),
+            AppError::Refused(ClientRefusal::Gone),
+            AppError::Refused(ClientRefusal::RecoveryRequired { generation: 2 }),
+            AppError::Transport(TransportError::Timeout),
+            answered(ErrorCode::NotCurrent),
+            answered(ErrorCode::CertExpired),
+            answered(ErrorCode::BadSignature),
+            answered(ErrorCode::NotAdmitted),
+            answered(ErrorCode::PermissionMissing),
+        ] {
+            assert!(none_goes_now(&error), "{error:?}");
+            // Kept, the batch goes again by itself, and the later ones are kept behind it.
+            assert!(!none_goes_now(&kept(error.clone())), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn test_contacts_error_about_an_entry_ends_no_call() {
+        for error in [
+            answered(ErrorCode::QuotaExceeded),
+            answered(ErrorCode::BadRequest),
+            AppError::Refused(ClientRefusal::Usage("an entry".into())),
+        ] {
+            assert!(!none_goes_now(&error), "{error:?}");
+            assert!(refuses_the_batch(&error), "{error:?}");
+            assert!(!refuses_the_batch(&kept(error.clone())), "{error:?}");
+        }
     }
 }

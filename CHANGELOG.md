@@ -26,6 +26,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - Sending to many contacts right after they were added takes about 180 store calls for
   each of them. It took more for each, the more there were. And a `receive` that another
   call cuts short no longer looks at every list that is still on its way.
+- Removing more than four contacts in one call reads the lists first and removes only what
+  is there: 200 contacts take 26 requests instead of 50. If that read fails, nothing is
+  removed or kept for later, and the host makes the call again.
 
 ### Payments
 

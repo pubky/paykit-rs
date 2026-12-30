@@ -63,7 +63,10 @@ pub struct PeerAnswer {
 impl NativeWallet {
     /// Make the call that `call` returns for `peers` ([`NativeWallet::in_turns`]). What the
     /// earlier turns did keeps its answers when a later one fails: each contact the call didn't
-    /// get to then has that error.
+    /// get to then has that error. A turn that fails wrote nothing ([`Paykit::peers_turn`]), so that
+    /// error never says that a contact may have been written.
+    ///
+    /// [`Paykit::peers_turn`]: paykit_sdk::Paykit::peers_turn
     async fn for_peers(
         &self,
         peers: Vec<Vec<u8>>,
@@ -75,7 +78,9 @@ impl NativeWallet {
             .in_turns(call(&valid), PeersCall::is_done, |app, call| {
                 Box::pin(app.peers_turn(call))
             })
-            .await?;
+            .await
+            .map_err(WalletError::before_the_call_wrote)?;
+        let stopped = stopped.map(WalletError::before_the_call_wrote);
         let error = |done: paykit_sdk::PeerAnswer| done.answer.err().map(WalletError::from);
         let done: BTreeMap<_, _> = done.into_iter().map(|one| (one.peer, error(one))).collect();
         let answer = |peer: Vec<u8>| PeerAnswer {
@@ -329,11 +334,14 @@ impl NativeWallet {
 
     /// Remove each of `peers` for the user: its `kept` reason and its `reply` grant, as
     /// [`NativeWallet::remove_kept_peer`] and [`NativeWallet::remove_reply`] do together, for all
-    /// of them in one call, as when a profile is deleted. The wallet writes four in a request.
-    /// One that isn't there is removed as well, and one that is blocked stays blocked.
+    /// of them in one call, as when a profile is deleted. For more than four, the wallet reads the
+    /// Dispatch's lists first and removes what is there, up to eight in a request. One that isn't
+    /// there is removed as well, and one that is blocked stays blocked.
     ///
-    /// The answers are as for [`NativeWallet::keep_peers`]. A request that removes something that
-    /// isn't there counts against the 60 a minute the Dispatch takes of those (Dispatch wire 9.2).
+    /// The answers are as for [`NativeWallet::keep_peers`]. While the Dispatch can't be reached,
+    /// the lists can't be read: the call then fails with nothing removed or kept to go later, with
+    /// an error other than `OutcomeUnknown`, and the host makes it again. Four or fewer are removed without that read, and a removal that got
+    /// no answer can go later by itself.
     pub async fn remove_peers(&self, peers: Vec<Vec<u8>>) -> Result<Vec<PeerAnswer>, WalletError> {
         self.for_peers(peers, PeersCall::remove).await
     }

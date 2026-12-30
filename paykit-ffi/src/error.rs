@@ -131,7 +131,7 @@ pub enum WalletError {
 
 /// What failed, for a host that branches on `code` and shows or reports the rest. Codes are
 /// stable snake_case names, fixed with the first packaged release to a host.
-#[derive(uniffi::Object)]
+#[derive(Clone, uniffi::Object)]
 pub struct WalletFailure {
     pub(crate) code: String,
     pub(crate) context: String,
@@ -277,6 +277,17 @@ impl WalletError {
     pub(crate) fn is_app_removed(&self) -> bool {
         self.failure()
             .is_some_and(|failure| failure.code == "app_removed")
+    }
+
+    /// This error of a step before the call wrote, sent or kept anything, such as a read: one that
+    /// leaves open what that step's own request did comes as `NotSent`, since the call did nothing.
+    pub(crate) fn before_the_call_wrote(self) -> Self {
+        match self {
+            Self::OutcomeUnknown { failure } if failure.kept_batch.is_none() => {
+                into_error((Category::NotSent, WalletFailure::clone(&failure)))
+            }
+            other => other,
+        }
     }
 
     /// The failure of the six cases; `None` for the enrollment, restore and store answers.

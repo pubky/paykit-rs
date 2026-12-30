@@ -219,11 +219,13 @@ async fn many_contacts(lab: &Lab) -> TestResult {
         // one by one.
         let counters = if count < 4 { contacts } else { 2 };
         let lists = counters + contacts.div_ceil(ENTRIES);
+        // More than four contacts: one read of the lists, and only what is there is written.
+        let removal = if count > 4 { 1 } else { 0 } + contacts.div_ceil(ENTRIES);
         for (cost, most) in [
             (added, contacts.div_ceil(ENTRIES)),
             (shared, lists + 1),
             (withdrawn, lists),
-            (removed, contacts.div_ceil(ENTRIES / 2)),
+            (removed, removal),
         ] {
             assert!(cost.own <= most, "{count} contacts: {} of {most}", cost.own);
             // Every request waits for the one before it, and no contact's server is asked.

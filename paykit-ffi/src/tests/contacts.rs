@@ -448,9 +448,9 @@ async fn closed_between_two_requests(world: &World) -> TestResult {
     );
     held?;
     closed?;
-    assert_eq!(done(removed?), 4);
+    assert_eq!(done(removed?), 8);
     let wallet = host.load(app_id).await?;
-    assert_eq!(admitted(&wallet).await?, Vec::from_iter(4..20));
+    assert_eq!(admitted(&wallet).await?, Vec::from_iter(8..20));
     wallet.shutdown().await?;
     Ok(())
 }
@@ -458,6 +458,53 @@ async fn closed_between_two_requests(world: &World) -> TestResult {
 #[test]
 fn test_contacts_many_closed_between_two_requests_keep_what_was_done() {
     run(Backend::Scripted, closed_between_two_requests);
+}
+
+/// The read of the lists that a removal begins with gets no answer: the call fails with an error
+/// that says nothing was done, and the same call made again removes the contacts.
+async fn removal_whose_lists_get_no_answer(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = WalletScopes {
+        pay: true,
+        manage_contacts: true,
+        ..Default::default()
+    };
+    let (host, wallet, app_id, _signer) =
+        Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
+    wallet.shutdown().await?;
+    let (host, fault) = host_with_fault(host);
+    let wallet = host.load(app_id).await?;
+    wallet.receive().await?;
+    let mut peers: Vec<Vec<u8>> = Vec::new();
+    for n in 0..6 {
+        peers.push(world.identity(&format!("unread-{n}"))?.public().into());
+    }
+    let added = wallet.keep_peers(peers.clone()).await?;
+    assert!(added.iter().all(|one| one.error.is_none()));
+    fault.leave_unanswered(Some("/allow"));
+    let refused = wallet.remove_peers(peers.clone()).await.unwrap_err();
+    let WalletError::NotSent { failure } = &refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(failure.code, "transport_no_answer");
+    assert_eq!(failure.kept_batch, None);
+    for peer in &peers {
+        assert!(wallet.admits(peer.clone()).await?);
+    }
+    fault.leave_unanswered(None);
+    let removed = wallet.remove_peers(peers.clone()).await?;
+    assert!(removed.iter().all(|one| one.error.is_none()));
+    for peer in &peers {
+        assert!(!wallet.admits(peer.clone()).await?);
+    }
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_contacts_removal_whose_lists_get_no_answer_did_nothing() {
+    run(Backend::Scripted, removal_whose_lists_get_no_answer);
 }
 
 /// Adding a contact has the wallet look the contact up, to ask it for what was refused before
@@ -648,6 +695,8 @@ async fn contacts_restore_of_a_removed_wallet(world: &World) -> TestResult {
 pub(super) struct FailingTransport {
     inner: Arc<dyn Transport>,
     fail_rule: Mutex<Option<(&'static str, Option<&'static str>)>>,
+    /// The end of the path of the reads that get no answer.
+    unanswered_read: Mutex<Option<&'static str>>,
 }
 
 impl FailingTransport {
@@ -655,6 +704,7 @@ impl FailingTransport {
         Arc::new(Self {
             inner,
             fail_rule: Mutex::new(None),
+            unanswered_read: Mutex::new(None),
         })
     }
 
@@ -664,6 +714,15 @@ impl FailingTransport {
 
     fn fail_on_body(&self, suffix: &'static str, body_contains: &'static str) {
         *self.fail_rule.lock().unwrap() = Some((suffix, Some(body_contains)));
+    }
+
+    fn leave_unanswered(&self, read: Option<&'static str>) {
+        *self.unanswered_read.lock().unwrap() = read;
+    }
+
+    fn unanswered(&self, request: &Request) -> bool {
+        let read = self.unanswered_read.lock().unwrap();
+        request.method == "GET" && read.is_some_and(|end| request.path_and_query.ends_with(end))
     }
 
     fn should_fail(&self, request: &Request) -> bool {
@@ -684,6 +743,9 @@ impl Transport for FailingTransport {
     }
 
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        if self.unanswered(&request) {
+            return Box::pin(async { Err(TransportError::Timeout) });
+        }
         if self.should_fail(&request) {
             return Box::pin(async { Err(TransportError::Connect("injected offline".into())) });
         }

@@ -193,7 +193,7 @@ async fn test_new_contacts_added_one_by_one_are_asked_with_their_own_time() {
     carols.app_mut().keep_peer(&w.bob_id()).await.unwrap();
     w.bob.dispatch().fail_next(Fault::Error {
         path: "/ops".into(),
-        code: ErrorCode::PermissionMissing,
+        code: ErrorCode::QuotaExceeded,
         current: serde_json::Value::Null,
     });
     let from = w.clock.now_ms();
