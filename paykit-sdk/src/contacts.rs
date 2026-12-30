@@ -194,9 +194,10 @@ impl Paykit {
     /// Returns the answers of the contacts it decided, one for each contact, however often the call
     /// names it. Match them by [`PeerAnswer::peer`]: contacts to remove that aren't there come first
     /// in their turn, and those of a batch the Dispatch refused go one by one in later turns, so one
-    /// that can't be written keeps no other from it. A turn can decide none, and one that is dropped
-    /// has decided none: the next takes the same contacts again. Call again for the contacts whose
-    /// change the user still wants. A call that is dropped leaves undone what its turns didn't hold.
+    /// that can't be written keeps no other from it. If no write goes any more by then, each has the
+    /// refusal of its batch. A turn can decide none, and one that is dropped has decided none: the
+    /// next takes the same contacts again. Call again for the contacts whose change the user still
+    /// wants. A call that is dropped leaves undone what its turns didn't hold.
     ///
     /// A restored wallet completes its required first read first (Dispatch spec 12.4).
     ///
@@ -250,7 +251,7 @@ impl Paykit {
             };
             let none_goes = none_goes_now(&error);
             if !none_goes && refuses_the_batch(&error) && group.contacts.len() > 1 {
-                again.extend(group.contacts);
+                again.push((group.contacts, Err(error.into())));
                 continue;
             }
             call.waits |= error.kept_batch().is_some();
@@ -270,16 +271,18 @@ impl Paykit {
         // Nothing is waited for any more, so a turn dropped before has taken no contact.
         call.left.drain(..placed);
         call.alone = call.alone.saturating_sub(placed);
-        if !again.is_empty() {
-            call.listed = false;
-            call.alone = again.len();
-            again
-                .into_iter()
-                .rev()
-                .for_each(|contact| call.left.push_front(contact));
-        }
         if let Some(error) = ends {
+            for (contacts, refused) in again {
+                answers.extend(answers_of(contacts, &refused));
+            }
             answers.extend(answers_of(call.left.drain(..), &Err(error)));
+        } else if !again.is_empty() {
+            call.listed = false;
+            let again = again.into_iter().flat_map(|(contacts, _)| contacts);
+            let mut left: VecDeque<_> = again.collect();
+            call.alone = left.len();
+            left.append(&mut call.left);
+            call.left = left;
         }
         Ok(answers)
     }

@@ -419,6 +419,32 @@ async fn test_many_contacts_refused_caller_is_asked_once() {
     }
 }
 
+/// One batch is refused for what it holds, and the next one because no write goes any more. The
+/// contacts of the first don't go one by one then: each has the refusal of its own batch, and those
+/// in no batch have the one that ends the call.
+#[tokio::test]
+async fn test_many_contacts_each_have_the_refusal_of_their_own_batch() {
+    let (full, ends) = (ErrorCode::QuotaExceeded, ErrorCode::PermissionMissing);
+    for count in [16, 40] {
+        let w = World::new();
+        let mut shop = contacts_shop(&w, store()).await;
+        let contacts = contacts(&w, count);
+        refuse_next(&w, full);
+        refuse_next(&w, ends);
+        let mut adding = PeersCall::keep(&contacts);
+        let mut added = shop.peers_turn(&mut adding).await.unwrap();
+        assert!(adding.is_done(), "{count}");
+        added.sort_by_key(|one| contacts.iter().position(|contact| *contact == one.peer));
+        let told: Vec<_> = (0..count)
+            .filter(|place| !(16..32).contains(place))
+            .collect();
+        assert_eq!(refused(&contacts, &added), told, "{count}");
+        let mut expected = vec![Some(ends); told.len()];
+        expected[..8].fill(Some(full));
+        assert_eq!(codes(&added), expected, "{count}");
+    }
+}
+
 /// A wallet that stops or pauses between two turns decides all the contacts left in the next one,
 /// and asks the Dispatch nothing for them.
 #[tokio::test]
