@@ -175,9 +175,9 @@ impl Paykit {
     /// Make the next turn of `call`: up to four batches sent at the same time, each with up to
     /// eight contacts (Dispatch wire 6.4), so 200 contacts take 25 requests in 7 rounds. A contact
     /// to remove that is there for both reasons counts twice, and a removal of more than four reads
-    /// the lists first, in its first turn. Call it again until `call` is done, and let whatever else
-    /// waits for the app go first each time: so a payment and a read wait for one turn, and not for
-    /// a whole import. A turn may send one earlier batch again before its own.
+    /// the lists first, in a turn of its own that decides none. Call it again until `call` is done,
+    /// and let whatever else waits for the app go first each time: so a payment and a read wait for
+    /// one turn, and not for a whole import. A turn may send one earlier batch again before its own.
     ///
     /// ```
     /// # use paykit_sdk::{Paykit, PeerAnswer, PeersCall};
@@ -219,7 +219,12 @@ impl Paykit {
         self.require_manage_contacts()?;
         let (mut groups, mut answers) = (Vec::new(), Vec::new());
         let mut placed = 0;
+        let had_lists = call.listed;
         let listed = call.change == Change::Remove && self.lists_tell(call).await?;
+        if listed && !had_lists {
+            // The read was this turn's round: whatever waits for the app goes before the writes.
+            return Ok(answers);
+        }
         while groups.len() < BATCHES_AT_ONCE && placed < call.left.len() {
             let mut group = self.next_group(call, placed, listed).await?;
             let absent = std::mem::take(&mut group.absent);

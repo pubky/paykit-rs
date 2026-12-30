@@ -316,12 +316,17 @@ async fn test_many_contacts_added_during_a_removal_are_removed() {
     keep(&mut shop, &contacts[..40]).await;
     let from = w.router.log().len();
     let mut removing = PeersCall::remove(&contacts);
-    shop.peers_turn(&mut removing).await.unwrap();
+    // The read is a turn of its own.
+    assert!(shop.peers_turn(&mut removing).await.unwrap().is_empty());
+    assert_eq!(read_and_written(&w, from), (1, 0));
+    shop.app_mut().invite(&contacts[2]).await.unwrap();
+    let removed = shop.peers_turn(&mut removing).await.unwrap();
+    assert_eq!(refused(&contacts[..31], &removed), [0; 0]);
     shop.app_mut().invite(&contacts[33]).await.unwrap();
     shop.app_mut().invite(&contacts[44]).await.unwrap();
     shop.keep_peer(&contacts[45]).await.unwrap();
     let removed = all_turns(&mut shop, removing).await;
-    assert_eq!(refused(&contacts[32..], &removed), [0; 0]);
+    assert_eq!(refused(&contacts[31..], &removed), [0; 0]);
     assert_eq!(asked(&w, from, "/allow"), 1);
     none_there(&mut shop).await;
 
@@ -457,7 +462,10 @@ async fn test_many_contacts_of_a_stopped_or_paused_wallet_are_decided_at_once() 
         keep(&mut wallet, &contacts[..44]).await;
         let mut adding = PeersCall::keep(&contacts[44..]);
         let mut removing = PeersCall::remove(&contacts[..44]);
-        wallet.peers_turn(&mut removing).await.unwrap();
+        for removed in [0, 32] {
+            let answers = wallet.peers_turn(&mut removing).await.unwrap();
+            assert_eq!(answers.len(), removed);
+        }
         let expected = if paused {
             // The same wallet, restored on another device from a backup.
             let backup = wallet.backup().await.unwrap();
@@ -513,14 +521,18 @@ async fn test_many_contacts_let_other_calls_go_between_two_turns() {
     assert_eq!(asked(&w, from, "/ops"), 13);
     assert!(adding.is_done());
 
+    // A removal reads the lists in a turn, and writes in the next ones.
+    let from = w.router.log().len();
+    let mut removing = PeersCall::remove(&contacts);
+    assert!(shop.peers_turn(&mut removing).await.unwrap().is_empty());
+    assert_eq!(read_and_written(&w, from), (1, 0));
+
     // The first removal gets no answer, and those sent with it do. The read of another call goes
     // after them, and the rest of the removals are kept, with no request of their own.
     w.bob.dispatch().fail_next(Fault::Unanswered {
         path: "/ops".into(),
         after: 0,
     });
-    let from = w.router.log().len();
-    let mut removing = PeersCall::remove(&contacts);
     let removed = shop.peers_turn(&mut removing).await.unwrap();
     assert_eq!(refused(&contacts[..32], &removed), all(8));
     assert!(shop.kept_peer(&contacts[0]).await.is_ok());

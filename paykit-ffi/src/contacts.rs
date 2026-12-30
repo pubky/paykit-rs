@@ -342,8 +342,9 @@ impl NativeWallet {
     /// Remove each of `peers` for the user: its `kept` reason and its `reply` grant, as
     /// [`NativeWallet::remove_kept_peer`] and [`NativeWallet::remove_reply`] do together, for all
     /// of them in one call, as when a profile is deleted. For more than four, the wallet reads the
-    /// Dispatch's lists first and removes what is there, up to eight in a request. One that isn't
-    /// there is removed as well, and one that is blocked stays blocked.
+    /// Dispatch's lists first and removes what is there, up to eight entries in a request: 200
+    /// contacts take at least 26 requests, and 51 if every contact is there for both reasons. One
+    /// that isn't there is removed as well, and one that is blocked stays blocked.
     ///
     /// The answers are as for [`NativeWallet::keep_peers`]. While the Dispatch can't be reached,
     /// the lists can't be read: the call then fails with nothing removed or kept to go later, with

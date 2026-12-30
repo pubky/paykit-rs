@@ -281,18 +281,20 @@ async fn others_go_between_two_turns(world: &World) -> TestResult {
     assert!(added?.iter().all(|one| one.error.is_none()));
     assert_eq!(*ended.lock().unwrap(), ["others", "added"]);
 
+    let removed = wallet.remove_peers(peers.clone()).await?;
+    assert!(removed.iter().all(|one| one.error.is_none()));
     let mut twice = peers.clone();
     twice.push(peers[0].clone());
-    let (held, removed, kept) = tokio::join!(
+    let (held, added, removed) = tokio::join!(
         wallet.lend(async |_| ()),
-        wallet.remove_peers(twice),
-        wallet.keep_peer(peers[0].clone()),
+        wallet.keep_peers(twice),
+        wallet.remove_kept_peer(peers[0].clone()),
     );
     held?;
-    kept?;
-    assert!(removed?.iter().all(|one| one.error.is_none()));
+    removed?;
+    assert!(added?.iter().all(|one| one.error.is_none()));
     for (place, peer) in peers.iter().enumerate() {
-        assert_eq!(wallet.admits(peer.clone()).await?, place == 0);
+        assert_eq!(wallet.admits(peer.clone()).await?, place != 0);
     }
 
     // Also while the Dispatch can't be reached, and most of the call asks it nothing.
@@ -462,9 +464,10 @@ async fn closed_between_two_turns(world: &World) -> TestResult {
     );
     held?;
     closed?;
-    assert_eq!(done(removed?), Vec::from_iter(0..32));
+    // The first turn of a removal only reads the lists, so nothing was done.
+    assert!(matches!(removed, Err(WalletError::Closed)));
     let wallet = host.load(app_id).await?;
-    assert_eq!(admitted(&wallet).await?, Vec::from_iter(32..40));
+    assert_eq!(admitted(&wallet).await?, Vec::from_iter(0..40));
     wallet.shutdown().await?;
 
     // The contacts of a batch the Dispatch refuses go on their own in later turns. Those added
