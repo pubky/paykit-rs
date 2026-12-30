@@ -1219,7 +1219,6 @@ impl Paykit {
                 run.unanswered = None;
             }
         }
-        let stopped = run.failed.is_some();
         let Some(mut answers) = Box::pin(self.queue_turn(turn, alone, run)).await else {
             call.alone = count;
             return Ok(Vec::new());
@@ -1227,9 +1226,8 @@ impl Paykit {
         call.alone = call.alone.saturating_sub(1);
         call.left.drain(..count);
         let refused = |one: &ListAnswer| one.answer.clone().err().filter(refuses_app);
-        if let Some(error) = answers.iter().find_map(refused).filter(|_| !stopped) {
-            // The Dispatch no longer takes this app, for whomever a list is. Whether the signer
-            // removed it is asked once: every later turn has that answer.
+        if let Some(error) = answers.iter().find_map(refused) {
+            // The Dispatch no longer takes this app, for whomever a list is.
             let told = self.told_if_removed(error).await;
             for one in answers.iter_mut().filter(|one| refused(one).is_some()) {
                 one.answer = Err(told.clone());
