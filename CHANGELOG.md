@@ -7,6 +7,29 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+### Contacts and lists
+
+- A call for many lists or contacts that is cut off, as by a sign-out, tells more of what it
+  knows. A list that was queued keeps its message where the call ends while it takes older lists
+  back, and once a turn began an entry with invalid input keeps `InvalidInput`. Before, both
+  could have the error `Closed`.
+
+### Payments
+
+- Paying a Billing Period the wallet has no record of, as the first one of a subscription,
+  waits for one round trip less before the money can move: 3 instead of 4 by hand, and
+  5 instead of 6 under an Allowance. The period's record, its claim and the wallet's own
+  `identity.json` are read at the same time.
+- Such a payment ends on an alarm its own `identity.json` or the claim raises before it
+  asks the user to confirm anything, or says that the period's record can't be read now.
+  A period that was paid is still told first.
+
+### Messages
+
+- After a message arrived, the wallet's wait for the feed no longer ends for what the wallet itself
+  wrote about it. A received request takes one `receive` until a wait is quiet, instead of three,
+  and 4 requests instead of 9.
+
 ## [0.2.0-rc19] - 2026-12-30
 
 Nineteenth published build of Paykit v0.2, for integration work. It is not the launch build.
@@ -41,16 +64,6 @@ Nineteenth published build of Paykit v0.2, for integration work. It is not the l
   that have a list and 1200 with 60.
 - A withdrawal sent again after a move to a service whose clock is behind is dated no earlier
   than the first one. The wallet couldn't read its lists any more in that case.
-
-### Payments
-
-- Paying a Billing Period the wallet has no record of, as the first one of a subscription,
-  waits for one round trip less before the money can move: 3 instead of 4 by hand, and
-  5 instead of 6 under an Allowance. The period's record, its claim and the wallet's own
-  `identity.json` are read at the same time.
-- Such a payment ends on an alarm its own `identity.json` or the claim raises before it
-  asks the user to confirm anything, or says that the period's record can't be read now.
-  A period that was paid is still told first.
 
 ### Stores and Dispatch
 
