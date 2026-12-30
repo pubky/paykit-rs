@@ -78,13 +78,14 @@ enum IssueFor {
 }
 
 /// What the versions one call prepares have in common, so that a call for many counterparties
-/// reads it once ([`Paykit::lists_turn`]). A call for one starts with nothing read. Each turn
-/// drops what the calls before it can have changed ([`Paykit::begin_lists_turn`]).
+/// reads it once ([`Paykit::lists_turn`]). A call for one starts with nothing read.
 #[derive(Default)]
 struct ListRun {
     /// The deny list was read again in this turn if that was due
-    /// ([`Paykit::refuse_list_while_held`]), or in an earlier one that got no copy.
+    /// ([`Paykit::refuse_list_while_held`]).
     deny_list_read: bool,
+    /// The refusal of a new list since a read of the deny list failed in this call.
+    deny_list_failed: Option<crate::PaykitError>,
     /// The endpoints of each list this app holds, by its counterparty, once one was compared
     /// with them in this turn ([`Paykit::refuse_reused_endpoint`]).
     offers: Option<BTreeMap<[u8; 32], ChosenEndpoints>>,
@@ -1185,6 +1186,7 @@ impl Paykit {
     /// again by itself, and no further version for that counterparty is signed before it is
     /// decided. Those whose counter is known are kept behind it. Every other list has the reason
     /// the call stopped for as its answer: it stays owed, and a later call or receive brings it.
+    /// Only a new list the copy of the deny list is too old to judge isn't stored: call again.
     ///
     /// # Errors
     ///
@@ -1203,8 +1205,18 @@ impl Paykit {
             .cloned()
             .collect();
         let count = turn.len();
-        self.begin_lists_turn(&mut call.run).await?;
-        let Some(mut answers) = Box::pin(self.queue_turn(turn, alone, &mut call.run)).await else {
+        // Other calls and the time since the last turn can have changed these. What stopped the
+        // call stays, so a Dispatch that doesn't answer is waited for once.
+        let run = &mut call.run;
+        (run.deny_list_read, run.offers, run.queued) = (false, None, None);
+        if let Some((batch, _)) = run.unanswered {
+            // Only a batch known to be settled shows that the Dispatch answered since.
+            let status = self.app.kept_batch(batch).await;
+            if !matches!(status, Err(_) | Ok(Some(KeptBatchStatus::Kept { .. }))) {
+                run.unanswered = None;
+            }
+        }
+        let Some(mut answers) = Box::pin(self.queue_turn(turn, alone, run)).await else {
             call.alone = count;
             return Ok(Vec::new());
         };
@@ -1220,25 +1232,6 @@ impl Paykit {
             call.run.failed = Some(told);
         }
         Ok(answers)
-    }
-
-    /// Drop from `run` what other calls or the time since the last turn can have changed: the
-    /// lists and messages this app holds, and whether the deny list is due for a read (Paykit
-    /// spec 8.4, "Blocked counterparties"). What stopped the call stays, so a Dispatch that
-    /// doesn't answer is waited for once.
-    async fn begin_lists_turn(&mut self, run: &mut ListRun) -> Result<()> {
-        (run.offers, run.queued) = (None, None);
-        // With no copy known, the read that was due failed: it isn't waited for again, and no
-        // counterparty is chosen before another call has read the list.
-        run.deny_list_read &= !self.deny_copy_known().await?;
-        if let Some((batch, _)) = run.unanswered {
-            let status = self.app.kept_batch(batch).await?;
-            // The Dispatch answered since.
-            if !matches!(status, Some(KeptBatchStatus::Kept { .. })) {
-                run.unanswered = None;
-            }
-        }
-        Ok(())
     }
 
     /// [`Paykit::lists_turn`] for `calls`, each for another counterparty. `None` when their batch
@@ -1473,15 +1466,23 @@ impl Paykit {
         Ok(choice)
     }
 
-    /// [`Paykit::refuse_while_sends_held`] for a list, with one read of the deny list for all
-    /// the lists of the call, when it is due.
+    /// [`Paykit::refuse_while_sends_held`] for a list. The deny list is read once in a turn at
+    /// most, and not at all once the call lost the Dispatch or such a read failed: only a copy
+    /// that isn't due then decides (Paykit spec 8.4, "Blocked counterparties").
     async fn refuse_list_while_held(
         &mut self,
         recipient: &[u8; 32],
         run: &mut ListRun,
     ) -> Result<()> {
-        if !run.deny_list_read {
-            self.refresh_lists_when_due().await?;
+        if let Some(error) = run.deny_list_failed.as_ref().or(run.stopped()) {
+            if !self.deny_copy_is_fresh().await? {
+                return Err(error.clone());
+            }
+        } else if !run.deny_list_read {
+            if let Some(error) = self.read_lists_when_due().await? {
+                run.note(&error);
+                run.deny_list_failed = self.require_sends_allowed(recipient).await.err();
+            }
             run.deny_list_read = true;
         }
         self.require_sends_allowed(recipient).await

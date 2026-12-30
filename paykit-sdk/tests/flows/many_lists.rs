@@ -1,7 +1,9 @@
 //! Many Private Payment Lists shared or taken back in one call (Paykit spec 8.4, 8.4.1): each
 //! with an answer of its own, by the rules of a call for one.
 
-use crate::common::{inject_raw_value, put_sealed_at, store, ReadHook, World, BOB_ORIGIN, HOUR_MS};
+use crate::common::{
+    inject_raw_value, put_sealed_at, store, ListsStore, ReadHook, World, BOB_ORIGIN, HOUR_MS,
+};
 use crate::crash::{every_commit, load};
 use crate::list_delivery::share;
 use crate::list_renewals::break_counter;
@@ -19,6 +21,7 @@ use paykit_sdk::{
 use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_client::transport::Transport;
+use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -113,12 +116,21 @@ async fn queued(shop: &Paykit) -> BTreeSet<String> {
 
 /// A shop whose reads go through the returned hook, with a list shared with each payer.
 async fn hooked(w: &World, count: usize) -> (Paykit, Arc<ReadHook>, Vec<[u8; 32]>) {
+    hooked_on(w, store(), count).await
+}
+
+/// [`hooked`], with the shop on `store`.
+async fn hooked_on(
+    w: &World,
+    store: Arc<dyn StateStore>,
+    count: usize,
+) -> (Paykit, Arc<ReadHook>, Vec<[u8; 32]>) {
     let hook = Arc::new(ReadHook::new(Arc::clone(&w.router)));
     let through = Arc::clone(&hook) as Arc<dyn Transport>;
     let scopes = AppScopes::new().request().build().unwrap();
     let config = PaykitConfig::default();
     let mut shop = w
-        .join_through(&w.bob, "shop", scopes, config, store(), through)
+        .join_through(&w.bob, "shop", scopes, config, store, through)
         .await;
     let payers = payers(w, count);
     messages(queue(&mut shop, &payers, share_all(&payers)).await);
@@ -142,19 +154,20 @@ async fn overtake(w: &World, shop: &Paykit, to: &[u8; 32]) -> impl FnOnce() + Se
     }
 }
 
-/// Each of `payers` has one new version, above that of another copy for the one `overtaken`.
+/// Each of `payers` has one new version, above that of another copy for those `overtaken`.
 /// Its counter names the message that `answers` gives for it, which is queued.
 async fn each_reserved_once(
     w: &World,
     shop: &Paykit,
     payers: &[[u8; 32]],
-    overtaken: Option<usize>,
+    overtaken: impl IntoIterator<Item = usize>,
     answers: Vec<ListAnswer>,
 ) {
+    let overtaken = BTreeSet::from_iter(overtaken);
     let waiting = queued(shop).await;
     for (place, msg_id) in messages(answers).into_iter().enumerate() {
         let to = &payers[place];
-        let above = if overtaken == Some(place) { 3 } else { 2 };
+        let above = if overtaken.contains(&place) { 3 } else { 2 };
         assert_eq!(counter(w, shop, to).await, above, "list {place}");
         assert_eq!(reserved(shop, to).await.msg_id, msg_id, "list {place}");
         assert!(waiting.contains(&msg_id), "list {place}");
@@ -223,21 +236,26 @@ async fn test_many_lists_answers_name_the_withdrawal_of_each() {
     }
 }
 
-/// A counter another copy of the app moves after the listing refuses the batch with the version
-/// built on it, and nothing of that batch is reserved. Each of its lists then goes alone, on its
-/// counter read again, so the one that moved holds up no other.
+/// Two counters another copy of the app moves after the listing refuse the batch with the versions
+/// built on them, and nothing of that batch is reserved. Each of its lists then goes alone, on its
+/// counter read again, so those that moved hold up no other, and get their list as well.
 #[tokio::test]
 async fn test_many_lists_counter_moved_after_the_listing_is_read_again() {
     let w = World::new();
     let (mut shop, hook, payers) = hooked(&w, 10).await;
-    hook.after_read("/directory", overtake(&w, &shop, &payers[5]).await);
+    let one = overtake(&w, &shop, &payers[5]).await;
+    let other = overtake(&w, &shop, &payers[6]).await;
+    hook.after_read("/directory", || {
+        one();
+        other();
+    });
     let from = w.router.log().len();
     let answers = queue(&mut shop, &payers, change_all(&payers)).await;
     assert!(hook.fired());
     assert_eq!(asked(&w, from, "records?collection"), 1);
     // The refused batch, its eight lists, and the batch of the last two.
     assert_eq!(asked(&w, from, "/ops"), 10);
-    each_reserved_once(&w, &shop, &payers, Some(5), answers).await;
+    each_reserved_once(&w, &shop, &payers, [5, 6], answers).await;
 }
 
 /// A write of another copy during the listing ends it early, so it decides nothing. The counters
@@ -551,11 +569,14 @@ async fn test_many_lists_without_a_dispatch_wait_no_longer_than_one() {
 
 /// Once a batch gets no answer the call asks the Dispatch nothing more, also not for the
 /// counters no listing showed: the lists on those have that reason, and a later call brings them.
-/// Whatever else waits for the wallet goes between two turns all the same.
+/// Whatever else waits for the wallet goes between two turns all the same. A store that can't
+/// tell what became of the batch changes nothing of that.
 #[tokio::test]
 async fn test_many_lists_unanswered_ask_nothing_more_between_other_calls() {
     let w = World::new();
-    let (mut shop, hook, payers) = hooked(&w, 20).await;
+    let faulty = Arc::new(FaultStore::new(store(), StoreFault::None));
+    let on = Arc::clone(&faulty) as Arc<dyn StateStore>;
+    let (mut shop, hook, payers) = hooked_on(&w, on, 20).await;
     // A write of another copy ends the listing early, so the first eight are read one by one.
     hook.after_read("records?collection", overtake(&w, &shop, &payers[5]).await);
     let path = "/ops".to_owned();
@@ -567,14 +588,17 @@ async fn test_many_lists_unanswered_ask_nothing_more_between_other_calls() {
     assert!(hook.fired());
     assert_eq!(first.len(), 8);
     assert!(first.iter().all(|(_, one)| one.kept_batch().is_some()));
+    let batch = b64(&first[0].1.kept_batch().unwrap());
     let from = w.router.log().len();
     let mut turns = 0;
     while !call.is_done() {
         assert!(!shop.admits(&payers[0]).await.unwrap());
+        faulty.fail_get(format!("opq/{batch}").as_bytes(), 0);
         for (_, error) in errors(shop.lists_turn(&mut call).await.unwrap()) {
             assert!(matches!(error, PaykitError::Client(_)), "{error:?}");
             assert_eq!(error.kept_batch(), None);
         }
+        assert!(!faulty.withdraw_failing_get());
         turns += 1;
     }
     assert_eq!((turns, w.router.log().len()), (2, from));
@@ -752,26 +776,136 @@ async fn test_many_lists_refuse_one_blocked_between_two_turns() {
 }
 
 /// The Dispatch goes away between two turns, and the deny list is due. The call waits for it
-/// once, and refuses every new list without a copy to judge by.
+/// once: every new list is refused without a copy to judge by, and the withdrawals beside them
+/// ask nothing either.
 #[tokio::test]
 async fn test_many_lists_wait_once_for_a_deny_list_that_is_due() {
     let w = World::new();
     let mut shop = contacts_shop(&w, store()).await;
-    let mut call = ListsCall::new(share_all(&payers(&w, 24)));
+    let to = payers(&w, 20);
+    let mut calls = share_all(&to);
+    calls.splice(12..12, withdraw_all(&to[..4]));
+    let mut call = ListsCall::new(calls);
     let first = shop.lists_turn(&mut call).await.unwrap();
     assert_eq!(messages(first).len(), 8);
     w.clock.advance_ms(LISTS_REFRESH_MS);
     w.router.remove(BOB_ORIGIN);
     let from = w.router.log().len();
-    for _ in 0..2 {
-        let refused = errors(shop.lists_turn(&mut call).await.unwrap());
-        assert_eq!(refused.len(), 8);
-        for (_, error) in refused {
-            assert!(matches!(error.refusal(), Some(Refusal::NotNow(_))));
-        }
+    let mut refused = Vec::new();
+    while !call.is_done() {
+        refused.extend(errors(shop.lists_turn(&mut call).await.unwrap()));
         assert_eq!(w.router.log().len(), from + 1);
     }
-    assert!(call.is_done());
+    assert_eq!(refused.len(), 16);
+    for (place, (_, error)) in refused.iter().enumerate() {
+        let withdrawn = (4..8).contains(&place);
+        let not_now = matches!(error.refusal(), Some(Refusal::NotNow(_)));
+        assert_eq!(not_now, !withdrawn, "{place}: {error:?}");
+    }
+}
+
+/// The Dispatch is gone from the start, and the deny list gets due between two turns. The first
+/// turn's wait is the only one: the second takes no new list on the old copy, and stores none.
+#[tokio::test]
+async fn test_many_lists_without_a_dispatch_take_none_once_the_deny_list_is_due() {
+    let w = World::new();
+    let mut shop = contacts_shop(&w, store()).await;
+    shop.receive(None).await.unwrap();
+    let to = payers(&w, 16);
+    let mut call = ListsCall::new(share_all(&to));
+    w.router.remove(BOB_ORIGIN);
+    let from = w.router.log().len();
+    let first = errors(shop.lists_turn(&mut call).await.unwrap());
+    w.clock.advance_ms(LISTS_REFRESH_MS);
+    let second = errors(shop.lists_turn(&mut call).await.unwrap());
+    assert_eq!((first.len(), second.len()), (8, 8));
+    assert!(second.iter().all(|(_, error)| *error == first[0].1));
+    assert_eq!(w.router.log().len(), from + 1);
+
+    // The choices of the first turn are stored, and go with the next receives.
+    w.router.add_dispatch(BOB_ORIGIN, w.bob.dispatch());
+    for _ in 0..4 {
+        shop.receive(None).await.unwrap();
+    }
+    for (place, to) in to.iter().enumerate() {
+        let at = shop.app().record_key(&target(&shop, to, 1)).unwrap();
+        let reserved = w.bob.dispatch().record(&at).is_some();
+        assert_eq!(reserved, place < 8, "list {place}");
+    }
+}
+
+/// A shop on `store` whose list reached alice, so taking it back needs a new version.
+async fn shop_with_alice(w: &World, store: Arc<dyn StateStore>) -> Paykit {
+    let mut alice = w.wallet("wallet").await;
+    alice.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut shop = contacts_shop(w, store).await;
+    let first = shop.publish_list_to(w.alice_id(), offered("lno1alice"));
+    first.await.unwrap();
+    assert!(queued(&shop).await.is_empty());
+    shop
+}
+
+/// The store can't tell how old the copy of the deny list is. Only a new list needs that, and
+/// fails; the withdrawal in the same call is made.
+#[tokio::test]
+async fn test_many_lists_store_failure_at_the_deny_list_fails_only_the_new_list() {
+    let w = World::new();
+    let faulty = Arc::new(FaultStore::new(store(), StoreFault::None));
+    let mut shop = shop_with_alice(&w, Arc::clone(&faulty) as Arc<dyn StateStore>).await;
+    let new = payers(&w, 1);
+    let mut calls = share_all(&new);
+    calls.extend(withdraw_all(&[w.alice_id()]));
+    faulty.fail_get(b"p/paykit/lr", 0);
+    let mut answers = shop.lists_turn(&mut ListsCall::new(calls)).await.unwrap();
+    assert!(!faulty.withdraw_failing_get());
+    let withdrawn = answers.split_off(1);
+    assert_eq!(errors(answers).len(), 1);
+    assert_eq!(messages(withdrawn).len(), 1);
+    messages(queue(&mut shop, &new, share_all(&new)).await);
+}
+
+/// The deny list is too large for the app's store, so no read of it can be kept. The call reads
+/// it once and refuses every new list; the withdrawal, which needs none, is made.
+#[tokio::test]
+async fn test_many_lists_withdraw_while_the_deny_list_is_too_large() {
+    let w = World::new();
+    let lists = Arc::new(ListsStore::default());
+    let mut shop = shop_with_alice(&w, Arc::clone(&lists) as Arc<dyn StateStore>).await;
+    w.clock.advance_ms(LISTS_REFRESH_MS);
+    lists.lists_too_large(true);
+    let mut calls = share_all(&payers(&w, 9));
+    calls.splice(4..4, withdraw_all(&[w.alice_id()]));
+    let from = w.router.log().len();
+    let mut call = ListsCall::new(calls);
+    let mut answers = Vec::new();
+    while !call.is_done() {
+        answers.extend(shop.lists_turn(&mut call).await.unwrap());
+    }
+    assert_eq!(messages(vec![answers.remove(4)]).len(), 1);
+    let refused = errors(answers);
+    assert_eq!(refused.len(), 9);
+    for (_, error) in refused {
+        assert!(matches!(error.refusal(), Some(Refusal::NotNow(_))));
+    }
+    assert_eq!(asked(&w, from, "/allow"), 1);
+}
+
+/// The copy of the deny list is due again as soon as it was read, here since the store shows no
+/// time for it. It is read once in a turn all the same, not for each new list.
+#[tokio::test]
+async fn test_many_lists_read_the_deny_list_once_a_turn() {
+    let w = World::new();
+    let lists = Arc::new(ListsStore::default());
+    let mut shop = contacts_shop(&w, Arc::clone(&lists) as Arc<dyn StateStore>).await;
+    lists.lists_restored(true);
+    let mut call = ListsCall::new(share_all(&payers(&w, 10)));
+    while !call.is_done() {
+        let from = w.router.log().len();
+        for (_, error) in errors(shop.lists_turn(&mut call).await.unwrap()) {
+            assert!(matches!(error.refusal(), Some(Refusal::NotNow(_))));
+        }
+        assert_eq!(asked(&w, from, "/allow"), 1);
+    }
 }
 
 /// The batch kept without an answer goes between two turns, so the Dispatch answers again: the
@@ -790,8 +924,17 @@ async fn test_many_lists_go_on_once_the_kept_batch_went() {
     assert_eq!(errors(shop.lists_turn(&mut call).await.unwrap()).len(), 8);
     assert!(hook.fired());
     shop.send_kept().await.unwrap();
+    let mut rest = Vec::new();
     while !call.is_done() {
-        messages(shop.lists_turn(&mut call).await.unwrap());
+        rest.extend(messages(shop.lists_turn(&mut call).await.unwrap()));
+    }
+    // Before another call can make up for one that is missing.
+    let waiting = queued(&shop).await;
+    assert_eq!(rest.len(), 12);
+    for (to, msg_id) in payers[8..].iter().zip(&rest) {
+        assert_eq!(counter(&w, &shop, to).await, 2);
+        assert_eq!(reserved(&shop, to).await.msg_id, *msg_id);
+        assert!(waiting.contains(msg_id));
     }
     let answers = queue(&mut shop, &payers, change_all(&payers)).await;
     each_reserved_once(&w, &shop, &payers, Some(5), answers).await;

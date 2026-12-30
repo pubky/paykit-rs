@@ -4745,15 +4745,21 @@ impl Paykit {
     /// and is never told of that batch, which isn't its own. A store failure or an alarm is an
     /// error.
     pub(crate) async fn refresh_lists_when_due(&mut self) -> crate::error::Result<()> {
+        // A read that failed is no error of the caller's: the copy it leaves unknown decides.
+        self.read_lists_when_due().await.map(|_failed| ())
+    }
+
+    /// [`Paykit::refresh_lists_when_due`], which tells why the read failed, if it did.
+    pub(crate) async fn read_lists_when_due(&mut self) -> crate::error::Result<Option<AppError>> {
         if !reads_lists(self.app.cert().scopes()) {
-            return Ok(());
+            return Ok(None);
         }
         self.lists_due_after_unblocks().await?;
         let now = self.now();
         // Before a provider loss's list step no copy is fresh, and a read only adds to it
         // ([`Paykit::loss_lists`]).
         if !self.lists_read_adds().await? {
-            return Ok(());
+            return Ok(None);
         }
         let last = self.lists_read_at().await?;
         // A read time that no longer counts, from before the identity's current provider loss,
@@ -4770,25 +4776,27 @@ impl Paykit {
             && !Box::pin(self.missed_widening_unread()).await?
             && self.local_get::<u64>(key::LISTS_TOLD).await?.is_none()
         {
-            return Ok(());
+            return Ok(None);
         }
         if self.floor_write_is_kept().await? {
-            return Ok(());
+            return Ok(None);
         }
         match self.read_lists().await? {
             Ok(lists) => match self.record_lists(lists, now).await {
-                Err(error) if crate::floor::is_unreadable_floor(&error) => Ok(()),
-                result => result.map(|_| ()),
+                Err(error) if crate::floor::is_unreadable_floor(&error) => Ok(None),
+                result => result.map(|_| None),
             },
-            Err(error) if lists_not_kept(&error) => self.lists_read_not_kept().await,
+            Err(error) if lists_not_kept(&error) => {
+                self.lists_read_not_kept().await.map(|()| Some(error))
+            }
             Err(error @ (AppError::Alarm(_) | AppError::Store(_))) => Err(error.into()),
-            Err(_) => {
+            Err(error) => {
                 // The call reads the time no more ([`crate::send_holds::DeliveryClock`]).
                 self.protocol.delivery.read_failed();
                 if last.is_some() {
                     self.local_delete(key::LISTS_READ).await?;
                 }
-                Ok(())
+                Ok(Some(error))
             }
         }
     }
@@ -5719,16 +5727,11 @@ impl Paykit {
         if !reads_lists(self.app.cert().scopes()) {
             return Ok(true);
         }
-        let fresh = self
-            .lists_read_at()
-            .await?
-            .is_some_and(|read| lists_read_is_fresh(read, self.now()));
-        if !fresh
+        if !self.deny_copy_is_fresh().await?
             || self
                 .local_get::<Vec<[u8; 32]>>(key::DENIED)
                 .await?
                 .is_none()
-            || self.local_get::<u64>(key::LISTS_TOLD).await?.is_some()
         {
             return Ok(true);
         }
@@ -5825,12 +5828,18 @@ impl Paykit {
         }
         // A block only from a fresh copy that no deny change the client told since has
         // overtaken (Paykit spec 8.1, "Messages already queued").
-        let fresh = self
-            .lists_read_at()
-            .await?
-            .is_some_and(|read| lists_read_is_fresh(read, self.now()));
+        Ok(self.deny_copy_is_fresh().await?.then_some(true))
+    }
+
+    /// Whether the copy of the deny list was read at most [`LISTS_REFRESH_MS`] ago, with no deny
+    /// change the client told since: always at an app that doesn't read the lists.
+    pub(crate) async fn deny_copy_is_fresh(&self) -> crate::error::Result<bool> {
+        if !reads_lists(self.app.cert().scopes()) {
+            return Ok(true);
+        }
         let told = self.local_get::<u64>(key::LISTS_TOLD).await?.is_some();
-        Ok((fresh && !told).then_some(true))
+        let read = self.lists_read_at().await?;
+        Ok(!told && read.is_some_and(|read| lists_read_is_fresh(read, self.now())))
     }
 
     /// Whether the copy of the deny list is known ([`Paykit::sends_held`]): always at an app
@@ -6850,5 +6859,60 @@ mod tests {
         let settles = settles_on(&receipt, views, PAST_WINDOW);
         assert!(settles.claim.is_none());
         assert!(settles.notice.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_deny_copy_age_decides_a_block_and_a_waiting_delivery() {
+        use crate::testkit::Dispatches;
+
+        let w = Dispatches::new();
+        let scopes = crate::AppScopes::new().pay().manage_contacts();
+        let mut wallet = Box::pin(w.join(&w.alice, "wallet", scopes.build().unwrap())).await;
+        let (blocked, other) = ([7; 32], [8; 32]);
+        wallet.local_put(key::DENIED, &[blocked]).await.unwrap();
+        let now = wallet.now();
+        let (yes, no) = (Some(true), Some(false));
+        // By the copy's read time, the provider loss it was read under and a deny change told:
+        // whether the copy decides the one it holds blocked, and the other, and whether a
+        // message to the other waits. One to a counterparty it holds always does.
+        for (name, read, under, told, expected) in [
+            ("no copy", None, 0u64, false, (None, None, true)),
+            ("read now", Some(now), 0, false, (yes, no, false)),
+            (
+                "under",
+                Some(now - LISTS_REFRESH_MS + 1),
+                0,
+                false,
+                (yes, no, false),
+            ),
+            (
+                "over",
+                Some(now - LISTS_REFRESH_MS),
+                0,
+                false,
+                (None, no, true),
+            ),
+            ("clock back", Some(now + 1), 0, false, (None, no, true)),
+            ("change told", Some(now), 0, true, (None, no, true)),
+            ("other loss", Some(now), 1, false, (None, None, true)),
+        ] {
+            let mut tx = Tx::default();
+            tx.delete(key::LISTS_READ).delete(key::LISTS_TOLD);
+            if let Some(read) = read {
+                tx.put(key::LISTS_READ, &read).unwrap();
+            }
+            if told {
+                tx.put(key::LISTS_TOLD, &now).unwrap();
+            }
+            tx.put(key::LISTS_READ_UNDER, &under).unwrap();
+            wallet.local_commit(tx).await.unwrap();
+            let answers = (
+                wallet.deny_decides(&blocked).await.unwrap(),
+                wallet.deny_decides(&other).await.unwrap(),
+                wallet.delivery_held(&other).await.unwrap(),
+            );
+            assert_eq!(answers, expected, "{name}");
+            assert!(wallet.delivery_held(&blocked).await.unwrap(), "{name}");
+        }
     }
 }
