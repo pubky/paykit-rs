@@ -82,7 +82,8 @@ Eighteenth published build of Paykit v0.2, for integration work. It is not the l
   `unregisterPush`, or another registration, made while a registration waits for the
   relay goes ahead of it. The earlier call is then refused with `client_not_now`, or
   fails as the relay does: the host guide says when not to repeat it. An earlier
-  registration also succeeds when a later one for the same token finished first.
+  registration also succeeds when a later one for the same relay, token, platform and
+  APNs gateway finished first.
 - Closing the wallet or signing out ends a push call that waits. A cancelled Kotlin
   coroutine now ends a registration after the step under way. A cancelled Swift task
   doesn't, and a removal goes on in both.
