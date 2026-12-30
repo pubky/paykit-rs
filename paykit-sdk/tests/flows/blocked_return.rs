@@ -45,7 +45,7 @@ fn assert_backup_error(bytes: &[u8], expected: &str) {
 }
 
 /// The members of the client's `AppBackup`, in the order its positional form lists them.
-const BACKUP_FIELDS: [&str; 48] = [
+const BACKUP_FIELDS: [&str; 49] = [
     "v",
     "meta",
     "keys",
@@ -62,6 +62,7 @@ const BACKUP_FIELDS: [&str; 48] = [
     "rotation",
     "device",
     "cursor",
+    "parts_to_take",
     "chain",
     "chain_at",
     "chain_batches",
@@ -113,6 +114,7 @@ fn backup_sequence(encoded: &serde_json::Value) -> serde_json::Value {
                 object.get(field).cloned().unwrap_or_else(|| match field {
                     "cert_evidence" | "accepted" | "beyond_cursor" => serde_json::Value::Null,
                     "record_changes" => serde_json::json!({ "accepts": null, "policies": {} }),
+                    "parts_to_take" => serde_json::Value::Bool(false),
                     _ => serde_json::json!([]),
                 })
             })
@@ -2932,14 +2934,12 @@ type StoreHook = Box<dyn FnOnce() + Send>;
 
 /// A store that runs a hook once, during the commit of the first journal write at a stage:
 /// `attempted`, before a first handoff's reads, or `paying`, after them and before the
-/// payment method's call; and another once, during the next commit that keeps the deny list
-/// as read from the dispatch.
+/// payment method's call.
 #[derive(Default)]
 pub(crate) struct PayingStore {
     inner: pubky_dispatch_client::store::MemoryStore,
     fail_payer_activity_read: std::sync::atomic::AtomicBool,
     hook: std::sync::Mutex<Option<(&'static str, StoreHook)>>,
-    lists_hook: std::sync::Mutex<Option<StoreHook>>,
 }
 
 impl PayingStore {
@@ -2954,10 +2954,6 @@ impl PayingStore {
 
     fn on_stage(&self, stage: &'static str, hook: impl FnOnce() + Send + 'static) {
         *self.hook.lock().unwrap() = Some((stage, Box::new(hook)));
-    }
-
-    fn on_deny_list_read(&self, hook: impl FnOnce() + Send + 'static) {
-        *self.lists_hook.lock().unwrap() = Some(Box::new(hook));
     }
 }
 
@@ -3049,9 +3045,6 @@ impl PayingStore {
                         && value.windows(marker.len()).any(|w| w == marker.as_bytes()))
             })
         });
-        let deny_list = batch.writes().iter().any(|write| {
-            matches!(write, pubky_dispatch_client::store::Write::Put { key, .. } if key == b"p/paykit/dl")
-        });
         let applied = apply(batch)?;
         if applied != pubky_dispatch_client::store::CommitOutcome::Applied {
             return Ok(applied);
@@ -3059,11 +3052,6 @@ impl PayingStore {
         if due {
             let hook = self.hook.lock().unwrap().take();
             if let Some((_, hook)) = hook {
-                hook();
-            }
-        }
-        if deny_list {
-            if let Some(hook) = self.lists_hook.lock().unwrap().take() {
                 hook();
             }
         }
@@ -3268,8 +3256,8 @@ async fn test_blocked_return_payee_blocked_before_the_handoff_reads_not_paid() {
 
 #[tokio::test]
 async fn test_blocked_return_request_marked_manual_only_before_the_repeat_reads_it_not_repeated() {
-    // At the resume, once the repeat has read the deny list, another payer app marks carol's
-    // record `manual_only`, raising no floor. The record, read after that, holds the repeat.
+    // At the resume, once the deny list is answered, another payer app marks carol's record
+    // `manual_only`, raising no floor. The record, answered after that, holds the repeat.
     let w = World::new();
     Box::pin(repeat_while_the_wallet_writes(&w, OwnWrite::ManualOnly)).await;
 }
@@ -3277,8 +3265,8 @@ async fn test_blocked_return_request_marked_manual_only_before_the_repeat_reads_
 #[tokio::test]
 async fn test_blocked_return_request_cancelled_before_the_repeat_reads_it_not_repeated() {
     // Carol cancels her request, and no payer app has received the cancellation yet. At the
-    // resume, once the repeat has read the deny list, another payer app receives it and
-    // records it. The record, read after that, holds the repeat.
+    // resume, once the deny list is answered, another payer app receives it and records it.
+    // The record, answered after that, holds the repeat.
     let w = World::new();
     Box::pin(repeat_while_the_wallet_writes(&w, OwnWrite::Cancellation)).await;
 }
@@ -3357,17 +3345,18 @@ async fn carol_cancels(w: &World) {
         .unwrap();
 }
 
-/// The phone leaves an automatic payment of carol's request in flight. At the resume, while
-/// the phone keeps the deny list it read, before it reads her record, the wallet makes
+/// The phone leaves an automatic payment of carol's request in flight. At the resume, once the
+/// phone's read of the deny list is answered and before that of her record is, the wallet makes
 /// `write` (carol's cancellation is sent before the resume). The method isn't called again,
 /// and the attempt stays open for the method's history or a receipt, at this resume and the
 /// next.
 async fn repeat_while_the_wallet_writes(w: &World, write: OwnWrite) {
-    let phone_store = Arc::new(PayingStore::default());
+    let reads = Arc::new(ReadHook::new(Arc::clone(&w.router)));
     // On the heap: the setup nests deep.
-    let (mut wallet, mut phone, _shop, carols) = Box::pin(phone_paying_carol_on(
+    let (mut wallet, mut phone, _shop, carols) = Box::pin(phone_paying_carol_through(
         w,
-        Arc::clone(&phone_store) as Arc<dyn StateStore>,
+        store(),
+        Arc::clone(&reads) as Arc<dyn Transport>,
     ))
     .await;
     let attempt_id = paid_in_flight(w, &mut phone, &carols, Initiator::Automatic).await;
@@ -3376,18 +3365,23 @@ async fn repeat_while_the_wallet_writes(w: &World, write: OwnWrite) {
         Box::pin(carol_cancels(w)).await;
     }
     let carol = w.carol_id();
-    phone_store.on_deny_list_read(move || {
-        // The wallet runs on its own thread while the phone's commit waits for it.
-        std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .build()
-                .unwrap()
-                .block_on(write.run(&mut wallet, &carol))
-        })
-        .join()
-        .unwrap();
+    let record = AroundRead::Record.path(w, &phone, &carols);
+    let armed = Arc::clone(&reads);
+    reads.after_read(&AroundRead::DenyList.path(w, &phone, &carols), move || {
+        armed.before_read(&record, move || {
+            // The wallet runs on its own thread while the phone's read waits for it.
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(write.run(&mut wallet, &carol))
+            })
+            .join()
+            .unwrap();
+        });
     });
     Box::pin(phone.resume_payments()).await.unwrap();
+    assert!(reads.fired() && !reads.waits());
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);
     let payment = phone.payments().await.unwrap().remove(0);
     assert_eq!(payment.stage, paykit_sdk::Stage::Paying);
@@ -3533,12 +3527,11 @@ async fn first_handoff_with_a_write_after_its_read(w: &Arc<World>, write: Around
 /// paid once (Paykit spec 14, "Payment checks").
 async fn repeat_with_a_write_around_its_read(write: AroundRead, before: bool) {
     let w = Arc::new(World::new());
-    let phone_store = Arc::new(PayingStore::default());
     let reads = Arc::new(ReadHook::new(Arc::clone(&w.router)));
     // On the heap: the setup nests deep.
     let (mut wallet, mut phone, mut shop, carols) = Box::pin(phone_paying_carol_through(
         &w,
-        Arc::clone(&phone_store) as Arc<dyn StateStore>,
+        store(),
         Arc::clone(&reads) as Arc<dyn Transport>,
     ))
     .await;
@@ -3557,7 +3550,8 @@ async fn repeat_with_a_write_around_its_read(write: AroundRead, before: bool) {
         if matches!(write, AroundRead::DenyList) {
             armed.after_read(&path, hook);
         } else {
-            phone_store.on_deny_list_read(move || armed.after_read(&path, hook));
+            let lists = AroundRead::DenyList.path(&w, &phone, &carols);
+            reads.after_read(&lists, move || armed.after_read(&path, hook));
         }
     }
     Box::pin(phone.resume_payments()).await.unwrap();
@@ -3568,7 +3562,7 @@ async fn repeat_with_a_write_around_its_read(write: AroundRead, before: bool) {
         Box::pin(phone.resume_payments()).await.unwrap();
         assert_eq!(w.rail.pay_calls(&attempt_id), 1);
     } else {
-        assert!(reads.fired());
+        assert!(reads.fired() && !reads.waits());
         assert_eq!(w.rail.pay_calls(&attempt_id), 2);
         assert_eq!(w.rail.all_executions().len(), 1);
     }

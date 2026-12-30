@@ -6343,20 +6343,30 @@ async fn test_blocked_held_answer_lost_from_its_record_keeps_its_notice_across_a
 }
 
 /// A store that moves the clock on by the lists' refresh interval at the first commit,
-/// once armed, that queues a message: the copy of the lists ages inside the call that
-/// queues it.
-struct AgingStore {
+/// once armed, that puts a key under `at`: the copy of the lists ages inside the call that
+/// makes it.
+pub(crate) struct AgingStore {
     inner: pubky_dispatch_client::store::MemoryStore,
     clock: std::sync::Arc<pubky_dispatch_client::clock::TestClock>,
-    armed: std::sync::atomic::AtomicBool,
+    at: &'static [u8],
+    pub(crate) armed: std::sync::atomic::AtomicBool,
 }
 
 impl AgingStore {
-    fn age_at_queueing(&self, batch: &pubky_dispatch_client::store::WriteBatch) {
-        let queues = batch.writes().iter().any(|write| {
-            matches!(write, pubky_dispatch_client::store::Write::Put { key, .. } if key.starts_with(b"out/"))
+    pub(crate) fn new(w: &World, at: &'static [u8]) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            inner: pubky_dispatch_client::store::MemoryStore::default(),
+            clock: std::sync::Arc::clone(&w.clock),
+            at,
+            armed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn age_at_put(&self, batch: &pubky_dispatch_client::store::WriteBatch) {
+        let puts = batch.writes().iter().any(|write| {
+            matches!(write, pubky_dispatch_client::store::Write::Put { key, .. } if key.starts_with(self.at))
         });
-        if queues && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        if puts && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
         }
     }
@@ -6386,7 +6396,7 @@ impl pubky_dispatch_client::store::StateStore for AgingStore {
         &self,
         batch: pubky_dispatch_client::store::WriteBatch,
     ) -> Result<(), pubky_dispatch_client::error::StoreError> {
-        self.age_at_queueing(&batch);
+        self.age_at_put(&batch);
         self.inner.commit(batch)
     }
 
@@ -6408,7 +6418,7 @@ impl pubky_dispatch_client::store::StateStore for AgingStore {
         batch: pubky_dispatch_client::store::WriteBatch,
     ) -> Result<pubky_dispatch_client::store::CommitOutcome, pubky_dispatch_client::error::StoreError>
     {
-        self.age_at_queueing(&batch);
+        self.age_at_put(&batch);
         self.inner.commit_if(ns, owner, batch)
     }
 }
@@ -6418,11 +6428,7 @@ async fn test_blocked_acceptance_reads_a_due_copy_before_it_goes() {
     use paykit_lib::Kind;
 
     let w = World::new();
-    let aging = std::sync::Arc::new(AgingStore {
-        inner: pubky_dispatch_client::store::MemoryStore::default(),
-        clock: std::sync::Arc::clone(&w.clock),
-        armed: std::sync::atomic::AtomicBool::new(false),
-    });
+    let aging = AgingStore::new(&w, b"out/");
     let (mut wallet, mut shop, _) = received_on(&w, aging.clone()).await;
     let recurring = request_from(&mut shop, w.alice_id(), monthly(w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();

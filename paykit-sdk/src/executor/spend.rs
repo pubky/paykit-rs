@@ -7,7 +7,7 @@ use paykit_lib::collections::Collection;
 use paykit_lib::kinds::Kind;
 use paykit_lib::records::ActivityRecord;
 use paykit_lib::{AllowanceId, PaymentEndpointIdentifier};
-use pubky_dispatch_client::app::OpBatch;
+use pubky_dispatch_client::app::{OpBatch, RecordRead, RecordTarget};
 use pubky_dispatch_core::claims::ClaimView;
 use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::ops::Condition;
@@ -1065,21 +1065,45 @@ impl Paykit {
         ])
     }
 
-    /// Read the Allowance `entry` was reserved under once for its handoff (Paykit spec 8.3,
-    /// "Executor"; 14, "Payment checks"), and whether the handoff is held already: a record
-    /// that can't be read or doesn't read pays nothing. A first handoff that ends a wait reads
-    /// it with the ledger and the payment method's account inventory ([`Paykit::paying_base`]),
-    /// which are judged here alone. What the record then allows is
-    /// [`Paykit::allowance_withholds`]'s to judge.
+    /// The record of the Allowance `entry` was reserved under, for a handoff of `kind` that
+    /// reads it beside the other records it goes by. `None` where [`Paykit::judge_allowance_read`]
+    /// reads what it needs itself, a first handoff that ends a wait, or needs nothing.
+    pub(crate) fn allowance_to_read(
+        &self,
+        entry: &JournalEntry,
+        kind: Handoff,
+    ) -> Result<Option<RecordTarget>> {
+        let renewed = matches!(
+            kind,
+            Handoff::First {
+                renewed: Some(_),
+                ..
+            }
+        );
+        match &entry.allowance {
+            Some(under) if !renewed && self.holds("paykit_allowance_execute") => {
+                Ok(Some(allowance_target(&entry.payee, &under.id()?)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether the handoff of `entry` is held by `read`, the one read of the Allowance it was
+    /// reserved under ([`Paykit::allowance_to_read`]; Paykit spec 8.3, "Executor"; 14, "Payment
+    /// checks"): a record that can't be read or doesn't read pays nothing. Without a `read`, as
+    /// for a first handoff that ends a wait, the record is read here with the ledger and the
+    /// payment method's account inventory ([`Paykit::paying_base`]), which are judged here alone.
+    /// What the record then allows is [`Paykit::allowance_withholds`]'s to judge.
     ///
     /// # Errors
     ///
     /// As [`Paykit::allowance_withholds`], and [`Refusal::AlreadyPaid`] or
     /// [`Refusal::NotAutomatic`] for an inventory that ends the wait; a wallet-wide stop.
-    pub(crate) async fn read_allowance_for_handoff(
+    pub(crate) async fn judge_allowance_read(
         &mut self,
         entry: &JournalEntry,
         kind: Handoff,
+        read: Option<Result<RecordRead>>,
     ) -> Result<bool> {
         let Some(under) = &entry.allowance else {
             return Ok(false);
@@ -1090,22 +1114,21 @@ impl Paykit {
         let id = under.id()?;
         let target = allowance_target(&entry.payee, &id);
         let key = self.app.record_key(&target)?;
-        let renewed = matches!(
-            kind,
-            Handoff::First {
-                renewed: Some(_),
-                ..
-            }
-        );
+        // Without a read, only a handoff that ends a wait comes here: an entry under no Allowance,
+        // and an app that doesn't execute any, returned above.
+        let renewed = read.is_none();
         // A first handoff that ends a wait reads the account inventory as the attempt's
         // opening did, through the same reservation: an earlier attempt of the obligation it
         // shows paid ends the wait, one it shows still pending holds it, whatever a lookup of
         // that attempt answered, and an inventory that can't be read holds it (Paykit spec
         // 7.1, No new attempt once paid; 7.2, "a payment reported failed may still complete").
-        let read = if renewed {
-            Box::pin(self.paying_base(&key, LedgerRead::Inventory)).await
-        } else {
-            self.current_executor_record(&target).await.map(|_| None)
+        let read = match read {
+            None => Box::pin(self.paying_base(&key, LedgerRead::Inventory)).await,
+            Some(Ok(read)) => {
+                let shown = self.executor_record_shown(&target, read).await;
+                shown.map(|_| None)
+            }
+            Some(Err(error)) => Err(error),
         };
         let inventory = match read {
             Ok(inventory) => inventory,
@@ -1164,7 +1187,7 @@ impl Paykit {
     }
 
     /// Whether the Allowance `entry` was reserved under withholds its handoff, judged with no
-    /// read on the record [`Paykit::read_allowance_for_handoff`] left held and on what this
+    /// read on the record [`Paykit::judge_allowance_read`] left held and on what this
     /// app keeps of it (Paykit spec 8.3, "Executor").
     ///
     /// # Errors
@@ -1498,6 +1521,51 @@ mod tests {
         assert!(!Box::pin(payer.keep_executor_reply(&entry, proofs))
             .await
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_spend_handoff_without_the_executor_scope_is_withheld_with_no_read() {
+        // A payment reserved under an Allowance, in an app that holds `paykit_pay` alone by now:
+        // its handoff is withheld, one that ends a wait too, and nothing is asked for.
+        use crate::pay::Answered;
+        use crate::testkit::Dispatches;
+        use crate::AppScopes;
+
+        let w = Dispatches::new();
+        let mut entry = crate::journal::tests::paying([2; 32], [3; 32]);
+        let revision = ApplicationRef {
+            generation: 1,
+            seq: 1,
+            item_hash: [4; 32],
+        };
+        let id = AllowanceId::parse("123e4567-e89b-42d3-a456-426614174000").unwrap();
+        entry.allowance = Some(JournalAllowance::new(&id, revision));
+        let at = web_time::Instant::now();
+        let first = |renewed| Handoff::First {
+            answered: Answered {
+                opened_at_ms: 0,
+                wall_ms: 0,
+                at,
+            },
+            blocked_confirmed: false,
+            renewed,
+            confirmed_for: None,
+        };
+        let pay = AppScopes::new().pay().build().unwrap();
+        let mut wallet = Box::pin(w.join(&w.alice, "wallet", pay)).await;
+        for kind in [first(None), first(Some((60, (0, at))))] {
+            let sent = w.log().len();
+            assert!(wallet.allowance_to_read(&entry, kind).unwrap().is_none());
+            let held = wallet.judge_allowance_read(&entry, kind, None).await;
+            assert!(held.unwrap(), "{kind:?}");
+            assert_eq!(w.log().len(), sent, "{kind:?}");
+        }
+        // The executor reads the record beside the others, and by itself only to end a wait.
+        let execute = AppScopes::new().allowance_execute().build().unwrap();
+        let executor = Box::pin(w.join(&w.alice, "executor", execute)).await;
+        let read = |kind| executor.allowance_to_read(&entry, kind).unwrap();
+        assert!(read(first(None)).is_some());
+        assert!(read(first(Some((60, (0, at))))).is_none());
     }
 
     #[test]

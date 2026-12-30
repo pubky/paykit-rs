@@ -5190,9 +5190,9 @@ async fn test_final_check_payee_copy_aged_at_an_automatic_fence_with_the_payee_b
 /// Alice's wallet on `store` and `transport`, the executor of an Allowance her signer granted
 /// bob's shop, expiring at `expires_at`, and bob's one-time request received. Returns the
 /// Allowance's record key too.
-async fn executor_on(
+pub(crate) async fn executor_on(
     w: &World,
-    store: &Arc<HookedStore>,
+    store: &Arc<impl StateStore + 'static>,
     transport: Arc<dyn Transport>,
     expires_at: Option<u64>,
 ) -> (Paykit, RequestRef, [u8; 32]) {

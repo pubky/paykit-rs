@@ -291,7 +291,7 @@ impl Paykit {
     async fn contacts_with_messages(&self) -> Result<BTreeSet<[u8; 32]>> {
         let mut contacts = BTreeSet::new();
         for protocol in self.app.protocols().names() {
-            let queued = self.app.queued_messages(&protocol).await?;
+            let queued = self.app.owed_messages(&protocol).await?;
             let others = queued.iter().filter(|q| !self.has_contact_ask(&q.msg_id));
             contacts.extend(others.map(|q| q.to));
         }

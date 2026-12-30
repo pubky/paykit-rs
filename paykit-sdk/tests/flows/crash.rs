@@ -27,7 +27,7 @@ use pubky_dispatch_core::ops::OpKind;
 use crate::common::{draft, pay_hanging, request_from, store, World};
 
 /// Load app `app_id` of `signer` from `store`.
-async fn load(
+pub(crate) async fn load(
     w: &World,
     signer: &TestSigner,
     store: Arc<dyn StateStore>,
@@ -46,7 +46,7 @@ async fn load(
 
 /// Run `fault` at every commit point, stopping after and before each, until the call under
 /// test finishes without reaching it. `run` returns whether the fault was hit.
-async fn every_commit<F, Fut>(run: F) -> u64
+pub(crate) async fn every_commit<F, Fut>(run: F) -> u64
 where
     F: Fn(Fault) -> Fut,
     Fut: std::future::Future<Output = bool>,

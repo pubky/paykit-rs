@@ -165,8 +165,8 @@
 //! 2 and with 16 requests held, checks that the store calls and the entries they read are the
 //! same, and writes no file either.
 //! `request_counts/many_at_once.rs` makes one call for 1, 20 and 70 contacts, and checks how
-//! many requests and rounds adding and removing them take, and that the store calls of one
-//! contact don't grow with the others. It writes no file either.
+//! many requests and rounds adding, removing, sharing lists and withdrawing them take, and that
+//! the store calls of one contact don't grow with the others. It writes no file either.
 //!
 //! # The other journeys
 //!

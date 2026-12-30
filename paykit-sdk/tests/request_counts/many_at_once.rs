@@ -1,11 +1,17 @@
-//! The calls for many contacts at once, as after an import and before leaving: what adding and
-//! removing 1, 20 and 70 contacts asks of the own servers, one request after the other. Each
-//! contact's store work must not grow with the number of the others. Counted on the scripted
-//! backend only, and no file is written.
+//! The calls for many contacts at once, as after an import and before leaving: what adding,
+//! removing, sharing a list with and taking it back from 1, 20 and 70 contacts asks of the own
+//! servers, one request after the other, and how many rounds the lists and the withdrawals then
+//! take to their contacts, each on its own way. Each contact's store work must not grow with the
+//! number of the others. Counted on the scripted backend only, and no file is written.
 
-use paykit_sdk::{AppScopes, Paykit, PeersCall};
+use std::collections::BTreeMap;
 
-use crate::calls::{ActionSpan, Call, CallKind, Callee};
+use futures_util::future::join_all;
+use paykit_sdk::{AppScopes, ListCall, ListsCall, MessageDelivery, Paykit, PeersCall};
+use pubky_dispatch_client::app::PEERS_ASKED_AT_ONCE;
+
+use crate::calls::{ActionSpan, Call, CallKind, Callee, StoreMethod};
+use crate::journeys::list;
 use crate::lab::{on_scripted_backend, Lab};
 use crate::report::{rounds, Action};
 use crate::TestResult;
@@ -13,7 +19,7 @@ use crate::TestResult;
 /// The numbers of contacts of a call.
 const SIZES: [usize; 3] = [1, 20, 70];
 
-/// The entries a batch holds (Dispatch wire 6.4).
+/// The entries a batch holds (Dispatch wire 6.4): a contact added, a list or a withdrawal.
 const ENTRIES: u64 = 8;
 
 const MANY: Action = Action {
@@ -32,6 +38,14 @@ struct Cost {
     theirs: u64,
     rounds: u64,
     store_calls: u64,
+    /// How often the app looked through all entries of a kind, by their key family.
+    scans: BTreeMap<String, u64>,
+}
+
+impl Cost {
+    fn scans(&self, family: &str) -> u64 {
+        self.scans.get(family).copied().unwrap_or(0)
+    }
 }
 
 fn cost(span: &ActionSpan, calls: &[Call]) -> TestResult<Cost> {
@@ -41,6 +55,7 @@ fn cost(span: &ActionSpan, calls: &[Call]) -> TestResult<Cost> {
         theirs: 0,
         rounds: rounds(end.ms - span.start.ms),
         store_calls: 0,
+        scans: BTreeMap::new(),
     };
     for call in calls {
         match &call.kind {
@@ -48,7 +63,12 @@ fn cost(span: &ActionSpan, calls: &[Call]) -> TestResult<Cost> {
                 Callee::OwnDispatch | Callee::OwnHomeserver => cost.own += 1,
                 _ => cost.theirs += 1,
             },
-            CallKind::Store(_) => cost.store_calls += 1,
+            CallKind::Store(store) => {
+                cost.store_calls += 1;
+                if store.method == StoreMethod::Scan {
+                    *cost.scans.entry(store.family.clone()).or_default() += 1;
+                }
+            }
             _ => {}
         }
     }
@@ -74,8 +94,54 @@ async fn all_turns(wallet: &mut Paykit, mut call: PeersCall) -> TestResult {
     Ok(())
 }
 
-/// What `count` contacts cost, one call for each step: adding them and removing them.
-async fn journey(lab: &Lab, count: usize) -> TestResult<[Cost; 2]> {
+/// Make `calls` and return their messages: each has one to send.
+async fn queue(wallet: &mut Paykit, calls: Vec<ListCall>) -> TestResult<Vec<String>> {
+    let (mut call, mut sent) = (ListsCall::new(calls), Vec::new());
+    while !call.is_done() {
+        for answer in Box::pin(wallet.lists_turn(&mut call)).await? {
+            sent.push(answer.answer?.ok_or("nothing to send")?);
+        }
+    }
+    Ok(sent)
+}
+
+/// Send what is queued, all contacts beside each other, as the bindings do.
+async fn send(wallet: &mut Paykit) -> TestResult {
+    wallet.flush().await?;
+    let mut answered = Vec::new();
+    loop {
+        let mut asks = Vec::new();
+        for (work, answer) in std::mem::take(&mut answered) {
+            let ask = Box::pin(wallet.peer_step(&work, Some(answer))).await?;
+            asks.extend(ask.map(|ask| (work, ask)));
+        }
+        for work in wallet.work_due() {
+            let ask = Box::pin(wallet.peer_step(&work, None)).await?;
+            asks.extend(ask.map(|ask| (work, ask)));
+        }
+        if asks.is_empty() {
+            break;
+        }
+        let asks = asks.into_iter();
+        answered = join_all(asks.map(|(work, ask)| async move { (work, ask.ask().await) })).await;
+    }
+    Ok(())
+}
+
+/// Each of `messages` was accepted.
+async fn accepted(wallet: &Paykit, messages: &[String]) -> TestResult {
+    for msg_id in messages {
+        let delivery = wallet.message_delivery(msg_id).await?;
+        let accepted = matches!(delivery, Some(MessageDelivery::Accepted { .. }));
+        assert!(accepted, "{delivery:?}");
+    }
+    Ok(())
+}
+
+/// What `count` contacts cost, one call for each step: adding them, sharing a list with each,
+/// sending the lists, taking all of them back, sending the withdrawals, and removing the
+/// contacts.
+async fn journey(lab: &Lab, count: usize) -> TestResult<[Cost; 6]> {
     let mut owner = Box::pin(lab.enroll(&format!("many-{count}"))).await?;
     let scopes = AppScopes::new().pay().request().manage_contacts().build()?;
     let (mut wallet, _) = Box::pin(lab.join(&mut owner, "wallet", scopes)).await?;
@@ -95,12 +161,46 @@ async fn journey(lab: &Lab, count: usize) -> TestResult<[Cost; 2]> {
     let added = cost(&span, &calls)?;
     assert_eq!(admitted(&wallet, &contacts).await?, count);
 
+    let mut lists = Vec::new();
+    for (n, recipient) in contacts.iter().enumerate() {
+        lists.push(ListCall::Publish {
+            recipient: *recipient,
+            endpoints: list("btc-lightning-bolt12", &format!("lno1offer{n}"))?,
+        });
+    }
+    let queued = Box::pin(lab.measure_unfiled(&MANY, queue(&mut wallet, lists)));
+    let (messages, span, calls) = queued.await?;
+    let shared = cost(&span, &calls)?;
+    let sent = Box::pin(lab.measure_unfiled(&MANY, send(&mut wallet)));
+    let ((), span, calls) = sent.await?;
+    accepted(&wallet, &messages).await?;
+    let lists_sent = cost(&span, &calls)?;
+
+    let withdraw = |recipient: &[u8; 32]| ListCall::Withdraw {
+        recipient: *recipient,
+    };
+    let lists = contacts.iter().map(withdraw).collect();
+    let queued = Box::pin(lab.measure_unfiled(&MANY, queue(&mut wallet, lists)));
+    let (messages, span, calls) = queued.await?;
+    let withdrawn = cost(&span, &calls)?;
+    let sent = Box::pin(lab.measure_unfiled(&MANY, send(&mut wallet)));
+    let ((), span, calls) = sent.await?;
+    accepted(&wallet, &messages).await?;
+    let withdrawals_sent = cost(&span, &calls)?;
+
     let call = PeersCall::remove(&contacts);
     let ((), span, calls) =
         Box::pin(lab.measure_unfiled(&MANY, all_turns(&mut wallet, call))).await?;
     let removed = cost(&span, &calls)?;
     assert_eq!(admitted(&wallet, &contacts).await?, 0);
-    Ok([added, removed])
+    Ok([
+        added,
+        shared,
+        lists_sent,
+        withdrawn,
+        withdrawals_sent,
+        removed,
+    ])
 }
 
 #[tokio::test]
@@ -113,15 +213,37 @@ async fn many_contacts(lab: &Lab) -> TestResult {
     for count in SIZES {
         let costs = Box::pin(journey(lab, count)).await?;
         println!("{count} contacts: {costs:?}");
-        let [added, removed] = &costs;
+        let [added, shared, lists_sent, withdrawn, withdrawals_sent, removed] = &costs;
         let contacts = count as u64;
-        for (cost, batches) in [
-            (added, contacts.div_ceil(ENTRIES)),
-            (removed, contacts.div_ceil(ENTRIES / 2)),
-        ] {
-            assert_eq!(cost.own, batches, "{count} contacts");
+        // One listing reads the counters, after the own directory; a few are read one by one.
+        let counters = if count < 4 { contacts } else { 2 };
+        let lists = counters + contacts.div_ceil(ENTRIES);
+        // Adding and removing contacts read nothing.
+        assert_eq!(added.own, contacts.div_ceil(ENTRIES), "{count} contacts");
+        let removals = contacts.div_ceil(ENTRIES / 2);
+        assert_eq!(removed.own, removals, "{count} contacts");
+        // Sharing looks at the deny list first.
+        for (cost, expected) in [(shared, lists + 1), (withdrawn, lists)] {
+            assert_eq!(cost.own, expected, "{count} contacts");
+        }
+        for cost in [added, shared, withdrawn, removed] {
             // Every request waits for the one before it, and no contact's server is asked.
             assert_eq!((cost.rounds, cost.theirs), (cost.own, 0));
+        }
+        // One look for each batch at the lists shared before, or at the queued messages: both
+        // grow with the contacts.
+        for looks in [shared.scans("p/paykit/lrec/"), withdrawn.scans("out/")] {
+            assert!(
+                looks <= contacts.div_ceil(ENTRIES),
+                "{shared:?} {withdrawn:?}"
+            );
+        }
+        // One request to each contact, as many at the same time as there are places. Before the
+        // first message to a contact, four more look its service up.
+        let turns = contacts.div_ceil(PEERS_ASKED_AT_ONCE as u64);
+        for (cost, each) in [(lists_sent, 5), (withdrawals_sent, 1)] {
+            assert_eq!((cost.own, cost.theirs), (0, each * contacts));
+            assert!(cost.rounds <= each * turns, "{count} contacts: {cost:?}");
         }
         of_each.push(costs.map(|cost| cost.store_calls / contacts));
     }

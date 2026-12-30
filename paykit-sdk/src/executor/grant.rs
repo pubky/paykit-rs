@@ -50,7 +50,17 @@ impl Paykit {
         &mut self,
         target: &RecordTarget,
     ) -> Result<(AppliedRecord, KeptOp)> {
-        let record = shown_now(self.app.read_record_fresh(target).await?)?;
+        let read = self.app.read_record_fresh(target).await?;
+        self.executor_record_shown(target, read).await
+    }
+
+    /// What `read`, a fresh read of `target`, shows of it ([`Self::current_executor_record`]).
+    pub(super) async fn executor_record_shown(
+        &self,
+        target: &RecordTarget,
+        read: RecordRead,
+    ) -> Result<(AppliedRecord, KeptOp)> {
+        let record = shown_now(read)?;
         self.app
             .kept_record_op(&record.key)
             .await?

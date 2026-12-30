@@ -24,10 +24,10 @@
 //!   app's read of the feed, the floor is at least every raise applied before an entry the
 //!   app took, so this one holds whatever the order of the apps' reads. And before each
 //!   automatic handoff the record is read once more from the Dispatch, after the attempt's
-//!   batch and before `Paying` is journaled, with the deny list and the request record
-//!   (`Paykit::read_for_handoff`): a raise the app's copy doesn't hold yet still holds the
-//!   handoff. Its answer is at no earlier position than the deny list's, or it is read again
-//!   (`Paykit::read_floor_since`), so an unblock is never taken without the raise written
+//!   batch and before `Paying` is journaled, at the same time as the deny list and the request
+//!   record (`Paykit::read_for_handoff`): a raise the app's copy doesn't hold yet still holds
+//!   the handoff. Its answer is at no earlier position than the deny list's, or it is read again
+//!   (`Paykit::floor_read_since`), so an unblock is never taken without the raise written
 //!   before it. A raise applied after that read is too late for that payment (Paykit spec 14,
 //!   "Payment checks").
 //! - **Unknown holds:** while the floor can't be read (the payer's records not listed yet, a
@@ -57,8 +57,8 @@ use paykit_lib::derive::natural_key;
 use paykit_lib::records::{BlockFloorRecord, StoredMessage};
 use paykit_lib::Body;
 use pubky_dispatch_client::app::{
-    AppEvent, EventId, FeedPosition, KeptReason, OpBatch, RecordContent, RecordRead, RecordTarget,
-    SharedRecord, Unopened, EVENT_ID_LEN,
+    App, AppEvent, EventId, FeedPosition, KeptReason, OpBatch, RecordContent, RecordRead,
+    RecordTarget, SharedRecord, Unopened, EVENT_ID_LEN,
 };
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{Condition, RecordVersion};
@@ -1470,17 +1470,32 @@ impl Paykit {
     /// A store failure, the client's alarm, or the rollback alarm for a floor seen live that
     /// reads absent with no provider loss.
     pub(crate) async fn floor_read_now(&mut self) -> Result<Option<FloorRead>> {
+        let target = self.before_floor_read().await?;
+        let answer = self.app.read_record_fresh_with_head(&target).await;
+        self.take_floor_read(answer.map_err(Into::into)).await
+    }
+
+    /// What goes before the request of a [`Paykit::floor_read_now`], and the record it reads.
+    ///
+    /// # Errors
+    ///
+    /// A store failure: nothing is asked then.
+    pub(crate) async fn before_floor_read(&mut self) -> Result<RecordTarget> {
         // A copy a failed or dropped read may have left is started again first.
         if self.floor_seen_unsettled {
             self.start_floor_seen().await?;
             self.floor_seen_unsettled = false;
         }
         self.keep_held_floor().await?;
-        let (read, head) = match self
-            .app
-            .read_record_fresh_with_head(&floor_target(&self.identity()))
-            .await
-        {
+        Ok(floor_target(&self.identity()))
+    }
+
+    /// Take the `answer` to the request of a [`Paykit::floor_read_now`].
+    pub(crate) async fn take_floor_read(
+        &mut self,
+        answer: Result<(RecordRead, Option<FeedPosition>)>,
+    ) -> Result<Option<FloorRead>> {
+        let (read, head) = match answer {
             Ok(read) => read,
             // A wallet-wide stop, the app's own state, is never a floor to wait for.
             Err(error) => {
@@ -1545,34 +1560,36 @@ impl Paykit {
         Ok(shown.map(|record| FloorRead { record, head }))
     }
 
-    /// Read the floor for an automatic handoff, after the deny list, whose answer was verified
-    /// at `deny_list_at`, and whether this app then holds it as the Dispatch does, for
-    /// [`Paykit::floor_holds`] to judge. An app raises the floor before it unblocks a sender,
-    /// so a floor read from before the deny list's answer could miss the raise of an unblock
-    /// that answer shows: one at an earlier position, or at one this app can't compare, is
-    /// read again once, and then holds the handoff (Paykit spec 14, "Payment checks"; Dispatch
-    /// spec 8.3).
+    /// Whether this app holds the floor as the Dispatch does, for [`Paykit::floor_holds`] to
+    /// judge at an automatic handoff, by `read`, the read of it beside the deny list, whose
+    /// answer was verified at `deny_list_at`. An app raises the floor before it unblocks a
+    /// sender, so a floor read from before the deny list's answer could miss the raise of an
+    /// unblock that answer shows: one at an earlier position, or at one this app can't compare,
+    /// is read again once, and then holds the handoff (Paykit spec 14, "Payment checks";
+    /// Dispatch spec 8.3).
     ///
     /// # Errors
     ///
     /// As [`Paykit::floor_read_now`].
-    pub(crate) async fn read_floor_since(
+    pub(crate) async fn floor_read_since(
         &mut self,
+        read: Option<FloorRead>,
         deny_list_at: Option<FeedPosition>,
     ) -> Result<bool> {
-        for _ in 0..2 {
-            let Some(read) = self.floor_read_now().await? else {
-                return Ok(false);
-            };
-            let order = read
-                .head
+        let since = |app: &App, read: &FloorRead| {
+            read.head
                 .zip(deny_list_at)
-                .and_then(|(floor, deny)| self.app.received_order(floor, deny));
-            if order.is_some_and(std::cmp::Ordering::is_ge) {
-                return Ok(true);
-            }
+                .and_then(|(floor, deny)| app.received_order(floor, deny))
+                .is_some_and(std::cmp::Ordering::is_ge)
+        };
+        let Some(read) = read else {
+            return Ok(false);
+        };
+        if since(&self.app, &read) {
+            return Ok(true);
         }
-        Ok(false)
+        let again = self.floor_read_now().await?;
+        Ok(again.is_some_and(|read| since(&self.app, &read)))
     }
 
     /// Whether this app, holding `paykit_pay`, owes the floor's rewrite (module docs,

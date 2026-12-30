@@ -1214,6 +1214,7 @@ pub struct ListsStore {
     pending_unblocks_unreadable: std::sync::atomic::AtomicBool,
     flagged_from_next_copy: std::sync::Mutex<Vec<[u8; 32]>>,
     lists_too_large: std::sync::atomic::AtomicBool,
+    forgetting_fails: std::sync::atomic::AtomicBool,
 }
 
 impl ListsStore {
@@ -1275,6 +1276,12 @@ impl ListsStore {
     pub fn lists_too_large(&self, too_large: bool) {
         self.lists_too_large
             .store(too_large, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fail the next commit that drops the time of Paykit's read of the lists (`lr`).
+    pub fn fail_forgetting_once(&self) {
+        self.forgetting_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn pending_unblocks_unreadable(&self, unreadable: bool) {
@@ -1405,6 +1412,16 @@ impl ListsStore {
                 .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(pubky_dispatch_client::error::StoreError::TooLarge { size: 1, cap: 0 });
+        }
+        let forgets = batch.writes().iter().any(|write| {
+            matches!(write, pubky_dispatch_client::store::Write::Delete { key, .. } if key == b"p/paykit/lr")
+        });
+        if forgets
+            && self
+                .forgetting_fails
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(pubky_dispatch_client::error::StoreError::Unavailable);
         }
         let outcome = apply(batch)?;
         if copies_flagged {
@@ -1794,12 +1811,20 @@ impl World {
 /// A hook [`ReadHook`] runs once.
 type Hook = Box<dyn FnOnce() + Send>;
 
-/// A transport that runs a hook once, when the next `GET` whose path holds a part it was
-/// given has its answer, before the app gets the answer: what the hook writes lands after
-/// that read. Every request goes through the world's router.
+/// When a hook of [`ReadHook`] runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Around {
+    Before,
+    After,
+}
+
+/// A transport that runs a hook once, around the answer to the next `GET` whose path holds a
+/// part it was given: before the server answers, so that read shows what the hook writes, or
+/// once it has, before the app gets the answer, so what the hook writes lands after that read.
+/// Every request goes through the world's router.
 pub struct ReadHook {
     pub inner: Arc<Router>,
-    hook: std::sync::Mutex<Option<(String, Hook)>>,
+    hook: std::sync::Mutex<Option<(String, Around, Hook)>>,
     fired: std::sync::atomic::AtomicBool,
 }
 
@@ -1814,12 +1839,22 @@ impl ReadHook {
 
     /// Run `hook` once, right after the next `GET` whose path holds `part` is answered.
     pub fn after_read(&self, part: &str, hook: impl FnOnce() + Send + 'static) {
-        *self.hook.lock().unwrap() = Some((part.to_owned(), Box::new(hook)));
+        *self.hook.lock().unwrap() = Some((part.to_owned(), Around::After, Box::new(hook)));
+    }
+
+    /// Run `hook` once, right before the next `GET` whose path holds `part` is answered.
+    pub fn before_read(&self, part: &str, hook: impl FnOnce() + Send + 'static) {
+        *self.hook.lock().unwrap() = Some((part.to_owned(), Around::Before, Box::new(hook)));
     }
 
     /// Whether the hook ran.
     pub fn fired(&self) -> bool {
         self.fired.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether a hook still waits for its read, one that another armed included.
+    pub fn waits(&self) -> bool {
+        self.hook.lock().unwrap().is_some()
     }
 }
 
@@ -1843,18 +1878,29 @@ impl Transport for ReadHook {
             let due = request.method == "GET"
                 && armed
                     .as_ref()
-                    .is_some_and(|(part, _)| request.path_and_query.contains(part.as_str()));
+                    .is_some_and(|(part, ..)| request.path_and_query.contains(part.as_str()));
             if due {
-                armed.take().map(|(_, hook)| hook)
+                armed.take().map(|(_, around, hook)| (around, hook))
             } else {
                 None
             }
         };
+        let run = |hook: Hook| {
+            hook();
+            self.fired.store(true, std::sync::atomic::Ordering::SeqCst);
+        };
         Box::pin(async move {
+            let after = match hook {
+                Some((Around::Before, hook)) => {
+                    run(hook);
+                    None
+                }
+                Some((Around::After, hook)) => Some(hook),
+                None => None,
+            };
             let answer = self.inner.send(request).await;
-            if let Some(hook) = hook {
-                hook();
-                self.fired.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(hook) = after {
+                run(hook);
             }
             answer
         })

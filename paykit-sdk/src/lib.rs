@@ -165,7 +165,7 @@ pub use pubky_dispatch_client::app::{
 };
 pub use publish::history::PublicationConflict;
 pub use publish::waiting::{ListWaitReason, ListWaitingForEndpoints};
-pub use publish::{ListCall, UnknownListDelivery};
+pub use publish::{ListAnswer, ListCall, ListsCall, UnknownListDelivery};
 pub use rail::{
     CandidateId, EndpointSelection, EndpointSource, PaidFor, PaymentEndpointCandidate, Rail,
     RailDeclaration, RailError, RailOutcome, RailPaid, RailPayment, SettlementAnswer, ShownProof,

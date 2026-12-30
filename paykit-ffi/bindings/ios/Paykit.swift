@@ -1592,7 +1592,8 @@ public func FfiConverterTypeMethodTransfer_lower(_ value: MethodTransfer) -> Uns
  * call at a time in the order the calls arrive. A host thread only waits for the answer.
  * A host that stops waiting (a cancelled coroutine, a dropped future) stops only its wait:
  * the call runs to its end, and its effect is in the store for the next read. Only a call
- * that still waits for a payee's servers, before it wrote anything, ends there.
+ * that still waits for a payee's servers, before it wrote anything, ends there, and one for
+ * many contacts ([`NativeWallet::keep_peers`]) ends after the turn under way.
  *
  * A payment doesn't hold up the other calls while the host's `pay` runs: once one waits, the
  * wallet goes on, and the payment's own call waits for `pay` beside it.
@@ -2071,9 +2072,32 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * in the background, to send what was refused; nothing waits for that, and the call doesn't
      * fail because of it (Paykit spec 9). Fails with `NeedsUser` and the code `scope_missing`
      * without `paykit_manage_contacts` (Paykit spec 3.1). A restored wallet completes its
-     * required first read before writing (Dispatch spec 12.4).
+     * required first read before writing (Dispatch spec 12.4). For several contacts, call
+     * [`NativeWallet::keep_peers`] once.
      */
     func keepPeer(peer: Data) async throws 
+    
+    /**
+     * Add each of `peers` as a contact, as [`NativeWallet::keep_peer`] adds one: call it once
+     * for all of them, as after an import. The wallet writes eight in a request, and no contact
+     * is waited for.
+     *
+     * Each entry gets its own answer, in the order given. One that can't be added, also one that
+     * names no identity (`InvalidInput`), keeps no other from being added. One named twice is
+     * added once. Call again for the contacts whose change the user still wants. What refuses the
+     * whole call, as `scope_missing` does, fails it. When the wallet can't go on after some are
+     * done, as when it is closed, each of the others has that error. An addition the Dispatch
+     * didn't answer is an error too: it may have been applied, and otherwise goes again by itself.
+     * One that may have reached the Dispatch is dropped about 30 days after its first send
+     * (`KeptBatchDropped`).
+     *
+     * Each request is a turn of its own: another call, such as a payment or a `receive`, waits
+     * behind at most one turn each time it queues for the wallet. The first turn may send one
+     * earlier batch again before its own. A cancelled Kotlin coroutine leaves undone what the turn
+     * under way doesn't hold. A cancelled Swift task doesn't stop the call: the rest goes on,
+     * until the wallet is closed.
+     */
+    func keepPeers(peers: [Data]) async throws  -> [PeerAnswer]
     
     /**
      * Whether the user keeps `peer` as a contact (`keep_peer`), as this device knows it
@@ -2311,6 +2335,16 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     func payeePublicEndpoints(payee: Data, unconfirmedIdentityConfirmed: Bool) async throws  -> PayeePublicEndpoints
     
     /**
+     * The payment of `attempt_id`, as `payments` shows it; `None` when the journal doesn't
+     * hold it. No other payment is read, so use it to read the payment of an outcome.
+     *
+     * # Errors
+     *
+     * `InvalidInput` for an `attempt_id` that doesn't read; a store failure.
+     */
+    func payment(attemptId: String) async throws  -> PaymentEntry?
+    
+    /**
      * List payment outcomes that the host has not yet acknowledged, including outcomes from
      * background settles, cancelled calls, and restarts (Paykit spec 7.2).
      */
@@ -2379,6 +2413,7 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      *
      * The next [`NativeWallet::flush`] sends the list; this call makes no try, which takes
      * seconds for a recipient that can't be reached. So call `flush` after the last list call.
+     * For several recipients, call [`NativeWallet::queue_lists`] once.
      *
      * While another installation with the same App ID published this recipient's newest list
      * or withdrew it, this one neither renews the list nor answers the recipient's list
@@ -2390,6 +2425,30 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * 8.4, "Reusable and single-use endpoints").
      */
     func publishListTo(recipient: Data, endpoints: [PrivateListEndpoint]) async throws 
+    
+    /**
+     * Share a list with many counterparties, or end the sharing with them, in one call: as
+     * after an import, or before the user signs out. Each of `calls` does what its own method
+     * does, in the order given. Then call [`NativeWallet::flush`] once, which sends them all.
+     *
+     * Each call gets its own answer, in the order given, with the ID of its message
+     * ([`ListAnswer`]). One that can't be made, also one with invalid input, keeps no other from
+     * being made, and no counterparty is asked or waited for here. Two calls for the same
+     * counterparty follow each other as two single calls do. Calling again is safe only with the
+     * last wanted choice of each counterparty: an earlier one would replace it. A choice signed
+     * already isn't signed again. What refuses the whole call, such as `app_removed`, fails it.
+     * When the wallet can't go on after some are done, as when it is closed, each of the others
+     * has that error.
+     *
+     * Eight lists are a turn of their own, so every other call, such as a payment or a `receive`,
+     * waits for the ones under way and goes before the rest. A cancelled Kotlin coroutine leaves
+     * the lists after those undone. A cancelled Swift task doesn't stop the call: the rest goes
+     * on, until the wallet is closed.
+     *
+     * After the flush, [`NativeWallet::message_delivery`] with each `msg_id` says whether that
+     * counterparty has it: the host guide's "When the user signs out" tells how to read it.
+     */
+    func queueLists(calls: [ListCall]) async throws  -> [ListAnswer]
     
     /**
      * Read every signed receipt the identity's payment records hold, for a payment made
@@ -2543,6 +2602,17 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     func removeKeptPeer(peer: Data) async throws 
     
     /**
+     * Remove each of `peers` for the user: its `kept` reason and its `reply` grant, as
+     * [`NativeWallet::remove_kept_peer`] and [`NativeWallet::remove_reply`] do together, for all
+     * of them in one call, as when a profile is deleted. The wallet writes four in a request.
+     * One that isn't there is removed as well, and one that is blocked stays blocked.
+     *
+     * The answers are as for [`NativeWallet::keep_peers`]. A request that removes something that
+     * isn't there counts against the 60 a minute the Dispatch takes of those (Dispatch wire 9.2).
+     */
+    func removePeers(peers: [Data]) async throws  -> [PeerAnswer]
+    
+    /**
      * Withdraw a public Payment Endpoint by its identifier (Paykit spec 4).
      */
     func removePublicEndpoint(identifier: String) async throws  -> PublicationState
@@ -2593,6 +2663,12 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * needs.
      */
     func requestDestinationPreview(id: RequestId, options: PaymentOptions) async throws  -> [ShownDestination]
+    
+    /**
+     * What `requests` and `recurring_requests` answer, from one read of the wallet. Use it
+     * wherever both lists are wanted: two calls read every request record twice.
+     */
+    func requestLists() async throws  -> RequestLists
     
     /**
      * Read the seller's signed receipts for the original one-time request.
@@ -3236,7 +3312,8 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
  * call at a time in the order the calls arrive. A host thread only waits for the answer.
  * A host that stops waiting (a cancelled coroutine, a dropped future) stops only its wait:
  * the call runs to its end, and its effect is in the store for the next read. Only a call
- * that still waits for a payee's servers, before it wrote anything, ends there.
+ * that still waits for a payee's servers, before it wrote anything, ends there, and one for
+ * many contacts ([`NativeWallet::keep_peers`]) ends after the turn under way.
  *
  * A payment doesn't hold up the other calls while the host's `pay` runs: once one waits, the
  * wallet goes on, and the payment's own call waits for `pay` beside it.
@@ -4396,7 +4473,8 @@ open func identity()async throws  -> Data  {
      * in the background, to send what was refused; nothing waits for that, and the call doesn't
      * fail because of it (Paykit spec 9). Fails with `NeedsUser` and the code `scope_missing`
      * without `paykit_manage_contacts` (Paykit spec 3.1). A restored wallet completes its
-     * required first read before writing (Dispatch spec 12.4).
+     * required first read before writing (Dispatch spec 12.4). For several contacts, call
+     * [`NativeWallet::keep_peers`] once.
      */
 open func keepPeer(peer: Data)async throws   {
     return
@@ -4411,6 +4489,43 @@ open func keepPeer(peer: Data)async throws   {
             completeFunc: ffi_paykit_rust_future_complete_void,
             freeFunc: ffi_paykit_rust_future_free_void,
             liftFunc: { $0 },
+            errorHandler: FfiConverterTypeWalletError_lift
+        )
+}
+    
+    /**
+     * Add each of `peers` as a contact, as [`NativeWallet::keep_peer`] adds one: call it once
+     * for all of them, as after an import. The wallet writes eight in a request, and no contact
+     * is waited for.
+     *
+     * Each entry gets its own answer, in the order given. One that can't be added, also one that
+     * names no identity (`InvalidInput`), keeps no other from being added. One named twice is
+     * added once. Call again for the contacts whose change the user still wants. What refuses the
+     * whole call, as `scope_missing` does, fails it. When the wallet can't go on after some are
+     * done, as when it is closed, each of the others has that error. An addition the Dispatch
+     * didn't answer is an error too: it may have been applied, and otherwise goes again by itself.
+     * One that may have reached the Dispatch is dropped about 30 days after its first send
+     * (`KeptBatchDropped`).
+     *
+     * Each request is a turn of its own: another call, such as a payment or a `receive`, waits
+     * behind at most one turn each time it queues for the wallet. The first turn may send one
+     * earlier batch again before its own. A cancelled Kotlin coroutine leaves undone what the turn
+     * under way doesn't hold. A cancelled Swift task doesn't stop the call: the rest goes on,
+     * until the wallet is closed.
+     */
+open func keepPeers(peers: [Data])async throws  -> [PeerAnswer]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_paykit_fn_method_nativewallet_keep_peers(
+                    self.uniffiClonePointer(),
+                    FfiConverterSequenceData.lower(peers)
+                )
+            },
+            pollFunc: ffi_paykit_rust_future_poll_rust_buffer,
+            completeFunc: ffi_paykit_rust_future_complete_rust_buffer,
+            freeFunc: ffi_paykit_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypePeerAnswer.lift,
             errorHandler: FfiConverterTypeWalletError_lift
         )
 }
@@ -4906,6 +5021,31 @@ open func payeePublicEndpoints(payee: Data, unconfirmedIdentityConfirmed: Bool)a
 }
     
     /**
+     * The payment of `attempt_id`, as `payments` shows it; `None` when the journal doesn't
+     * hold it. No other payment is read, so use it to read the payment of an outcome.
+     *
+     * # Errors
+     *
+     * `InvalidInput` for an `attempt_id` that doesn't read; a store failure.
+     */
+open func payment(attemptId: String)async throws  -> PaymentEntry?  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_paykit_fn_method_nativewallet_payment(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(attemptId)
+                )
+            },
+            pollFunc: ffi_paykit_rust_future_poll_rust_buffer,
+            completeFunc: ffi_paykit_rust_future_complete_rust_buffer,
+            freeFunc: ffi_paykit_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterOptionTypePaymentEntry.lift,
+            errorHandler: FfiConverterTypeWalletError_lift
+        )
+}
+    
+    /**
      * List payment outcomes that the host has not yet acknowledged, including outcomes from
      * background settles, cancelled calls, and restarts (Paykit spec 7.2).
      */
@@ -5064,6 +5204,7 @@ open func publicationConflicts()async throws  -> [ListPublicationConflict]  {
      *
      * The next [`NativeWallet::flush`] sends the list; this call makes no try, which takes
      * seconds for a recipient that can't be reached. So call `flush` after the last list call.
+     * For several recipients, call [`NativeWallet::queue_lists`] once.
      *
      * While another installation with the same App ID published this recipient's newest list
      * or withdrew it, this one neither renews the list nor answers the recipient's list
@@ -5087,6 +5228,45 @@ open func publishListTo(recipient: Data, endpoints: [PrivateListEndpoint])async 
             completeFunc: ffi_paykit_rust_future_complete_void,
             freeFunc: ffi_paykit_rust_future_free_void,
             liftFunc: { $0 },
+            errorHandler: FfiConverterTypeWalletError_lift
+        )
+}
+    
+    /**
+     * Share a list with many counterparties, or end the sharing with them, in one call: as
+     * after an import, or before the user signs out. Each of `calls` does what its own method
+     * does, in the order given. Then call [`NativeWallet::flush`] once, which sends them all.
+     *
+     * Each call gets its own answer, in the order given, with the ID of its message
+     * ([`ListAnswer`]). One that can't be made, also one with invalid input, keeps no other from
+     * being made, and no counterparty is asked or waited for here. Two calls for the same
+     * counterparty follow each other as two single calls do. Calling again is safe only with the
+     * last wanted choice of each counterparty: an earlier one would replace it. A choice signed
+     * already isn't signed again. What refuses the whole call, such as `app_removed`, fails it.
+     * When the wallet can't go on after some are done, as when it is closed, each of the others
+     * has that error.
+     *
+     * Eight lists are a turn of their own, so every other call, such as a payment or a `receive`,
+     * waits for the ones under way and goes before the rest. A cancelled Kotlin coroutine leaves
+     * the lists after those undone. A cancelled Swift task doesn't stop the call: the rest goes
+     * on, until the wallet is closed.
+     *
+     * After the flush, [`NativeWallet::message_delivery`] with each `msg_id` says whether that
+     * counterparty has it: the host guide's "When the user signs out" tells how to read it.
+     */
+open func queueLists(calls: [ListCall])async throws  -> [ListAnswer]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_paykit_fn_method_nativewallet_queue_lists(
+                    self.uniffiClonePointer(),
+                    FfiConverterSequenceTypeListCall.lower(calls)
+                )
+            },
+            pollFunc: ffi_paykit_rust_future_poll_rust_buffer,
+            completeFunc: ffi_paykit_rust_future_complete_rust_buffer,
+            freeFunc: ffi_paykit_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeListAnswer.lift,
             errorHandler: FfiConverterTypeWalletError_lift
         )
 }
@@ -5423,6 +5603,32 @@ open func removeKeptPeer(peer: Data)async throws   {
 }
     
     /**
+     * Remove each of `peers` for the user: its `kept` reason and its `reply` grant, as
+     * [`NativeWallet::remove_kept_peer`] and [`NativeWallet::remove_reply`] do together, for all
+     * of them in one call, as when a profile is deleted. The wallet writes four in a request.
+     * One that isn't there is removed as well, and one that is blocked stays blocked.
+     *
+     * The answers are as for [`NativeWallet::keep_peers`]. A request that removes something that
+     * isn't there counts against the 60 a minute the Dispatch takes of those (Dispatch wire 9.2).
+     */
+open func removePeers(peers: [Data])async throws  -> [PeerAnswer]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_paykit_fn_method_nativewallet_remove_peers(
+                    self.uniffiClonePointer(),
+                    FfiConverterSequenceData.lower(peers)
+                )
+            },
+            pollFunc: ffi_paykit_rust_future_poll_rust_buffer,
+            completeFunc: ffi_paykit_rust_future_complete_rust_buffer,
+            freeFunc: ffi_paykit_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypePeerAnswer.lift,
+            errorHandler: FfiConverterTypeWalletError_lift
+        )
+}
+    
+    /**
      * Withdraw a public Payment Endpoint by its identifier (Paykit spec 4).
      */
 open func removePublicEndpoint(identifier: String)async throws  -> PublicationState  {
@@ -5530,6 +5736,27 @@ open func requestDestinationPreview(id: RequestId, options: PaymentOptions)async
             completeFunc: ffi_paykit_rust_future_complete_rust_buffer,
             freeFunc: ffi_paykit_rust_future_free_rust_buffer,
             liftFunc: FfiConverterSequenceTypeShownDestination.lift,
+            errorHandler: FfiConverterTypeWalletError_lift
+        )
+}
+    
+    /**
+     * What `requests` and `recurring_requests` answer, from one read of the wallet. Use it
+     * wherever both lists are wanted: two calls read every request record twice.
+     */
+open func requestLists()async throws  -> RequestLists  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_paykit_fn_method_nativewallet_request_lists(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_paykit_rust_future_poll_rust_buffer,
+            completeFunc: ffi_paykit_rust_future_complete_rust_buffer,
+            freeFunc: ffi_paykit_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeRequestLists_lift,
             errorHandler: FfiConverterTypeWalletError_lift
         )
 }
@@ -14800,6 +15027,105 @@ public func FfiConverterTypeInviteCodeStatus_lower(_ value: InviteCodeStatus) ->
 
 
 /**
+ * What [`NativeWallet::queue_lists`] came to for one of its calls.
+ */
+public struct ListAnswer {
+    /**
+     * The counterparty, as the call named it.
+     */
+    public var recipient: Data
+    /**
+     * The message that carries the list or the withdrawal, queued by this call or by an earlier
+     * one that asked for the same: [`NativeWallet::message_delivery`] says where it stands. None
+     * without an `error` when nothing has to be sent, as for a withdrawal from a counterparty no
+     * list ever went to.
+     */
+    public var msgId: String?
+    /**
+     * None once the call is made, else why it isn't known to be, as its own method would fail.
+     *
+     * `OutcomeUnknown`, `Storage`, `Recovery` and `Closed` can mean that the list or the
+     * withdrawal is queued: its answer is missing, or the wallet stopped before it could tell.
+     * With any other error this call queued nothing for it, though a later `receive` can still
+     * bring the counterparty the list the wallet was given ([`NativeWallet::publish_list_to`]).
+     * The code `conflict` says that a later call changed what the counterparty is to have before
+     * this one was made, and the later choice stands. Calling again is safe only with the last
+     * wanted choice of each counterparty: an earlier one would replace it.
+     */
+    public var error: WalletError?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The counterparty, as the call named it.
+         */recipient: Data, 
+        /**
+         * The message that carries the list or the withdrawal, queued by this call or by an earlier
+         * one that asked for the same: [`NativeWallet::message_delivery`] says where it stands. None
+         * without an `error` when nothing has to be sent, as for a withdrawal from a counterparty no
+         * list ever went to.
+         */msgId: String?, 
+        /**
+         * None once the call is made, else why it isn't known to be, as its own method would fail.
+         *
+         * `OutcomeUnknown`, `Storage`, `Recovery` and `Closed` can mean that the list or the
+         * withdrawal is queued: its answer is missing, or the wallet stopped before it could tell.
+         * With any other error this call queued nothing for it, though a later `receive` can still
+         * bring the counterparty the list the wallet was given ([`NativeWallet::publish_list_to`]).
+         * The code `conflict` says that a later call changed what the counterparty is to have before
+         * this one was made, and the later choice stands. Calling again is safe only with the last
+         * wanted choice of each counterparty: an earlier one would replace it.
+         */error: WalletError?) {
+        self.recipient = recipient
+        self.msgId = msgId
+        self.error = error
+    }
+}
+
+#if compiler(>=6)
+extension ListAnswer: Sendable {}
+#endif
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeListAnswer: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ListAnswer {
+        return
+            try ListAnswer(
+                recipient: FfiConverterData.read(from: &buf), 
+                msgId: FfiConverterOptionString.read(from: &buf), 
+                error: FfiConverterOptionTypeWalletError.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ListAnswer, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.recipient, into: &buf)
+        FfiConverterOptionString.write(value.msgId, into: &buf)
+        FfiConverterOptionTypeWalletError.write(value.error, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeListAnswer_lift(_ buf: RustBuffer) throws -> ListAnswer {
+    return try FfiConverterTypeListAnswer.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeListAnswer_lower(_ value: ListAnswer) -> RustBuffer {
+    return FfiConverterTypeListAnswer.lower(value)
+}
+
+
+/**
  * A Payment Endpoint of a request or of a Billing Period's payment details (Paykit wire 1.4).
  * A Private Payment List takes [`PrivateListEndpoint`].
  */
@@ -17965,6 +18291,88 @@ public func FfiConverterTypePaymentResult_lower(_ value: PaymentResult) -> RustB
 
 
 /**
+ * What a call for several contacts came to for one of them ([`NativeWallet::keep_peers`],
+ * [`NativeWallet::remove_peers`]).
+ */
+public struct PeerAnswer {
+    /**
+     * The contact, as the call named it.
+     */
+    public var peer: Data
+    /**
+     * None once it is done for this contact, else why it isn't known to be, as the call for it
+     * alone would fail.
+     *
+     * `OutcomeUnknown`, `Storage`, `Recovery` and `Closed` can mean that it was applied: its
+     * answer is missing, or the wallet stopped before it could tell. With any other error it
+     * wasn't. After a whole `receive` (neither `more` nor `stopped`) that reports no
+     * `KeptBatchesWaiting`, ask [`NativeWallet::kept_peer`] what to show, and again after the next
+     * one while it says `Unknown`. Call again for the contacts whose change the user still wants.
+     */
+    public var error: WalletError?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The contact, as the call named it.
+         */peer: Data, 
+        /**
+         * None once it is done for this contact, else why it isn't known to be, as the call for it
+         * alone would fail.
+         *
+         * `OutcomeUnknown`, `Storage`, `Recovery` and `Closed` can mean that it was applied: its
+         * answer is missing, or the wallet stopped before it could tell. With any other error it
+         * wasn't. After a whole `receive` (neither `more` nor `stopped`) that reports no
+         * `KeptBatchesWaiting`, ask [`NativeWallet::kept_peer`] what to show, and again after the next
+         * one while it says `Unknown`. Call again for the contacts whose change the user still wants.
+         */error: WalletError?) {
+        self.peer = peer
+        self.error = error
+    }
+}
+
+#if compiler(>=6)
+extension PeerAnswer: Sendable {}
+#endif
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePeerAnswer: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PeerAnswer {
+        return
+            try PeerAnswer(
+                peer: FfiConverterData.read(from: &buf), 
+                error: FfiConverterOptionTypeWalletError.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PeerAnswer, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.peer, into: &buf)
+        FfiConverterOptionTypeWalletError.write(value.error, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePeerAnswer_lift(_ buf: RustBuffer) throws -> PeerAnswer {
+    return try FfiConverterTypePeerAnswer.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePeerAnswer_lower(_ value: PeerAnswer) -> RustBuffer {
+    return FfiConverterTypePeerAnswer.lower(value)
+}
+
+
+/**
  * The inclusive bounds for one payment (Paykit wire 4.15).
  */
 public struct PerPaymentRange {
@@ -21081,6 +21489,73 @@ public func FfiConverterTypeRequestId_lift(_ buf: RustBuffer) throws -> RequestI
 #endif
 public func FfiConverterTypeRequestId_lower(_ value: RequestId) -> RustBuffer {
     return FfiConverterTypeRequestId.lower(value)
+}
+
+
+/**
+ * Both lists of the requests the payer holds, from one read of the wallet.
+ */
+public struct RequestLists {
+    /**
+     * What `requests` answers.
+     */
+    public var oneTime: OneTimeRequestList
+    /**
+     * What `recurring_requests` answers.
+     */
+    public var recurring: RecurringRequestList
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * What `requests` answers.
+         */oneTime: OneTimeRequestList, 
+        /**
+         * What `recurring_requests` answers.
+         */recurring: RecurringRequestList) {
+        self.oneTime = oneTime
+        self.recurring = recurring
+    }
+}
+
+#if compiler(>=6)
+extension RequestLists: Sendable {}
+#endif
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRequestLists: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RequestLists {
+        return
+            try RequestLists(
+                oneTime: FfiConverterTypeOneTimeRequestList.read(from: &buf), 
+                recurring: FfiConverterTypeRecurringRequestList.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RequestLists, into buf: inout [UInt8]) {
+        FfiConverterTypeOneTimeRequestList.write(value.oneTime, into: &buf)
+        FfiConverterTypeRecurringRequestList.write(value.recurring, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRequestLists_lift(_ buf: RustBuffer) throws -> RequestLists {
+    return try FfiConverterTypeRequestLists.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRequestLists_lower(_ value: RequestLists) -> RustBuffer {
+    return FfiConverterTypeRequestLists.lower(value)
 }
 
 
@@ -31345,6 +31820,101 @@ extension LimitPeriod: Equatable, Hashable {}
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 /**
+ * One call of [`NativeWallet::queue_lists`].
+ */
+
+public enum ListCall {
+    
+    /**
+     * As [`NativeWallet::publish_list_to`].
+     */
+    case publish(
+        /**
+         * The counterparty that gets the list.
+         */recipient: Data, 
+        /**
+         * The endpoints offered to it.
+         */endpoints: [PrivateListEndpoint]
+    )
+    /**
+     * As [`NativeWallet::withdraw_list_from`].
+     */
+    case withdraw(
+        /**
+         * The counterparty that is to have no list any longer.
+         */recipient: Data
+    )
+}
+
+
+#if compiler(>=6)
+extension ListCall: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeListCall: FfiConverterRustBuffer {
+    typealias SwiftType = ListCall
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ListCall {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .publish(recipient: try FfiConverterData.read(from: &buf), endpoints: try FfiConverterSequenceTypePrivateListEndpoint.read(from: &buf)
+        )
+        
+        case 2: return .withdraw(recipient: try FfiConverterData.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ListCall, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .publish(recipient,endpoints):
+            writeInt(&buf, Int32(1))
+            FfiConverterData.write(recipient, into: &buf)
+            FfiConverterSequenceTypePrivateListEndpoint.write(endpoints, into: &buf)
+            
+        
+        case let .withdraw(recipient):
+            writeInt(&buf, Int32(2))
+            FfiConverterData.write(recipient, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeListCall_lift(_ buf: RustBuffer) throws -> ListCall {
+    return try FfiConverterTypeListCall.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeListCall_lower(_ value: ListCall) -> RustBuffer {
+    return FfiConverterTypeListCall.lower(value)
+}
+
+
+extension ListCall: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
  * Why a counterparty's Private Payment List waits for new endpoints (Paykit spec 8.4,
  * "Reusable and single-use endpoints").
  */
@@ -40336,6 +40906,30 @@ fileprivate struct FfiConverterOptionTypeDispatchApproval: FfiConverterRustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypePaymentEntry: FfiConverterRustBuffer {
+    typealias SwiftType = PaymentEntry?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypePaymentEntry.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypePaymentEntry.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypePerPaymentRange: FfiConverterRustBuffer {
     typealias SwiftType = PerPaymentRange?
 
@@ -41821,6 +42415,31 @@ fileprivate struct FfiConverterSequenceTypeInviteCodeStatus: FfiConverterRustBuf
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeListAnswer: FfiConverterRustBuffer {
+    typealias SwiftType = [ListAnswer]
+
+    public static func write(_ value: [ListAnswer], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeListAnswer.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ListAnswer] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ListAnswer]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeListAnswer.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeListEndpoint: FfiConverterRustBuffer {
     typealias SwiftType = [ListEndpoint]
 
@@ -42013,6 +42632,31 @@ fileprivate struct FfiConverterSequenceTypePaymentEntry: FfiConverterRustBuffer 
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypePaymentEntry.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypePeerAnswer: FfiConverterRustBuffer {
+    typealias SwiftType = [PeerAnswer]
+
+    public static func write(_ value: [PeerAnswer], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypePeerAnswer.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [PeerAnswer] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [PeerAnswer]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypePeerAnswer.read(from: &buf))
         }
         return seq
     }
@@ -42596,6 +43240,31 @@ fileprivate struct FfiConverterSequenceTypeAppScope: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeListCall: FfiConverterRustBuffer {
+    typealias SwiftType = [ListCall]
+
+    public static func write(_ value: [ListCall], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeListCall.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ListCall] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ListCall]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeListCall.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypePaymentOutcome: FfiConverterRustBuffer {
     typealias SwiftType = [PaymentOutcome]
 
@@ -43075,7 +43744,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_identity() != 20943) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_keep_peer() != 52945) {
+    if (uniffi_paykit_checksum_method_nativewallet_keep_peer() != 3793) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_paykit_checksum_method_nativewallet_keep_peers() != 48877) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_kept_peer() != 44280) {
@@ -43129,6 +43801,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_payee_public_endpoints() != 47685) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_paykit_checksum_method_nativewallet_payment() != 62147) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_paykit_checksum_method_nativewallet_payment_outcomes() != 62686) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -43147,7 +43822,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_publication_conflicts() != 13055) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_publish_list_to() != 12041) {
+    if (uniffi_paykit_checksum_method_nativewallet_publish_list_to() != 29367) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_paykit_checksum_method_nativewallet_queue_lists() != 61324) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_receipts() != 47432) {
@@ -43186,6 +43864,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_remove_kept_peer() != 63864) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_paykit_checksum_method_nativewallet_remove_peers() != 36248) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_paykit_checksum_method_nativewallet_remove_public_endpoint() != 57504) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -43196,6 +43877,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_request_destination_preview() != 668) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_paykit_checksum_method_nativewallet_request_lists() != 56477) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_request_receipts() != 36643) {

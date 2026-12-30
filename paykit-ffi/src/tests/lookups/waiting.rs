@@ -44,6 +44,17 @@ impl Behind {
     /// [`World::let_go`].
     async fn reading(&self, world: &World) -> Read {
         world.hold_back_after(("GET", "/feed"), "POST", "/ops");
+        self.held(world).await
+    }
+
+    /// As [`Behind::reading`], for a read that goes on with the page the one before it stopped
+    /// inside: it handles a message before it asks for the feed.
+    async fn reading_on(&self, world: &World) -> Read {
+        world.hold_back("POST", "/ops");
+        self.held(world).await
+    }
+
+    async fn held(&self, world: &World) -> Read {
         let wallet = self.wallet.clone();
         let read = tokio::spawn(async move { wallet.receive().await });
         soon(async {
@@ -198,7 +209,7 @@ async fn two_reads_at_once(world: &World) -> TestResult {
     soon(tap).await?;
 
     // Neither ends the other when no call waits.
-    let read = b.reading(world).await;
+    let read = b.reading_on(world).await;
     let mut second = Box::pin(b.wallet.receive());
     assert!(!ended(&mut second).await);
     world.let_go();
