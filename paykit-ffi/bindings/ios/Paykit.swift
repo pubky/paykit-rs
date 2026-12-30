@@ -2079,8 +2079,8 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     
     /**
      * Add each of `peers` as a contact, as [`NativeWallet::keep_peer`] adds one: call it once
-     * for all of them, as after an import. The wallet writes eight in a request, and no contact
-     * is waited for.
+     * for all of them, as after an import. The wallet writes eight in a request, sends up to four
+     * requests at the same time, and waits for no contact.
      *
      * Each entry gets its own answer, in the order given. One that can't be added, also one that
      * names no identity (`InvalidInput`), keeps no other from being added. One named twice is
@@ -2091,11 +2091,11 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * One that may have reached the Dispatch is dropped about 30 days after its first send
      * (`KeptBatchDropped`).
      *
-     * Each request is a turn of its own: another call, such as a payment or a `receive`, waits
-     * behind at most one turn each time it queues for the wallet. The first turn may send one
-     * earlier batch again before its own. A cancelled Kotlin coroutine leaves undone what the turn
-     * under way doesn't hold. A cancelled Swift task doesn't stop the call: the rest goes on,
-     * until the wallet is closed.
+     * The requests sent together are one turn: another call, such as a payment or a `receive`,
+     * waits behind at most one turn each time it queues for the wallet. The first turn may send
+     * up to four earlier batches again before its own. A cancelled Kotlin coroutine leaves undone
+     * what the turn under way doesn't hold. A cancelled Swift task doesn't stop the call: the rest
+     * goes on, until the wallet is closed.
      */
     func keepPeers(peers: [Data]) async throws  -> [PeerAnswer]
     
@@ -2437,8 +2437,8 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * counterparty follow each other as two single calls do. Calling again is safe only with the
      * last wanted choice of each counterparty: an earlier one would replace it. A choice signed
      * already isn't signed again. What refuses the whole call, such as `app_removed`, fails it.
-     * When the wallet can't go on after some are done, as when it is closed, each of the others
-     * has that error.
+     * When the wallet can't go on, as when it is closed, each list decided before keeps its
+     * answer, and each of the others has that error. With none decided the whole call fails.
      *
      * Eight lists are a turn of their own, so every other call, such as a payment or a `receive`,
      * waits for the ones under way and goes before the rest. A cancelled Kotlin coroutine leaves
@@ -2618,11 +2618,15 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     /**
      * Remove each of `peers` for the user: its `kept` reason and its `reply` grant, as
      * [`NativeWallet::remove_kept_peer`] and [`NativeWallet::remove_reply`] do together, for all
-     * of them in one call, as when a profile is deleted. The wallet writes four in a request.
-     * One that isn't there is removed as well, and one that is blocked stays blocked.
+     * of them in one call, as when a profile is deleted. For more than four, the wallet as a rule
+     * reads the Dispatch's lists first and removes what is there, up to eight entries in a request:
+     * 200 contacts that are there for one reason take 26 requests, and 51 if each is there for
+     * both. One that isn't there is removed as well, and one that is blocked stays blocked.
      *
-     * The answers are as for [`NativeWallet::keep_peers`]. A request that removes something that
-     * isn't there counts against the 60 a minute the Dispatch takes of those (Dispatch wire 9.2).
+     * The answers are as for [`NativeWallet::keep_peers`]. While the Dispatch can't be reached,
+     * that first read fails: so does the call then, with nothing removed or kept to go later and an
+     * error other than `OutcomeUnknown`, and the host makes it again. Four or fewer are removed
+     * without that read, and a removal that got no answer can go later by itself.
      */
     func removePeers(peers: [Data]) async throws  -> [PeerAnswer]
     
@@ -4517,8 +4521,8 @@ open func keepPeer(peer: Data)async throws   {
     
     /**
      * Add each of `peers` as a contact, as [`NativeWallet::keep_peer`] adds one: call it once
-     * for all of them, as after an import. The wallet writes eight in a request, and no contact
-     * is waited for.
+     * for all of them, as after an import. The wallet writes eight in a request, sends up to four
+     * requests at the same time, and waits for no contact.
      *
      * Each entry gets its own answer, in the order given. One that can't be added, also one that
      * names no identity (`InvalidInput`), keeps no other from being added. One named twice is
@@ -4529,11 +4533,11 @@ open func keepPeer(peer: Data)async throws   {
      * One that may have reached the Dispatch is dropped about 30 days after its first send
      * (`KeptBatchDropped`).
      *
-     * Each request is a turn of its own: another call, such as a payment or a `receive`, waits
-     * behind at most one turn each time it queues for the wallet. The first turn may send one
-     * earlier batch again before its own. A cancelled Kotlin coroutine leaves undone what the turn
-     * under way doesn't hold. A cancelled Swift task doesn't stop the call: the rest goes on,
-     * until the wallet is closed.
+     * The requests sent together are one turn: another call, such as a payment or a `receive`,
+     * waits behind at most one turn each time it queues for the wallet. The first turn may send
+     * up to four earlier batches again before its own. A cancelled Kotlin coroutine leaves undone
+     * what the turn under way doesn't hold. A cancelled Swift task doesn't stop the call: the rest
+     * goes on, until the wallet is closed.
      */
 open func keepPeers(peers: [Data])async throws  -> [PeerAnswer]  {
     return
@@ -5265,8 +5269,8 @@ open func publishListTo(recipient: Data, endpoints: [PrivateListEndpoint])async 
      * counterparty follow each other as two single calls do. Calling again is safe only with the
      * last wanted choice of each counterparty: an earlier one would replace it. A choice signed
      * already isn't signed again. What refuses the whole call, such as `app_removed`, fails it.
-     * When the wallet can't go on after some are done, as when it is closed, each of the others
-     * has that error.
+     * When the wallet can't go on, as when it is closed, each list decided before keeps its
+     * answer, and each of the others has that error. With none decided the whole call fails.
      *
      * Eight lists are a turn of their own, so every other call, such as a payment or a `receive`,
      * waits for the ones under way and goes before the rest. A cancelled Kotlin coroutine leaves
@@ -5641,11 +5645,15 @@ open func removeKeptPeer(peer: Data)async throws   {
     /**
      * Remove each of `peers` for the user: its `kept` reason and its `reply` grant, as
      * [`NativeWallet::remove_kept_peer`] and [`NativeWallet::remove_reply`] do together, for all
-     * of them in one call, as when a profile is deleted. The wallet writes four in a request.
-     * One that isn't there is removed as well, and one that is blocked stays blocked.
+     * of them in one call, as when a profile is deleted. For more than four, the wallet as a rule
+     * reads the Dispatch's lists first and removes what is there, up to eight entries in a request:
+     * 200 contacts that are there for one reason take 26 requests, and 51 if each is there for
+     * both. One that isn't there is removed as well, and one that is blocked stays blocked.
      *
-     * The answers are as for [`NativeWallet::keep_peers`]. A request that removes something that
-     * isn't there counts against the 60 a minute the Dispatch takes of those (Dispatch wire 9.2).
+     * The answers are as for [`NativeWallet::keep_peers`]. While the Dispatch can't be reached,
+     * that first read fails: so does the call then, with nothing removed or kept to go later and an
+     * error other than `OutcomeUnknown`, and the host makes it again. Four or fewer are removed
+     * without that read, and a removal that got no answer can go later by itself.
      */
 open func removePeers(peers: [Data])async throws  -> [PeerAnswer]  {
     return
@@ -43791,7 +43799,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_keep_peer() != 3793) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_keep_peers() != 48877) {
+    if (uniffi_paykit_checksum_method_nativewallet_keep_peers() != 55553) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_kept_peer() != 44280) {
@@ -43869,7 +43877,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_publish_list_to() != 29367) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_queue_lists() != 61324) {
+    if (uniffi_paykit_checksum_method_nativewallet_queue_lists() != 54154) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_receipts() != 47432) {
@@ -43908,7 +43916,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_remove_kept_peer() != 63864) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_remove_peers() != 36248) {
+    if (uniffi_paykit_checksum_method_nativewallet_remove_peers() != 64342) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_remove_public_endpoint() != 57504) {
