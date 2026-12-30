@@ -1752,8 +1752,15 @@ impl Paykit {
                 && !left_by_request
                 && !stopped_by_user
                 // Held after a restore until the user confirms it, which is refused where the hold
-                // is passed (Paykit spec 7.2, "What a restore loses").
-                && !(automatic && self.held(&record_key, &record).await?);
+                // is passed (Paykit spec 7.2, "What a restore loses"): the user is asked without a
+                // wait for the Homeserver.
+                && !self
+                    .hold_unconfirmed(
+                        &record_key,
+                        &record,
+                        options.possibly_cancelled_confirmed.as_ref(),
+                    )
+                    .await?;
             let shown = if beside {
                 let at = period_target.record_target();
                 let (read, claim) = Box::pin(self.record_beside_claim(&at, &obligation)).await?;

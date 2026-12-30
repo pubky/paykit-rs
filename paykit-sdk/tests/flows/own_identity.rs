@@ -457,11 +457,10 @@ async fn held_after_restore(w: &World) -> (Paykit, RequestRef) {
 }
 
 #[tokio::test]
-async fn test_own_identity_alarm_told_after_a_paid_period_and_before_a_hold() {
-    // The restored wallet holds the subscription until alice confirms it, and the own
-    // identity.json read beside the period's record and its claim stops the wallet. Alice isn't
-    // asked to confirm a payment that can't go on: she is told that her phone paid january,
-    // which only the claim shows, or else the alarm.
+async fn test_own_identity_alarm_told_after_a_paid_period() {
+    // Alice confirmed the subscription that her restored wallet held, and the own identity.json
+    // read beside the period's record and its claim stops the wallet. She is told that her phone
+    // paid january, which only the claim shows, or else the alarm.
     for paid in [false, true] {
         let w = World::new();
         let mut phone = w.wallet("phone").await;
@@ -480,7 +479,9 @@ async fn test_own_identity_alarm_told_after_a_paid_period_and_before_a_hold() {
         }
         publish_another_body(&w, &wallet);
         let calls = w.rail.all_pay_calls().len();
-        let refused = pay(&mut wallet, &request, true).await.unwrap_err();
+        let confirmed = crate::common::over_hold(&wallet, &request).await;
+        let refused = by_user(&mut wallet, &request, january(), confirmed).await;
+        let refused = refused.unwrap_err();
         if paid {
             assert_eq!(refused.refusal(), Some(&Refusal::AlreadyPaid));
         } else {
@@ -503,27 +504,21 @@ async fn test_own_identity_alarm_told_after_a_paid_period_and_before_a_hold() {
 
 #[tokio::test]
 async fn test_own_identity_unread_claim_of_a_period_told_where_the_claim_is_judged() {
-    // The claim read beside the period's record failed: what refuses the payment before the
-    // claim is judged is told, and the failure once nothing else does.
+    // The claim read beside the period's record failed: that is told where nothing refuses the
+    // payment before the claim is judged, as the hold of her restored wallet did until alice
+    // confirmed it.
     let w = World::new();
     let (mut wallet, request) = held_after_restore(&w).await;
-    unreachable(&w, "/claims/");
-    let from = w.router.log().len();
-    let refused = pay(&mut wallet, &request, true).await.unwrap_err();
-    assert!(
-        matches!(refused.refusal(), Some(Refusal::HeldAfterRestore { .. })),
-        "{refused:?}"
-    );
-    assert_eq!(asked(&w, from, "/claims/"), 1);
     let confirmed = crate::common::over_hold(&wallet, &request).await;
     unreachable(&w, "/claims/");
+    let from = w.router.log().len();
     let unread = by_user(&mut wallet, &request, january(), confirmed.clone()).await;
     let unread = unread.unwrap_err();
     assert!(
         matches!(unread, PaykitError::Client(AppError::Transport(_))),
         "{unread:?}"
     );
-    assert_eq!(asked(&w, from, "/claims/"), 2);
+    assert_eq!(asked(&w, from, "/claims/"), 1);
     assert!(wallet.payments().await.unwrap().is_empty());
     assert!(w.rail.all_pay_calls().is_empty());
     let paid = by_user(&mut wallet, &request, january(), confirmed).await;
@@ -580,26 +575,24 @@ async fn test_own_identity_past_60s_since_a_periods_record_read_again() {
 
 #[tokio::test]
 async fn test_own_identity_alarm_beside_a_periods_record_told_before_what_else_refuses() {
-    // The own identity.json stopped the wallet: it doesn't ask the user to confirm the hold of a
-    // payment it can't make, nor say that the period's record can't be read now.
-    for record_fails in [false, true] {
-        let w = World::new();
-        let (mut wallet, request) = held_after_restore(&w).await;
-        publish_another_body(&w, &wallet);
-        if record_fails {
-            unreachable(&w, &period_path(&wallet, &request));
-        }
-        let stopped = pay(&mut wallet, &request, true).await.unwrap_err();
-        assert!(
-            matches!(
-                stopped,
-                PaykitError::Client(AppError::Alarm(Alarm::Equivocation { .. }))
-            ),
-            "record_fails {record_fails}: {stopped:?}"
-        );
-        assert!(wallet.payments().await.unwrap().is_empty());
-        assert!(w.rail.all_pay_calls().is_empty());
-    }
+    // The own identity.json stopped the wallet: it doesn't say of a payment it can't make that the
+    // period's record can't be read now.
+    let w = World::new();
+    let (mut wallet, request) = held_after_restore(&w).await;
+    publish_another_body(&w, &wallet);
+    unreachable(&w, &period_path(&wallet, &request));
+    let confirmed = crate::common::over_hold(&wallet, &request).await;
+    let stopped = by_user(&mut wallet, &request, january(), confirmed).await;
+    let stopped = stopped.unwrap_err();
+    assert!(
+        matches!(
+            stopped,
+            PaykitError::Client(AppError::Alarm(Alarm::Equivocation { .. }))
+        ),
+        "{stopped:?}"
+    );
+    assert!(wallet.payments().await.unwrap().is_empty());
+    assert!(w.rail.all_pay_calls().is_empty());
 }
 
 #[tokio::test]
@@ -637,10 +630,12 @@ async fn test_own_identity_not_read_for_a_period_its_request_leaves_to_the_user(
 }
 
 #[tokio::test]
-async fn test_own_identity_not_read_for_an_automatic_payment_held_after_a_restore() {
-    // The hold lasts until alice confirms it, so each automatic try reads the period's record
-    // alone: that decides first, as her phone may have paid the period since.
-    for paid in [false, true] {
+async fn test_own_identity_not_read_for_a_payment_held_after_a_restore() {
+    // The hold lasts until alice confirms it, so each automatic try, and hers until then, reads
+    // the period's record alone: that decides first, as her phone may have paid the period since.
+    // She is asked without a wait for her Homeserver.
+    for (paid, by_hand) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("paid {paid}, by hand {by_hand}");
         let w = World::new();
         let mut phone = w.wallet("phone").await;
         let (mut wallet, request) = held_after_restore(&w).await;
@@ -650,17 +645,25 @@ async fn test_own_identity_not_read_for_an_automatic_payment_held_after_a_restor
         }
         homeserver_silent(&w);
         let (from, before) = (w.router.log().len(), spent(&w));
-        let refused = by_policy(&mut wallet, &request, january()).await;
+        let refused = if by_hand {
+            pay(&mut wallet, &request, true).await
+        } else {
+            by_policy(&mut wallet, &request, january()).await
+        };
         let refused = refused.unwrap_err();
         let told = match refused.refusal() {
             Some(Refusal::AlreadyPaid) => paid,
             Some(Refusal::HeldAfterRestore { .. }) => !paid,
             _ => false,
         };
-        assert!(told, "paid {paid}: {refused:?}");
-        assert_eq!(asked(&w, from, "/records/"), 1, "paid {paid}");
+        assert!(told, "{case}: {refused:?}");
+        assert_eq!(
+            asked(&w, from, &period_path(&wallet, &request)),
+            1,
+            "{case}"
+        );
         // No claim, no wait for the Homeserver.
-        assert_eq!(spent(&w), before, "paid {paid}");
+        assert_eq!(spent(&w), before, "{case}");
     }
 }
 

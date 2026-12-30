@@ -21,8 +21,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   5 instead of 6 under an Allowance. The period's record, its claim and the wallet's own
   `identity.json` are read at the same time.
 - Such a payment ends on an alarm its own `identity.json` or the claim raises before it
-  asks the user to confirm anything. A period that its record shows paid is still told first,
-  and without waiting for the wallet's own Homeserver.
+  asks the user to confirm anything else than what a restore may have lost. That question, and a
+  period that its record shows paid, are still told first, and without waiting for the wallet's
+  own Homeserver.
 
 ### Messages
 
