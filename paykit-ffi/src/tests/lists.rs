@@ -1,8 +1,10 @@
 //! Private Payment Lists through the wallet bindings (Paykit spec 8.4.1).
 
 use super::{
+    lookups::{held_back, soon},
     method::Account,
     refusal::categorized,
+    storage::DeviceStore,
     wallet::{enrolled_payer, enrolled_wallet, host, run},
     TestResult,
 };
@@ -775,6 +777,69 @@ async fn left_while_lists_wait(world: &World) -> TestResult {
         }
     }
     Ok(())
+}
+
+/// The user signs out while a call takes back the messages its new lists replaced. Those lists are
+/// queued by then, so each has its message all the same.
+async fn left_while_replaced_lists_are_taken_back(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = WalletScopes {
+        request: true,
+        ..Default::default()
+    };
+    let (host, wallet, app_id, _signer) =
+        Box::pin(enrolled_wallet(world, root.path(), account, scopes, None)).await?;
+    wallet.receive().await?;
+    let mut to: Vec<Vec<u8>> = Vec::new();
+    for n in 0..3 {
+        to.push(world.identity(&format!("left-{n}"))?.public().into());
+    }
+    let share = |offer: &str| -> Vec<_> {
+        let each = to.iter().cloned();
+        each.map(|recipient| ListCall::Publish {
+            recipient,
+            endpoints: vec![endpoint("btc-lightning-bolt12", offer)],
+        })
+        .collect()
+    };
+    let first = wallet.queue_lists(share("lno1first")).await?;
+    let first = messages(&share("lno1first"), first);
+
+    let second = || share("lno1second");
+    world.hold_back("POST", "/ops");
+    let leaving = async {
+        held_back(world, 1).await;
+        DeviceStore::hold_take_back(root.path(), true);
+        world.let_go();
+        soon(async {
+            while !DeviceStore::held_take_back(root.path()) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        wallet.clone().leave_dispatch(100).await
+    };
+    let (shared, left) = tokio::join!(wallet.queue_lists(second()), leaving);
+    left?;
+    DeviceStore::hold_take_back(root.path(), false);
+    assert!(shared.is_ok(), "no list has its answer: {shared:?}");
+    let shared = messages(&second(), shared?);
+    assert!(shared.iter().all(|message| matches!(message, Ok(Some(_)))));
+    assert!(shared.iter().all(|message| !first.contains(message)));
+
+    // Each is the message of its list: the same call signs nothing new.
+    wallet.shutdown().await?;
+    let wallet = host.load(app_id).await?;
+    let again = wallet.queue_lists(second()).await?;
+    assert_eq!(messages(&second(), again), shared);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_lists_many_left_after_they_were_queued_keep_their_messages() {
+    run(Backend::Scripted, left_while_replaced_lists_are_taken_back);
 }
 
 #[test]
