@@ -302,6 +302,8 @@ async fn ended_while_it_waits(world: &World, wait: Wait, end: End) -> TestResult
         registering.abort();
         assert!(soon(registering).await.is_err());
         // The call goes a moment later, on the bindings' own threads, and lets its place go last.
+        // One that waits for the relay holds none: it has no turn queued, and once stopped it
+        // isn't polled again, whatever the relay answers.
         drop(soon(wallet.push_turns.lock()).await);
     } else {
         let ended = soon(registering).await?;

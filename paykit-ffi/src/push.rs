@@ -252,19 +252,22 @@ impl NativeWallet {
     /// Register this device for pushes at the app's current service: the service mints a
     /// push key, `relay` binds `device_token` to it, and the service keeps the relay's handle
     /// for `relay_url` (Dispatch spec 9 steps 1 to 3). Registering again at the same relay URL
-    /// keeps the push key; another relay URL replaces the registration. Each step is saved as
-    /// it completes, so after a failure the same call, with the device's current token, resumes
-    /// it. `reregister_push` repeats the setting saved last: an earlier one, with the token it
-    /// had, if this call ended before its first save. The next receive reports `PushRegistered`.
+    /// keeps the push key; another relay URL replaces the registration. The next receive reports
+    /// `PushRegistered`.
+    ///
+    /// Each step is saved as it completes. If a push call was interrupted, call `register_push`
+    /// with the current device token. It finishes a registration and a rotation alike; a rotation
+    /// that had changed nothing yet isn't made, and the push key stays. Only an interrupted
+    /// `unregister_push` is called again itself.
     ///
     /// The relay is asked only after the service has started the registration, so after a
     /// `push_relay_refused` the previous registration may no longer be active and the saved
     /// setting holds the refused inputs: call this again with correct ones (`reregister_push`
     /// would repeat the refused ones). The wallet's transport refuses a relay host with an
     /// address that isn't public, which can depend on the current network, such as a captive
-    /// portal or filtering DNS: the same inputs (`reregister_push`) may pass on another
-    /// network. After `push_relay_quota_exceeded`, call `rotate_push_key`: registering again
-    /// at the same relay URL keeps the push key.
+    /// portal or filtering DNS: the same inputs may pass on another network. After
+    /// `push_relay_quota_exceeded`, call `rotate_push_key`: registering again at the same relay
+    /// URL keeps the push key.
     ///
     /// When a first read is owed, after a restore or with feed continuity unverified, the
     /// call makes it before it writes, as Paykit's own outgoing calls do, and the next
@@ -274,8 +277,8 @@ impl NativeWallet {
     ///
     /// The push calls are also refused with `client_not_now` when the registration at the
     /// service kept changing through each of its four starts, such as when another device
-    /// of the same App ID registers or a rotation runs at the same time. The same push call
-    /// made again may pass.
+    /// of the same App ID registers or a rotation runs at the same time. Go on later, as after
+    /// an interrupted call.
     ///
     /// The wallet's other calls go on while the call waits for the relay, and between its steps
     /// at the service. `unregister_push`, or a registration made in that time, stands: this call
@@ -283,8 +286,7 @@ impl NativeWallet {
     /// registered the same relay URL and device token already, or fails as the relay does. Don't
     /// make it again by itself: the user may have turned pushes off. It ends with `Closed` when
     /// the wallet does, and once its wait is dropped, after the step under way: a cancelled
-    /// Kotlin coroutine drops it, a cancelled Swift task doesn't. Make it again then, with the
-    /// current token.
+    /// Kotlin coroutine drops it, a cancelled Swift task doesn't.
     ///
     /// The relay's requests go through this wallet's own transport. Fails, before any call
     /// and with the registration in place left as it is, with `InvalidInput` naming
@@ -309,13 +311,12 @@ impl NativeWallet {
     }
 
     /// Register again with the relay URL and device token the app keeps, when its
-    /// registration isn't set at its current service: after a provider change, or a
-    /// registration a failure left half done. The registration as it stands when it is set
-    /// already; `None` when the app keeps no push setting. For a new device token, or after a
-    /// `register_push` that was interrupted, call `register_push` with the current token: the
-    /// setting kept here may be an earlier one. When a first read is owed, the call makes it
-    /// first, as `register_push` does. Refused as `client_not_now` when the registration kept
-    /// changing, or another push call came ahead of it, as for `register_push`. Fails with
+    /// registration isn't set at its current service, such as after a provider change. The
+    /// registration as it stands when it is set already; `None` when the app keeps no push
+    /// setting. For a new device token, or if a push call was interrupted, call `register_push`
+    /// instead: the setting kept here may be an earlier one. When a first read is owed, the call
+    /// makes it first, as `register_push` does. Refused as `client_not_now` when the registration
+    /// kept changing, or another push call came ahead of it, as for `register_push`. Fails with
     /// `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
     /// valid one, as for `register_push`. The saved relay URL and device token it repeats
     /// aren't checked here, since the Dispatch client keeps them to itself: a relay origin on
@@ -331,10 +332,11 @@ impl NativeWallet {
     }
 
     /// Rotate the push key: the service mints a new one in place of the current, and the
-    /// device registers with the relay again under it (Dispatch spec 9 step 1). Refused as
+    /// device registers with the relay again under it (Dispatch spec 9 step 1). Each call
+    /// replaces the key, so finish an interrupted one with `register_push`. Refused as
     /// `push_not_registered`, with nothing sent, when the app keeps no push key at the current
     /// service: call `register_push`, which also finishes a registration interrupted before it
-    /// got one. One interrupted later, such as by `push_relay_quota_exceeded`, is rotated.
+    /// got one. One that ended later, such as with `push_relay_quota_exceeded`, is rotated.
     /// Refused as `client_not_now` when the registration kept changing, or another push call
     /// came ahead of it, as for `register_push`. After a `push_relay_refused` the old push key
     /// may no longer be active and the saved setting holds the refused inputs: call

@@ -853,7 +853,7 @@ fn app_refusal_category(refusal: &AppRefusal) -> (Category, &'static str) {
 /// The longest wait a push relay's `retry_after` asks for that the bindings pass on: one
 /// hour. The relay is the vendor's, a party trusted less than the wallet's Dispatch
 /// service, whose wait passes uncapped: a host that waited a huge one from the relay before
-/// `reregister_push` would stop getting pushes, with nothing telling the user.
+/// `register_push` would stop getting pushes, with nothing telling the user.
 const PUSH_RELAY_RETRY_AFTER_MAX_MS: u64 = 3_600_000;
 
 /// The action, code and Dispatch details of a failure of the Dispatch client.
@@ -928,7 +928,7 @@ fn client_failure(e: &AppError) -> (Category, WalletFailure) {
             let (category, code) = transport_category(transport);
             failure(category, code)
         }
-        // Any other failure may pass: the relay may come back, and `reregister_push` resumes
+        // Any other failure may pass: the relay may come back, and `register_push` goes on
         // from the saved setting. The relay's wait is capped (`PUSH_RELAY_RETRY_AFTER_MAX_MS`).
         AppError::PushRelay(relay) => {
             let (category, mut failure) = failure(RetryLater, "push_relay_unavailable");
