@@ -53,7 +53,7 @@ abis=(arm64-v8a armeabi-v7a x86_64)
 # size profile relies on LTO. Full DWARF metadata is kept here for native-debug-symbols.zip,
 # then stripped from the libraries packaged in the AAR.
 CARGO_PROFILE_RELEASE_SMALLER_DEBUG=2 CARGO_PROFILE_RELEASE_SMALLER_STRIP=false \
-    cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 --platform 28 --no-strip -o "$work/jniLibs" \
+    cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 --platform 28 -o "$work/jniLibs" \
     rustc --locked --profile release-smaller -p paykit-ffi --lib --crate-type cdylib
 for abi in "${abis[@]}"; do
     lib="$work/jniLibs/$abi/libpaykit.so"
