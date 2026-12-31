@@ -19219,3 +19219,193 @@ async fn test_allowances_end_and_executor_notice_wait_under_a_renewal_without_al
     wallet.receive(None).await.unwrap();
     assert_eq!(verdicts(&wallet).await, both(true));
 }
+
+/// A fresh proposal placed over a retained delete (`expected_version != NONE`) whose withdrawal
+/// was already received closes instead of waiting indefinitely (Paykit spec 8.3.1).
+#[tokio::test]
+async fn test_allowances_reopened_proposal_with_received_withdrawal_closes() {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let mut wallet = Box::pin(wallet(&w)).await;
+    let (theirs, mine) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+    let id = wallet.allowance(&mine).await.unwrap().allowance_id;
+
+    // Delete the first pending proposal so the record holds a retained delete on Alice's Dispatch.
+    shop.end_allowance(&theirs).await.unwrap();
+    assert_eq!(
+        Box::pin(taken(&mut wallet, "paykit.allowance_end")).await,
+        1
+    );
+    assert!(matches!(
+        wallet.allowance(&mine).await.unwrap_err().refusal(),
+        Some(Refusal::NotFound)
+    ));
+
+    // Deliver a fresh proposal under the same Allowance ID and its withdrawal before Alice reads,
+    // so placing the reopened proposal writes over the retained delete while the withdrawal is
+    // already waiting in `ae/`.
+    let reopened = competing_proposal(&w, &shop, &wallet, &id);
+    w.inject(
+        &w.bob,
+        "shop",
+        &w.alice,
+        &[wallet.app_id()],
+        "paykit.allowance_end",
+        vec![reopened.hash()],
+        json!({ "allowance_id": id.as_str() })
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
+
+    wallet.receive(None).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    assert!(matches!(
+        wallet.allowance(&mine).await.unwrap_err().refusal(),
+        Some(Refusal::NotFound)
+    ));
+    assert!(wallet
+        .app()
+        .protocol_scan("paykit", b"ae/")
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// An incomparable withdrawal whose `pending_create.proposal_at` cannot be ordered before the
+/// withdrawal position must return `Waits` before reading `shared_evidence`, avoiding both
+/// unnecessary evidence scans and failure on an unrelated evidence read error (Paykit spec 8.3.1).
+#[tokio::test]
+async fn test_allowances_incomparable_withdrawal_waits_without_reading_shared_evidence() {
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+
+    async fn sync_dispatch_loss(wallet: &mut Paykit) {
+        wallet.app_mut().refresh_identity().await.unwrap();
+        for _ in 0..8 {
+            let rep = wallet.app_mut().receive_and_look_up(None).await.unwrap();
+            let done = wallet
+                .app()
+                .recovery_info()
+                .await
+                .unwrap()
+                .is_some_and(|info| info.steps_done);
+            if done && !rep.more && !wallet.app().listing_owed().await.unwrap() {
+                break;
+            }
+        }
+        assert!(wallet
+            .app()
+            .recovery_info()
+            .await
+            .unwrap()
+            .is_some_and(|info| info.steps_done));
+    }
+
+    let w = World::new();
+    let fault = std::sync::Arc::new(FaultStore::new(crate::common::store(), Fault::None));
+    let mut shop = Box::pin(shop(&w)).await;
+    let scopes = AppScopes::new().allowance().build().unwrap();
+    let mut wallet = Box::pin(w.join_with(
+        &w.alice,
+        "wallet",
+        scopes,
+        Default::default(),
+        fault.clone(),
+    ))
+    .await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+
+    // Advance gen 0's feed sequence past gen 1's recovery sequence.
+    for _ in 0..3 {
+        let (theirs, _) = Box::pin(proposed(&w, &mut shop, &mut wallet)).await;
+        shop.end_allowance(&theirs).await.unwrap();
+        assert_eq!(
+            Box::pin(taken(&mut wallet, "paykit.allowance_end")).await,
+            1
+        );
+    }
+
+    // Receive a fresh proposal on gen 0 (higher seq) via Dispatch-only `receive_and_look_up`
+    // so it stays queued without being placed yet (and has no prior retirement record).
+    let id = paykit_lib::AllowanceId::generate().unwrap();
+    let reopened = competing_proposal(&w, &shop, &wallet, &id);
+    wallet.app_mut().receive_and_look_up(None).await.unwrap();
+
+    // Loss 1 -> gen 1 (lower seq): deliver the withdrawal on gen 1, allow `place_pending_seconds`
+    // to place `reopened` and attach `pending_create` to the waiting withdrawal, then fail
+    // `remove_withdrawn_proposal`'s record read so the withdrawal stays waiting for gen 2.
+    let gen1 = crate::provider_loss::declare_loss(&w);
+    sync_dispatch_loss(&mut wallet).await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut end_msg = OutgoingMessage::new(
+        w.alice_id(),
+        "paykit.allowance_end",
+        json!({ "allowance_id": id.as_str() })
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    end_msg.refs = vec![reopened.hash()];
+    let end_signed = shop.app().sign_message(end_msg).unwrap();
+    gen1.send_plaintext(
+        w.bob_id(),
+        shop.app().cert(),
+        end_signed.plaintext(),
+        &[wallet.app_id()],
+    )
+    .unwrap();
+    for _ in 0..4 {
+        if !wallet
+            .app_mut()
+            .receive_and_look_up(None)
+            .await
+            .unwrap()
+            .more
+        {
+            break;
+        }
+    }
+    gen1.fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+        path: "/records/".into(),
+        after: 2,
+    });
+    wallet.receive(None).await.unwrap();
+
+    // Loss 2 -> gen 2: gen 0 and gen 1 are now past losses with inverted sequence numbers,
+    // making the proposal and withdrawal positions incomparable (`received_order == None`).
+    // Rewrite the pending record on gen 2 so `selected.version` does not precede the withdrawal.
+    let _gen2 = crate::provider_loss::declare_second_loss(&w);
+    sync_dispatch_loss(&mut wallet).await;
+    let current = PendingAllowanceRecord::new(&w.alice_id(), reopened.clone())
+        .unwrap()
+        .to_json()
+        .unwrap();
+    Box::pin(write_record(
+        &mut wallet,
+        &pending_target(&w.bob_id(), &id),
+        Some(&current),
+    ))
+    .await;
+
+    // Failing any scan of unrelated claim evidence (`clent/`) proves `remove_withdrawn_proposal`
+    // short-circuits on `received_order != Some(Less)` before `confirmed_pending_applications()`.
+    fault.fail_scan(b"clent/", 0);
+    wallet.receive(None).await.unwrap();
+    let mine = wallet
+        .app()
+        .record_key(&allowances_target(&w.bob_id(), &id))
+        .unwrap();
+    assert_eq!(
+        wallet.allowance(&mine).await.unwrap().status,
+        AllowanceStatus::Ended
+    );
+    assert!(
+        !wallet
+            .app()
+            .protocol_scan("paykit", b"ae/")
+            .await
+            .unwrap()
+            .is_empty(),
+        "incomparable withdrawal should stay waiting in ae/"
+    );
+}

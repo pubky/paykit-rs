@@ -1618,19 +1618,27 @@ impl Paykit {
             };
             if self.app.received_order(create.proposal_at, position)
                 != Some(std::cmp::Ordering::Less)
-                || self
-                    .confirmed_pending_applications()
-                    .await?
-                    .pending_creates
-                    .get(&(key, create.operation))
-                    .is_none_or(|(version, _)| {
-                        *version != selected.version
-                            || !super::delivery::deletion_continues(
-                                version.generation,
-                                self.app.own_identity().body().recovery_from,
-                            )
-                    })
             {
+                return Ok(Some(Placed::Waits));
+            }
+            let confirmed = self.confirmed_pending_applications().await?;
+            let created_version = confirmed
+                .pending_creates
+                .get(&(key, create.operation))
+                .map(|(version, _)| *version)
+                .or_else(|| {
+                    confirmed
+                        .reopened_creates
+                        .get(&(key, create.operation))
+                        .copied()
+                });
+            if created_version.is_none_or(|version| {
+                version != selected.version
+                    || !super::delivery::deletion_continues(
+                        version.generation,
+                        self.app.own_identity().body().recovery_from,
+                    )
+            }) {
                 return Ok(Some(Placed::Waits));
             }
         }

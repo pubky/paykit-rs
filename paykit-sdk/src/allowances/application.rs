@@ -134,6 +134,10 @@ pub(super) struct AppliedApplications {
     pub(super) replies: BTreeMap<([u8; 32], [u8; 32]), ConfirmedReply>,
     pub(super) pending_creates:
         BTreeMap<([u8; 32], [u8; 32]), (RecordVersion, pubky_dispatch_core::sig::SignedDoc)>,
+    /// Single pending proposal writes over a retained delete (`expected_version != NONE`).
+    /// Kept separate from `pending_creates` so initial-create recovery still requires `NONE`,
+    /// while a withdrawal received before the reopened proposal is placed can close it.
+    pub(super) reopened_creates: BTreeMap<([u8; 32], [u8; 32]), RecordVersion>,
     /// Signed original creates whose service key is presently missing. These can
     /// preserve an obligation across a deletion, but cannot authorize its delivery.
     pub(super) undated_creates: BTreeMap<([u8; 32], [u8; 32]), KeptOp>,
@@ -260,6 +264,10 @@ pub(super) fn applied_applications(
             && body.batch.count == 1
             && put.expected_version == RecordVersion::NONE
             && !put.value_sealed.looks_like_delete();
+        let reopened = pending
+            && body.batch.count == 1
+            && put.expected_version != RecordVersion::NONE
+            && !put.value_sealed.looks_like_delete();
         let commitment = prepared_member(
             own,
             app_id,
@@ -297,6 +305,12 @@ pub(super) fn applied_applications(
                 (put.key, commitment),
                 (version, member.proof.ok_or_else(PaykitError::corrupt)?),
             );
+            continue;
+        }
+        if reopened {
+            applied
+                .reopened_creates
+                .insert((put.key, commitment), version);
             continue;
         }
         batches
