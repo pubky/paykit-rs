@@ -132,7 +132,21 @@ impl From<AppError> for Fail {
             // A store that fails for now, or holds a value that doesn't read, holds the
             // entry: a valid message is never consumed by a store failure (Dispatch spec 8.2).
             AppError::Store(error) => Self::Store(StoreFailure::from(error)),
-            _ => Self::Drop("the message's effect can't be built".into()),
+            AppError::Protocol(failure) => Self::Store(failure),
+            // Any other client error from a receive context (such as a corrupt local claim
+            // view or an unexpected usage refusal) is not a malformed incoming message: park
+            // the entry instead of dropping and consuming it (Dispatch spec 8.2).
+            AppError::InvalidData(_)
+            | AppError::Refused(_)
+            | AppError::Alarm(_)
+            | AppError::ExpiredUnsent
+            | AppError::Dispatch(_)
+            | AppError::Transport(_)
+            | AppError::PushRelay(_)
+            | AppError::NotAnsweringAsAccount { .. }
+            | AppError::Kept { .. }
+            | AppError::Ahead { .. }
+            | _ => Self::corrupt(),
         }
     }
 }
@@ -462,10 +476,10 @@ pub(crate) fn effect(
         Body::PrivatePaymentList(_) if pay => {
             let target = list_target(&sender, &stored.message().from.app_id);
             let record = cx.record(&target)?;
-            if !holds_record(record.as_ref().map(|held| &held.content)) {
+            let held = holds_record(record.as_ref().map(|held| &held.content));
+            if !held {
                 hold_while_unlisted(cx, RecordSide::Payer)?;
             }
-            let held = record.is_some_and(|held| held.content.value().is_some());
             if held || admits_new_state(cx, &sender, &scopes, stored)? {
                 list_effect(cx, stored, seq, continuity)?;
                 note_peer(cx, &sender, stored)?;
@@ -6960,6 +6974,38 @@ mod tests {
             );
             assert_eq!(answers, expected, "{name}");
             assert!(wallet.delivery_held(&blocked).await.unwrap(), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_receive_app_error_parks_instead_of_dropping() {
+        assert!(matches!(
+            Fail::from(AppError::Refused(ClientRefusal::NotNow("need key".into()))),
+            Fail::NotNow
+        ));
+        assert!(matches!(
+            Fail::from(AppError::Store(StoreError::Unavailable)),
+            Fail::Store(failure) if *failure.error() == StoreError::Unavailable
+        ));
+        assert!(matches!(
+            Fail::from(AppError::Protocol(StoreFailure::of_entry(
+                StoreError::Unavailable
+            ))),
+            Fail::Store(failure) if *failure.error() == StoreError::Unavailable
+        ));
+        for error in [
+            AppError::InvalidData("corrupt kept claim view".into()),
+            AppError::Refused(ClientRefusal::Usage("batch full".into())),
+            AppError::ExpiredUnsent,
+            AppError::NotAnsweringAsAccount { since_ms: 1 },
+        ] {
+            assert!(
+                matches!(
+                    Fail::from(error),
+                    Fail::Store(failure) if *failure.error() == StoreError::Corrupt
+                ),
+                "unexpected AppError must park as corrupt, never drop"
+            );
         }
     }
 }

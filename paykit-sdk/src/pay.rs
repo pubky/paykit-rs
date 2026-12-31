@@ -11670,7 +11670,8 @@ impl Paykit {
                 .prune_from()
                 .is_some_and(|bound| bound_passed(bound, service, now))
             {
-                self.journal_entry_on(&attempt, listed.obligation())
+                let entry = self
+                    .journal_entry_on(&attempt, listed.obligation())
                     .await?
                     .ok_or_else(PaykitError::corrupt)?;
                 tx.delete(&key::journal(&attempt))
@@ -11683,7 +11684,10 @@ impl Paykit {
                     tx.delete(&key::attempt_facts(&attempt));
                 }
                 // Its acknowledged notices and payment outcome go with it; one not
-                // acknowledged stays for the host, and goes when acknowledged.
+                // acknowledged stays for the host, and goes when acknowledged. If a kept
+                // user-resolution batch finished this entry while `p/po/` still holds an
+                // earlier open outcome, persist the derived terminal outcome unacknowledged
+                // in the same commit before the journal entry disappears (Paykit spec 7.2).
                 for kind in [NoticeKind::PaidAfterFailed, NoticeKind::HeldWithoutPay] {
                     let notice = key::notice(&attempt, kind);
                     if self
@@ -11695,12 +11699,19 @@ impl Paykit {
                     }
                 }
                 let outcome = key::payment_outcome(&attempt);
-                if self
+                if let Some(kept) = self
                     .local_get::<crate::outcomes::KeptPaymentOutcome>(&outcome)
                     .await?
-                    .is_some_and(|kept| kept.acknowledged)
                 {
-                    tx.delete(&outcome);
+                    if let Some(resolved) =
+                        Self::resolved_open_outcome_from_entry(attempt, &entry, &kept)
+                    {
+                        if let Some(write) = self.outcome_write_for(&resolved).await? {
+                            tx.extend(vec![write]);
+                        }
+                    } else if kept.acknowledged {
+                        tx.delete(&outcome);
+                    }
                 }
             } else if by_row {
                 tx.put(&row, &state::JournalRow::Open)?;

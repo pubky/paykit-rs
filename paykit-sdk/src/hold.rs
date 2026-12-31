@@ -1781,10 +1781,10 @@ impl Paykit {
         if let Some(owed) = &owed {
             // The restore's time, kept for the life of the mark. A mark without it, after a
             // restore that stopped before writing it, takes the time of the first pass that
-            // finds a record it can't read, which is later: the wait never ends early.
+            // keeps it, which is later: the wait never ends early.
             let restored_at_ms = owed
                 .restored_at_ms
-                .or_else(|| unread.then(|| self.window_now()));
+                .or_else(|| (unread || !waiting.is_empty()).then(|| self.window_now()));
             let unread_waits =
                 unread && restored_at_ms.is_some_and(|at| !self.past_restore_window(at));
             if unread_waits {
