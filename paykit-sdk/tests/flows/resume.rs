@@ -3203,6 +3203,68 @@ async fn test_resume_keeps_the_methods_proof_over_a_replayed_resolution() {
 }
 
 #[tokio::test]
+async fn test_resume_outcome_readers_keep_proof_over_replayed_failed_resolution() {
+    // When both payments already have method proofs saved in `jf/` and sending the kept batch
+    // replays the second payment's older `Failed` resolution before `resume_payments` writes
+    // the second payment's outcome, neither `payment_outcome` nor `payment_outcomes` may
+    // report `Failed` over the saved proof (Paykit spec 7.2).
+    let w = World::new();
+    let (mut wallet, [first, second], transport) = second_resolved_failed_and_kept(&w).await;
+    for attempt in [first, second] {
+        w.rail.settle(&attempt, true);
+    }
+    // Keep `/ops` blocked so `resume_payments` records both method proofs in `jf/` while
+    // `second`'s kept `Failed` resolution remains queued.
+    *transport.next.lock().unwrap() = Some(TransportError::Timeout);
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+            path: "/ops".into(),
+            after: 0,
+        });
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+            path: "/ops".into(),
+            after: 0,
+        });
+    let _ = wallet.resume_payments().await;
+    assert!(
+        wallet
+            .payments()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.attempt_id == second)
+            .unwrap()
+            .paid_by_method,
+        "second payment must have saved method proof in jf/"
+    );
+    // Now replay only the kept `Failed` resolution batch without running `resume_payments`.
+    wallet.send_kept().await.unwrap();
+    let single = wallet.payment_outcome(&second).await.unwrap();
+    assert!(
+        !matches!(single, Some(PayOutcome::Failed { .. })),
+        "payment_outcome must not report Failed when method proof is saved: {single:?}"
+    );
+    let all = wallet.payment_outcomes().await.unwrap();
+    assert!(
+        !all.iter()
+            .any(|o| o.attempt_id() == second && matches!(o, PayOutcome::Failed { .. })),
+        "payment_outcomes must not report Failed when method proof is saved: {all:?}"
+    );
+    // Resuming afterward completes with `Paid` and proof.
+    let final_outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        final_outcomes.iter().any(|o| matches!(
+            o,
+            PayOutcome::Paid { attempt_id, proof_msg_id: Some(_), .. } if *attempt_id == second
+        )),
+        "{final_outcomes:?}"
+    );
+}
+
+#[tokio::test]
 async fn test_resume_delivers_the_proof_kept_over_a_replayed_resolution_to_the_payee() {
     // As above, with the payee reading: the proof the method gave, which the replayed
     // resolution's journal write doesn't take back, reaches the payee for both payments.

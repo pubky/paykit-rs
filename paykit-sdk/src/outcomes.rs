@@ -336,8 +336,41 @@ impl Paykit {
 
     /// When a kept `Pending` or `Uncertain` outcome has already been finished by a user
     /// resolution batch applied asynchronously (for example via `send_kept` or `receive`),
-    /// derive its terminal outcome from the finished journal entry instead of surfacing stale
-    /// `Pending`/`Uncertain`.
+    /// derive its terminal outcome from the bound journal entry (with payment facts overlaid)
+    /// instead of surfacing stale `Pending`/`Uncertain`. A payment whose method proof was
+    /// recorded takes precedence over an older replayed user resolution (Paykit spec 7.2).
+    pub(crate) fn resolved_open_outcome_from_entry(
+        attempt_id: AttemptId,
+        entry: &crate::journal::JournalEntry,
+        kept: &KeptPaymentOutcome,
+    ) -> Option<PayOutcome> {
+        if !matches!(
+            kept.outcome,
+            StoredOutcome::Pending | StoredOutcome::Uncertain
+        ) {
+            return None;
+        }
+        if entry.stage != crate::journal::Stage::Finished || entry.shows_paid() {
+            return None;
+        }
+        let resolved = entry.user_resolved?;
+        Some(match resolved {
+            crate::journal::UserResolution::Done | crate::journal::UserResolution::Unknown => {
+                PayOutcome::Resolved { attempt_id }
+            }
+            crate::journal::UserResolution::Failed if entry.failed_by_method => {
+                PayOutcome::Failed {
+                    attempt_id,
+                    reason: "the payment method reported a failure".into(),
+                }
+            }
+            crate::journal::UserResolution::Failed => PayOutcome::Failed {
+                attempt_id,
+                reason: "the user resolved it as failed".into(),
+            },
+        })
+    }
+
     async fn resolved_open_outcome(
         &self,
         attempt_id: AttemptId,
@@ -349,33 +382,12 @@ impl Paykit {
         ) {
             return Ok(None);
         }
-        let Some(stored) = self
-            .local_get::<StoredEntry>(&key::journal(&attempt_id))
-            .await?
-        else {
+        let Some(entry) = self.journal_entry(&attempt_id).await? else {
             return Ok(None);
         };
-        let Some((resolved, failed_by_method)) = stored.user_resolved_finished() else {
-            return Ok(None);
-        };
-        let method_failed = failed_by_method
-            || self
-                .attempt_facts(&attempt_id)
-                .await?
-                .is_some_and(|facts| facts.method_failed);
-        Ok(Some(match resolved {
-            crate::journal::UserResolution::Done | crate::journal::UserResolution::Unknown => {
-                PayOutcome::Resolved { attempt_id }
-            }
-            crate::journal::UserResolution::Failed if method_failed => PayOutcome::Failed {
-                attempt_id,
-                reason: "the payment method reported a failure".into(),
-            },
-            crate::journal::UserResolution::Failed => PayOutcome::Failed {
-                attempt_id,
-                reason: "the user resolved it as failed".into(),
-            },
-        }))
+        Ok(Self::resolved_open_outcome_from_entry(
+            attempt_id, &entry, kept,
+        ))
     }
 
     /// Record that the host has durably handled `outcome` (Paykit spec 7.2, "Installed wallet

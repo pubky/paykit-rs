@@ -1286,11 +1286,11 @@ async fn test_wallets_failed_attempt_of_a_removed_app_beside_a_live_one_is_being
 }
 
 #[tokio::test]
-async fn test_wallets_resolve_attempt_kept_batch_retires_outcome_atomically() {
+async fn test_wallets_resolve_attempt_kept_batch_reports_resolved_and_acknowledges() {
     // When `resolve_attempt`'s batch is kept unanswered (`AppError::Kept`) and later applied
-    // by `receive()`, its journal `Stage::Finished` write and `p/po/<attempt>` retirement
-    // commit atomically so no stale unacknowledged `Pending` outcome remains (Paykit spec
-    // 7.2, 7.3).
+    // by `send_kept()`, `payment_outcomes()` and `payment_outcome()` derive `Resolved` from
+    // the finished journal entry instead of exposing stale `Pending`, and acknowledging that
+    // `Resolved` outcome clears it from `payment_outcomes()` (Paykit spec 7.2, 7.3).
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -1350,4 +1350,100 @@ async fn test_wallets_resolve_attempt_kept_batch_retires_outcome_atomically() {
         .await
         .unwrap();
     assert!(wallet.payment_outcomes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_wallets_resolve_attempt_kept_batch_survives_journal_pruning() {
+    // When a kept user-resolution batch finishes an attempt while `p/po/` still holds an
+    // earlier `Pending` outcome (whether or not `Pending` was acknowledged), pruning the
+    // finished journal entry must persist the derived `Resolved` outcome unacknowledged in
+    // the same commit so neither `payment_outcome` nor `payment_outcomes` reverts to
+    // `Pending` or drops the result (Paykit spec 7.2).
+    for ack_pending in [false, true] {
+        const DAY_MS: u64 = 24 * crate::common::HOUR_MS;
+        let w = World::new();
+        w.rail.set_declaration(
+            paykit_sdk::RailDeclaration::new(
+                paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+                paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+            )
+            .with_history(true)
+            .with_history_retention_ms(2 * DAY_MS),
+        );
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let now = w.clock.now_ms();
+        let request = request_from(
+            &mut shop,
+            w.alice_id(),
+            draft("1", now).with_payment_deadline_ms(now + DAY_MS),
+        )
+        .await;
+        wallet.receive(None).await.unwrap();
+        w.rail.next(Behaviour::Hang);
+        let pending = wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .unwrap();
+        assert!(matches!(pending, PayOutcome::Pending { .. }), "{pending:?}");
+        let attempt = pending.attempt_id();
+        let obligation = wallet.payments().await.unwrap()[0].obligation;
+        // Record running sighting in history, then forget history after resolution so
+        // `prune_journal` can prune the finished entry past the 30-day window.
+        let _ = wallet.resume_payments().await.unwrap();
+        if ack_pending {
+            wallet.acknowledge_payment_outcome(&pending).await.unwrap();
+        }
+
+        w.clock.advance_ms(25 * crate::common::HOUR_MS);
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                path: "/ops".into(),
+                code: pubky_dispatch_core::http::ErrorCode::RateLimited,
+                current: serde_json::Value::Null,
+            });
+        let kept = wallet
+            .resolve_attempt(
+                &obligation,
+                attempt,
+                paykit_sdk::Resolution::Unknown,
+                pubky_dispatch_client::app::UserConfirmed::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(kept.kept_batch().is_some(), "expected kept batch: {kept:?}");
+        w.clock.advance_ms(crate::common::HOUR_MS);
+        wallet.send_kept().await.unwrap();
+        w.rail
+            .keep_handoff_answer(&attempt, paykit_sdk::rail::RailOutcome::Failed);
+        w.rail.forget_history(&attempt);
+
+        // Advance past the journal pruning bound while leaving `Resolved` unacknowledged.
+        w.clock.advance_ms(32 * DAY_MS);
+        wallet.receive(None).await.unwrap();
+        wallet.resume_payments().await.unwrap();
+        assert!(
+            crate::local_state::held(&wallet, &format!("j/{}", attempt.to_text()))
+                .await
+                .is_none(),
+            "finished journal entry should be pruned (ack_pending={ack_pending})"
+        );
+        assert_eq!(
+            wallet.payment_outcome(&attempt).await.unwrap(),
+            Some(PayOutcome::resolved(attempt)),
+            "pruning must preserve Resolved in payment_outcome (ack_pending={ack_pending})"
+        );
+        assert_eq!(
+            wallet.payment_outcomes().await.unwrap(),
+            vec![PayOutcome::resolved(attempt)],
+            "pruning must keep Resolved unacknowledged in payment_outcomes (ack_pending={ack_pending})"
+        );
+        wallet
+            .acknowledge_payment_outcome(&PayOutcome::resolved(attempt))
+            .await
+            .unwrap();
+        assert!(wallet.payment_outcomes().await.unwrap().is_empty());
+    }
 }
