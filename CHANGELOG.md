@@ -7,6 +7,49 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc21] - 2026-12-31
+
+Twenty-first published build of Paykit v0.2, for integration work. It is not the launch build.
+
+### Payments
+
+- After the user settled an open payment by hand and the change was sent later, `paymentOutcomes`
+  says `Resolved` or `Failed`. It could go on saying `Pending`. A proof the payment method gave
+  still counts for more than what the user said.
+- In Rust, `Paykit::fail_staged_attempt` keeps the outcome `Failed` also where the payment's claim
+  is gone. The outcome stayed `Pending`.
+- An acceptance isn't sent while the payment's record waits for the user's decision about two
+  versions of it. It goes out once the user decided.
+- The time a payment may wait before the money can move is also counted by the Dispatch's clock,
+  so a device clock that stands still no longer makes it longer.
+- A payment without a connection that is interrupted while the wallet still reads its own store
+  is no longer left as one that may have been handed over.
+- A subscription with 16 Billing Periods whose payment isn't finished lets one of those 16 be tried
+  again. It refused that too. A 17th still waits until one is finished.
+
+### Requests and Allowances
+
+- A one-time request whose record moved to the Homeserver, and whose cancellation the wallet knows
+  but couldn't record yet, shows `Cancelled` as an open one does. It showed `MayBePaid`.
+- An Allowance offer that was withdrawn, sent again and withdrawn once more closes. It stayed open.
+
+### Messages and the wallet
+
+- A message that meets an unexpected error of the wallet's own store or Dispatch client waits
+  and is read again. It was dropped.
+- When the wallet's worker ends by a fault, calls that wait for it fail with `Closed`. They could
+  wait without end.
+- A second `updateHistory` at the same time waits for the first instead of doing the work twice.
+- A wallet that approves itself keeps the approval when only the clean-up after it fails.
+
+### Stores and Dispatch
+
+- Dispatch is pinned to `62b44cb34985b0c15dd628ea0d54bddbf2df2c6b`, and `pubky-swap` moves with it.
+  When a service answers that it doesn't host the account, the wallet takes it for unreachable
+  and reads again later. It took the claim it asked for as missing, which could raise the alarm
+  about a service that went back in time. The stores keep their versions, and the service needs no
+  update.
+
 ## [0.2.0-rc20] - 2026-12-31
 
 Twentieth published build of Paykit v0.2, for integration work. It is not the launch build.
