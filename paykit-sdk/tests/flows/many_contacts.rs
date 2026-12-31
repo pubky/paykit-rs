@@ -873,3 +873,35 @@ async fn test_many_contacts_remove_two_reason_overflow_after_absent_entries() {
     assert_eq!(answered, requested);
     assert!(answers.iter().all(|one| one.answer.is_ok()));
 }
+
+/// Adding more than eight contacts never records the ninth contact in the first batch's
+/// newly-added list, so a contact whose own batch is unanswered is not asked until its batch is
+/// applied.
+#[tokio::test]
+async fn test_many_contacts_keep_does_not_ask_contact_outside_batch() {
+    let w = World::new();
+    let mut shop = contacts_shop(&w, store()).await;
+    let contacts = contacts(&w, 12);
+
+    // Batch 1 (contacts[..8]) succeeds; Batch 2 (contacts[8..12]) goes unanswered and is kept.
+    w.bob.dispatch().fail_next(Fault::Unanswered {
+        path: "/ops".into(),
+        after: 1,
+    });
+    let added = keep(&mut shop, &contacts).await;
+    assert_eq!(refused(&contacts, &added), [8, 9, 10, 11]);
+    assert_eq!(admitted(&shop, &contacts).await, all(8));
+    for (place, contact) in contacts.iter().enumerate() {
+        let asks = u64::from(place < 8);
+        assert_eq!(w.homeserver.identity_reads(contact), asks, "{place}");
+    }
+
+    // Once the kept batch is applied and flushed, contacts[8..12] are admitted and every contact
+    // has been asked once.
+    shop.send_kept().await.unwrap();
+    assert_eq!(admitted(&shop, &contacts).await, all(12));
+    shop.flush().await.unwrap();
+    for (place, contact) in contacts.iter().enumerate() {
+        assert_eq!(w.homeserver.identity_reads(contact), 1, "{place}");
+    }
+}

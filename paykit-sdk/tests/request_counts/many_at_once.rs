@@ -484,3 +484,55 @@ async fn remove_packs_across_absent(lab: &Lab) -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn test_request_counts_remove_trailing_absent_after_full_batch_matches_turns() -> TestResult {
+    on_scripted_backend(remove_trailing_absent_after_full_batch).await
+}
+
+/// When a full batch of two-reason removals is immediately followed by absent contacts before the
+/// 32-contact turn cap, those absent entries are answered in the same turn so the following 32
+/// present contacts still fit in one more turn (1 list read + 8 writes in 3 rounds).
+async fn remove_trailing_absent_after_full_batch(lab: &Lab) -> TestResult {
+    let (mut wallet, contacts) = wallet_and_contacts(lab, "trailing-absent-64", 60).await?;
+    all_turns(&mut wallet, PeersCall::keep(&contacts)).await?;
+    for contact in &contacts[24..28] {
+        Box::pin(wallet.app_mut().invite(contact)).await?;
+    }
+    assert_eq!(admitted(&wallet, &contacts).await?, 60);
+
+    let mut list = Vec::with_capacity(64);
+    list.extend_from_slice(&contacts[..28]);
+    for i in 0..4u8 {
+        let mut absent = [0xC0u8; 32];
+        absent[0] = i;
+        list.push(absent);
+    }
+    list.extend_from_slice(&contacts[28..60]);
+    assert_eq!(list.len(), 64);
+
+    let (turn_counts, removed) = measured(lab, async {
+        let mut call = PeersCall::remove(&list);
+        let mut counts = Vec::new();
+        while !call.is_done() {
+            let answers = Box::pin(wallet.peers_turn(&mut call)).await?;
+            for one in &answers {
+                one.answer.as_ref().map_err(Clone::clone)?;
+            }
+            counts.push(answers.len());
+        }
+        Ok(counts)
+    })
+    .await?;
+    println!("64-contact trailing absent boundary: turns={turn_counts:?} {removed:?}");
+    assert_eq!(admitted(&wallet, &contacts).await?, 0);
+    // Turn 1 reads allow lists (0); Turn 2 sends 4 full batches (24 single + 4 double) and answers
+    // the 4 trailing absent contacts (32); Turn 3 sends the remaining 32 in 4 full batches (32).
+    assert_eq!(turn_counts, [0, 32, 32]);
+    assert_eq!(
+        (removed.own, removed.rounds, removed.theirs),
+        (9, 3, 0),
+        "{removed:?}"
+    );
+    Ok(())
+}

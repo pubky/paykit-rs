@@ -313,8 +313,9 @@ impl Paykit {
     }
 
     /// The next batch of `call` after the `placed` contacts that this turn has in others: as many
-    /// contacts as fit in one batch up to `max_contacts`, or one that goes alone. `listed` says
-    /// whether a removal goes by the lists ([`Self::lists_tell`]).
+    /// contacts as fit in one batch up to `max_contacts` when `listed` tells what is there (or
+    /// [`MAX_BATCH_ENTRIES`] otherwise), or one that goes alone. `listed` says whether a removal
+    /// goes by the lists ([`Self::lists_tell`]).
     async fn next_group(
         &self,
         call: &PeersCall,
@@ -322,7 +323,13 @@ impl Paykit {
         max_contacts: usize,
         listed: bool,
     ) -> Result<Group> {
-        let limit = if placed < call.alone { 1 } else { max_contacts };
+        let limit = if placed < call.alone {
+            1
+        } else if listed {
+            max_contacts
+        } else {
+            max_contacts.min(MAX_BATCH_ENTRIES)
+        };
         let mut group = Group::default();
         for contact in call.left.iter().skip(placed).take(limit).copied() {
             let ops = match call.change {
@@ -358,9 +365,6 @@ impl Paykit {
             }
             group.contacts.push(contact);
             group.batch = ops.into_iter().fold(group.batch, OpBatch::op);
-            if group.batch.len() == MAX_BATCH_ENTRIES {
-                break;
-            }
         }
         Ok(group)
     }
