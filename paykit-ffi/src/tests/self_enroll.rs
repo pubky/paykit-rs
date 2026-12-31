@@ -2271,6 +2271,53 @@ fn test_self_enrollment_with_swap_joins_and_reloads() {
     );
 }
 
+async fn self_enrollment_failed_release(world: &World) -> TestResult {
+    let id = world.identity("release")?;
+    world.add_dispatch(ORIGIN, &[&id]).await?;
+    let own = Installation::new(world, &id)?;
+    let setup = own.ask(1).await?;
+    own.approve(&setup).await?;
+
+    let second = own.ask(2).await?;
+    let hold = own.root.path().join("hold-release");
+
+    // A committed approval stays answered even when trailing lease release fails.
+    std::fs::write(&hold, [])?;
+    let approved = own.approve(&second).await?;
+    assert_eq!(approved.identity, id.public().to_vec());
+    std::fs::remove_file(&hold)?;
+
+    // Once the store recovers, the next call retries the pending release and succeeds.
+    let retried = own.approve(&second).await?;
+    assert_eq!(retried.claim, approved.claim);
+
+    // A failed approval reports that its records are still held when release fails.
+    let third = own.ask(3).await?;
+    world.unreachable("PUT", "/identity");
+    std::fs::write(&hold, [])?;
+    let failed = own.approve(&third).await;
+    assert!(
+        matches!(
+            failed,
+            Err(WalletError::Storage {
+                failure: crate::StorageError::Unavailable
+            })
+        ),
+        "{failed:?}"
+    );
+    std::fs::remove_file(&hold)?;
+
+    // After the store recovers again, a subsequent call retries the release cleanly.
+    let after = own.approve(&second).await?;
+    assert_eq!(after.claim, approved.claim);
+    Ok(())
+}
+
+#[test]
+fn test_self_enrollment_failed_release_keeps_approval_and_surfaces_on_error() {
+    run(Backend::Scripted, self_enrollment_failed_release);
+}
+
 /// The swap messages a restore holds, and those the app still owes a delivery.
 async fn swap_messages(
     wallet: &crate::NativeWallet,
