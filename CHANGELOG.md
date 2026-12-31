@@ -7,14 +7,51 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+### Contacts and lists
+
+- A call for many lists or contacts that is cut off, as by a sign-out, tells more of what it
+  knows. A list that was queued keeps its message where the call ends while it takes older lists
+  back, and once a turn began an entry with invalid input keeps `InvalidInput`. Before, both
+  could have the error `Closed`.
+
+### Payments
+
+- Paying a Billing Period the wallet has no record of, as the first one of a subscription,
+  waits for one round trip less before the money can move where the wallet's own Homeserver
+  answers as soon as its Dispatch: 3 instead of 4 by hand, and 5 instead of 6 under an Allowance.
+  The period's record, its claim and the wallet's own `identity.json` are read at the same time.
+  With a slower Homeserver such a payment waits as before, and nothing it answers without the
+  Homeserver waits for it.
+- Such a payment ends on an alarm that the claim raises, or an `identity.json` read by then,
+  before it asks the user to confirm anything. A period that its record shows paid is still told
+  first.
+
 ### Messages
 
+- After a message arrived, the wallet's wait for the feed no longer ends for what the wallet itself
+  wrote about it. In a wallet with nothing else to catch up on, a received request takes one
+  `receive` until a wait is quiet, instead of three, and 4 requests instead of 9.
 - `messageDeliveryAfterTry` answers sooner in a wallet with other work: the message it waits
   for goes on between two calls that save contacts, and before other messages. With five
   contacts saved meanwhile, a first request to a new contact is told as accepted after 4 round
   trips instead of 9, and with a list shared with eight new contacts after 8 instead of 15. A
   payment, a call that takes something back or blocks a contact, and closing the wallet wait as
   before. Call `flush` after that answer, not before it: it can put the answer off by a request.
+
+### Swaps
+
+- A wallet that runs swaps takes a renewed certificate that holds more permissions than its scopes
+  need, as one without swaps does. It refused the renewal, and stopped once its earlier certificate
+  closed. An approval with one permission more is refused as before. A Rust host that registers
+  `SwapProtocol::owner` itself asks its `check_approval` before it joins.
+
+### Stores and Dispatch
+
+- Dispatch is pinned to `7be7fcb1c89405598cbb043673c91939c5f94078`, and `pubky-swap` moves with it.
+  The stores keep their versions, and the service needs no update.
+- What rc17 or older stored of an unfinished search for the app's own renewed certificate isn't
+  read any more: the next such search fails on it. Opening the wallet once with rc18 or rc19 isn't
+  enough, one of them has to have gone on with the search. A test wallet left so is set up anew.
 
 ## [0.2.0-rc19] - 2026-12-30
 

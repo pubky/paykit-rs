@@ -1,0 +1,57 @@
+# Request counts of one action, as Paykit spec 14 measures its targets: written by
+# `cargo test -p paykit-sdk --test request_counts` (see request_counts.rs). Update it
+# only for an intended change, with PAYKIT_WRITE_REQUEST_COUNTS=1, and explain the
+# change in the pull request.
+
+action: approve_and_pay_first_period
+what: one approval of the user accepts an hourly subscription and pays its first Billing Period, as preview_subscription_destination, accept_subscription and then Paykit::pay_period naming the destination shown, one right after the other; as from the bindings, no call waits for its messages: the acceptance goes to the seller beside the payment, and the proof after it; clock: at the period's start, right after the wallet received the request
+latency: 80 ms per request
+
+totals
+  requests: 10
+  requests by callee: own-dispatch 7, peer-dispatch 2, own-homeserver 1, peer-homeserver 0
+  requests still open at the end: 0
+  virtual time: 480 ms
+  rounds: 6
+  wire bytes: up 28107, down 22884
+  store calls: get 391, scan 51, commit 21, commit_if 0, acquire 0
+  store bytes: not compared: they vary from run to run
+  timers armed: none
+  rail calls: select_endpoints, transfer, select_endpoints, transfer, transfer, transfer, pay
+
+marks
+  start: 0 ms, rounds 0, requests 0
+  money_can_move: 320 ms, rounds 4, requests 8
+  user_sees_result: 320 ms, rounds 4, requests 8
+  background_done: 480 ms, rounds 6, requests 10
+
+store bytes scanned by key family
+  chain/: not compared: they vary from run to run
+  ocert/: not compared: they vary from run to run
+  opq/: not compared: they vary from run to run
+  p/paykit/dw/: not compared: they vary from run to run
+  p/paykit/jo/: not compared: they vary from run to run
+  p/paykit/kc/: not compared: they vary from run to run
+
+calls in order
+  0 ms | mark start
+  0 ms | rail select_endpoints
+  0 ms | rail transfer
+  round 1, 0 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 8312, down 1215
+  round 2, 80 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id1} [get_record] -> 404, up 0, down 42
+  round 2, 80 ms | wallet -> own-dispatch GET /v1/{payer}/claims/{id2} [get_claim] -> 404, up 0, down 41
+  round 2, 80 ms | wallet -> own-homeserver GET /{payer}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 805
+  round 2, 80 ms | wallet -> peer-dispatch POST /v1/{seller}/inbox?apps_version [append] -> 200, up 1024, down 118
+  160 ms | rail select_endpoints
+  160 ms | rail transfer
+  round 3, 160 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 10821, down 3632
+  round 4, 240 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id3} [get_record] -> 200, up 0, down 10350
+  round 4, 240 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id1} [get_record] -> 200, up 0, down 3977
+  320 ms | rail transfer
+  320 ms | rail transfer
+  320 ms | mark money_can_move
+  320 ms | rail pay
+  320 ms | mark user_sees_result
+  round 5, 320 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 6926, down 2586
+  round 6, 400 ms | wallet -> peer-dispatch POST /v1/{seller}/inbox?apps_version [append] -> 200, up 1024, down 118
+  480 ms | mark background_done

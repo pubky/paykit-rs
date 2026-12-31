@@ -1,0 +1,39 @@
+# Request counts of one action, as Paykit spec 14 measures its targets: written by
+# `cargo test -p paykit-sdk --test request_counts` (see request_counts.rs). Update it
+# only for an intended change, with PAYKIT_WRITE_REQUEST_COUNTS=1, and explain the
+# change in the pull request.
+
+action: accept_subscription
+what: the user accepts the subscription of preview_subscription_destination by hand (Paykit::accept_subscription); clock: right after it
+latency: 80 ms per request
+
+totals
+  requests: 2
+  requests by callee: own-dispatch 1, peer-dispatch 1, own-homeserver 0, peer-homeserver 0
+  requests still open at the end: 0
+  virtual time: 160 ms
+  rounds: 2
+  wire bytes: up 9336, down 1333
+  store calls: get 85, scan 14, commit 5, commit_if 0, acquire 0
+  store bytes: not compared: they vary from run to run
+  timers armed: none
+  rail calls: none
+
+marks
+  start: 0 ms, rounds 0, requests 0
+  user_sees_result: 160 ms, rounds 2, requests 2
+  background_done: 160 ms, rounds 2, requests 2
+
+store bytes scanned by key family
+  chain/: not compared: they vary from run to run
+  ocert/: not compared: they vary from run to run
+  opq/: not compared: they vary from run to run
+  p/paykit/dw/: not compared: they vary from run to run
+  p/paykit/kc/: not compared: they vary from run to run
+
+calls in order
+  0 ms | mark start
+  round 1, 0 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 8312, down 1215
+  round 2, 80 ms | wallet -> peer-dispatch POST /v1/{seller}/inbox?apps_version [append] -> 200, up 1024, down 118
+  160 ms | mark user_sees_result
+  160 ms | mark background_done

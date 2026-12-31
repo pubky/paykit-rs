@@ -12,8 +12,8 @@ use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_lib::{AttemptId, PaymentEndpointPayload, PaymentReference};
 use paykit_sdk::rail::{Rail, RailOutcome};
 use paykit_sdk::{
-    AppScopes, PayeeStatus, Paykit, PaykitConfig, PaykitError, Refusal, RequestDraft, RequestRef,
-    RequestStatus,
+    AppScopes, PayOptions, PayOutcome, PayeeStatus, Paykit, PaykitConfig, PaykitError, Refusal,
+    RequestDraft, RequestRef, RequestStatus,
 };
 use pubky_dispatch_client::app::{
     AppEvent, Collection as DispatchCollection, OpBatch, RecordContent, RecordTarget, Unopened,
@@ -934,6 +934,45 @@ async fn test_periods_payee_takes_a_periods_proof_and_receipts_it() {
     assert_eq!(held.billing_period, Some(january()));
     assert_eq!(held.payee, w.bob_id());
     assert_eq!(held.request_hash, Some(request.request_hash));
+}
+
+#[tokio::test]
+async fn test_periods_proof_that_passes_the_acceptance_marks_the_period_paid_once() {
+    // Alice's wallet accepts and pays January, and the acceptance reaches bob's inbox only after
+    // the proof, at a later try: the shop has the period paid from the proof, and once.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let request = requested(&w, &mut shop, &mut wallet).await;
+    w.bob.dispatch().fail_next(Fault::Unreachable {
+        path: "/inbox".into(),
+        after: 0,
+    });
+    wallet.accept_subscription(&request).await.unwrap();
+    let paid = Box::pin(wallet.pay_period(&request, &january(), PayOptions::default())).await;
+    let paid = paid.outcome.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    let first = shop.receive(None).await.unwrap();
+    assert!(received(&first, "paykit.payment_proof"), "{first:?}");
+    assert!(!received(&first, "paykit.payment_request_acceptance"));
+    let sale = shop.payee_activity().await.unwrap().entries.remove(0);
+    assert_eq!(sale.periods.len(), 1, "{sale:?}");
+    assert!(sale.periods[0].paid, "{sale:?}");
+    let period = sale.periods[0].record;
+    let receipt = shop.confirm_payment(&period).await.unwrap();
+    assert!(receipt.is_some());
+
+    w.clock.advance_ms(HOUR_MS);
+    wallet.flush().await.unwrap();
+    let then = shop.receive(None).await.unwrap();
+    assert!(received(&then, "paykit.payment_request_acceptance"));
+    let sale = shop.payee_activity().await.unwrap().entries.remove(0);
+    assert_eq!(sale.status, PayeeStatus::Accepted, "{sale:?}");
+    assert_eq!(sale.periods.len(), 1, "{sale:?}");
+    assert_eq!(sale.periods[0].record, period);
+    assert!(sale.periods[0].paid && sale.periods[0].credited, "{sale:?}");
+    assert_eq!(shop.confirm_payment(&period).await.unwrap(), receipt);
+    assert_eq!(w.rail.all_executions().len(), 1);
 }
 
 #[tokio::test]
