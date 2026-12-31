@@ -339,6 +339,11 @@ impl Flights {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_open(&self, app: &AppId) -> bool {
+        self.state().open.contains_key(app)
+    }
+
     fn wake(&self, app: Option<AppId>) {
         let wake = app.and_then(|app| self.state().open.get(&app).cloned());
         if let Some(wake) = wake {
