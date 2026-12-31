@@ -174,6 +174,20 @@ pub(crate) fn observe(
     label: Option<&Label>,
     cx: &ReceiveContext<'_>,
 ) -> std::result::Result<Vec<LocalWrite>, StoreFailure> {
+    // Only a record bound to `key` under `label` enters `cp/` (Paykit wire 5.3).
+    if record.check_label(label).is_err() {
+        return Ok(Vec::new());
+    }
+    let Ok(natural) = record.natural_key(&cx.identity()) else {
+        return Ok(Vec::new());
+    };
+    let target = pubky_dispatch_client::app::RecordTarget::new(
+        crate::activity::dispatch_collection(record.side.collection(), label),
+        &natural,
+    );
+    if cx.record_key(&target).ok().as_ref() != Some(key) {
+        return Ok(Vec::new());
+    }
     let at = key::record_copy(record.side, key);
     if !is_copied(record) {
         // The receipt kept takes the copy's place.

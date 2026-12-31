@@ -1994,8 +1994,8 @@ impl Paykit {
             let note = format!("{prefix}{rest}");
             let record_key = pubky_dispatch_core::enc::unb64_array::<32>(&rest)
                 .map_err(|_| crate::error::PaykitError::corrupt())?;
-            let mut record = match self.floor_note_record(&record_key).await? {
-                FloorNoteRecord::Held(record) => *record,
+            let (mut record, held) = match self.floor_note_record(&record_key).await? {
+                FloorNoteRecord::Held(record, held) => (*record, held),
                 // Known not to exist: no check is left to make.
                 FloorNoteRecord::Gone => {
                     self.local_delete(&note).await?;
@@ -2005,6 +2005,12 @@ impl Paykit {
                 FloorNoteRecord::BaseChanged | FloorNoteRecord::NotReadable => continue,
             };
             if let Some(hash) = floor_note_marks(&record, floor, owed, prefix == key::FLOOR_HELD) {
+                if !held.divergent && !self.lost_a_provider() {
+                    let pause = Box::pin(self.pause_of(&held)).await?;
+                    if pause.paused || pause.writes_waiting {
+                        continue;
+                    }
+                }
                 let target = crate::activity::ActivityTarget::payer(natural_key::request_record(
                     &record.counterparty,
                     &hash,
@@ -2026,23 +2032,45 @@ impl Paykit {
     }
 
     /// The payer's request record a note of the check against the floor names, at
-    /// `record_key` ([`FloorNoteRecord`]).
-    async fn floor_note_record(&self, record_key: &[u8; 32]) -> Result<FloorNoteRecord> {
+    /// `record_key` ([`FloorNoteRecord`]). Takes the record's pause view so a divergent or
+    /// paused record, one with kept writes waiting, or an undecidable or unauthenticated copy
+    /// waits instead of being overwritten (Paykit spec 6, Paykit wire 5.6).
+    async fn floor_note_record(&mut self, record_key: &[u8; 32]) -> Result<FloorNoteRecord> {
         let held = self.app.shared_record(record_key).await?;
-        if crate::records::activity_base_changed(held.as_ref()) {
-            return Ok(FloorNoteRecord::BaseChanged);
-        }
-        let payer = paykit_lib::records::ActivitySide::Payer;
-        let bound = held
-            .as_ref()
-            .and_then(|held| self.bind_held(held, payer, None));
-        if let Some(record) = bound {
-            return Ok(FloorNoteRecord::Held(Box::new(record)));
+        if let Some(held) = held.as_ref() {
+            if held.divergent || self.lost_a_provider() {
+                let pause = Box::pin(self.pause_of(held)).await?;
+                if pause.paused || pause.writes_waiting {
+                    return Ok(FloorNoteRecord::BaseChanged);
+                }
+            }
+            if !held.authenticated || crate::records::undecidable(held) {
+                return Ok(FloorNoteRecord::BaseChanged);
+            }
+            if held.may_be_deleted {
+                return Ok(FloorNoteRecord::NotReadable);
+            }
+            if !held.deleted {
+                let payer = paykit_lib::records::ActivitySide::Payer;
+                if let Some(record) = self.bind_held(held, payer, None) {
+                    return Ok(FloorNoteRecord::Held(
+                        Box::new(record),
+                        Box::new(held.clone()),
+                    ));
+                }
+            }
+        } else if self.lost_a_provider() {
+            let pause = Box::pin(self.pause_at(record_key)).await?;
+            if pause.paused || pause.writes_waiting {
+                return Ok(FloorNoteRecord::BaseChanged);
+            }
         }
         // Absent or deleted is known only once the payer's side is listed: a copy that may
         // lack records (a restore's listing not finished, a `missed` item, a certificate not
         // listed under) doesn't show a record gone.
-        let gone = !crate::receive::holds_activity(held.as_ref())
+        let gone = held
+            .as_ref()
+            .is_none_or(|held| held.deleted || !crate::receive::holds_activity(Some(held)))
             && !self.side_unlisted(RecordSide::Payer).await?
             && !self.app.listing_owed().await?;
         Ok(if gone {
@@ -2087,7 +2115,7 @@ impl Paykit {
                     .map_err(|_| crate::error::PaykitError::corrupt())?;
                 let left = matches!(
                     self.floor_note_record(&record_key).await?,
-                    FloorNoteRecord::Held(record)
+                    FloorNoteRecord::Held(record, _)
                         if floor_note_marks(&record, Some(SharedFloor::Known(Some(to_ms))), owed, false)
                             .is_none()
                 );
@@ -2118,8 +2146,11 @@ impl Paykit {
 /// check is made on a record held, or once the record is known not to exist, and waits
 /// otherwise (Paykit wire 5.6, Rewriting the floor).
 enum FloorNoteRecord {
-    /// The payer's request record, bound.
-    Held(Box<paykit_lib::records::ActivityRecord>),
+    /// The payer's request record, bound, alongside its held shared record.
+    Held(
+        Box<paykit_lib::records::ActivityRecord>,
+        Box<pubky_dispatch_client::app::SharedRecord>,
+    ),
     /// Its base changed: it is held for the user (`crate::divergent`).
     BaseChanged,
     /// It doesn't read now: absent while the payer's side may lack records, a value that
