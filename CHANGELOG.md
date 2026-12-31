@@ -7,6 +7,33 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc22] - 2026-12-31
+
+Twenty-second published build of Paykit v0.2, for integration work. It is not the launch build.
+
+### Messages and the wallet
+
+- A message the wallet had just read is no longer lost when the app stops while the wallet reads
+  its own identity again in the middle of the feed.
+- An alarm about the user's identity that comes up while the wallet looks up who wrote a record
+  stops the feed at that message. The record was set aside as refused instead.
+
+### Stores and Dispatch
+
+- Dispatch is pinned to `0b427f61c1c81651c02dfdda1dc509b5417b13e5` on its `main` branch, and
+  `pubky-swap` moves with it. The stores keep their versions, and the service needs no update.
+- When the file of an open store is deleted, the calls on it fail. They could go on with a new,
+  empty file.
+- In Rust, the Dispatch signer's `identity_doc`, `high_water`, `apps`, `certificates`, `review`
+  and `review_link` answer with a store error while it isn't known whether the last change was
+  saved.
+- The address of a relay with spaces, control characters or backslashes in it is refused.
+
+### Packages
+
+- The Android release also publishes the debug symbols of its native libraries, as the
+  `native-debug-symbols` zip of the same version. The libraries in the AAR stay stripped.
+
 ## [0.2.0-rc21] - 2026-12-31
 
 Twenty-first published build of Paykit v0.2, for integration work. It is not the launch build.
