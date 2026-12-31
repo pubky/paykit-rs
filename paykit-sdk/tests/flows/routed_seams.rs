@@ -3453,3 +3453,280 @@ async fn test_handoff_window_floor_kept_ends_the_automatic_wait_while_the_record
         assert!(w.rail.all_executions().is_empty(), "{resume}");
     }
 }
+
+#[tokio::test]
+async fn test_fail_staged_attempt_without_claim_records_failed_payment_outcome() {
+    // When `fail_staged_attempt` finds no claim entry (None branch) and ends the attempt as
+    // `Abandoned`, it must still persist the `Failed` payment outcome atomically (normalizing an
+    // empty reason) instead of leaving a stale `Pending` outcome behind (Paykit spec 7.2).
+    let w = World::new();
+    let kept = std::sync::Arc::new(crate::allowance_executor::ForgetfulStore::default());
+    let storage = std::sync::Arc::clone(&kept)
+        as std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>;
+    let mut wallet = w.wallet_on("wallet", storage).await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("0.29", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request_staged(&request, PayOptions::default(), |_| async {
+            CommitOutcome::Pending
+        })
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected pending staged attempt");
+    };
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::Pending { attempt_id: id, .. }] if *id == attempt_id),
+        "{resumed:?}"
+    );
+    let before = wallet.payment_outcome(&attempt_id).await.unwrap();
+    assert!(
+        matches!(before, Some(PayOutcome::Pending { attempt_id: id, .. }) if id == attempt_id),
+        "{before:?}"
+    );
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    kept.forget_claim(&obligation);
+    crate::provider_loss::declare_loss(&w);
+    crate::provider_loss::follow_loss(&mut wallet).await;
+    assert!(wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .is_none());
+    let outcome = wallet
+        .fail_staged_attempt(attempt_id, String::new())
+        .await
+        .unwrap();
+    let PayOutcome::Failed {
+        attempt_id: id,
+        reason: returned_reason,
+        ..
+    } = outcome
+    else {
+        panic!("expected Failed, got {outcome:?}");
+    };
+    assert_eq!(id, attempt_id);
+    assert!(!returned_reason.is_empty());
+    let after = wallet.payment_outcome(&attempt_id).await.unwrap();
+    assert!(
+        matches!(
+            after,
+            Some(PayOutcome::Failed {
+                attempt_id: id,
+                ref reason,
+                ..
+            }) if id == attempt_id && reason == &returned_reason
+        ),
+        "{after:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_fail_staged_allowance_attempt_without_claim_preserves_never_dispatched() {
+    // When `fail_staged_attempt` ends a non-restored staged Allowance attempt whose claim is
+    // gone (`None` branch), it must preserve `never_dispatched` via `end_before_the_call()` /
+    // `enter_stage(Stage::Abandoned)` and return the same normalized failure reason it stores
+    // atomically in `p/po/` (Paykit spec 7.2, 8.3).
+    let w = World::new();
+    let kept = std::sync::Arc::new(crate::allowance_executor::ForgetfulStore::default());
+    let storage = std::sync::Arc::clone(&kept)
+        as std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>;
+    let mut payer = Box::pin(w.join_with(
+        &w.alice,
+        "wallet",
+        AppScopes::new().allowance_execute().build().unwrap(),
+        Default::default(),
+        storage,
+    ))
+    .await;
+    let mut shop = Box::pin(w.join(
+        &w.bob,
+        "shop",
+        AppScopes::new().allowance().request().build().unwrap(),
+    ))
+    .await;
+    payer.app_mut().invite(&shop.identity()).await.unwrap();
+    shop.app_mut().invite(&payer.identity()).await.unwrap();
+    let terms = AllowanceTerms::from_json(&json!({
+        "asset": "btc",
+        "lifetime_amount_limit": "1",
+        "period_limits": [],
+        "per_payment_amount": null,
+        "active_from": null,
+        "expires_at": null,
+        "allowed_payment_endpoint_identifiers": null
+    }))
+    .unwrap();
+    Box::pin(payer.propose_executable_allowance(shop.identity(), terms, UserConfirmed::new()))
+        .await
+        .unwrap();
+    Box::pin(shop.receive(None)).await.unwrap();
+    let offer = shop.allowances().await.unwrap().entries.pop().unwrap();
+    Box::pin(shop.accept_allowance(&offer.record))
+        .await
+        .unwrap();
+    Box::pin(payer.receive(None)).await.unwrap();
+    let key = payer
+        .allowances()
+        .await
+        .unwrap()
+        .entries
+        .pop()
+        .unwrap()
+        .record;
+    Box::pin(payer.resume_allowance_executor(&key))
+        .await
+        .unwrap();
+    w.rail.set_history_payer(payer.identity());
+
+    let request = request_from(&mut shop, payer.identity(), draft("0.1", w.clock.now_ms())).await;
+    payer.receive(None).await.unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = payer
+        .pay_under_allowance_staged(
+            &request,
+            &key,
+            |_ctx| async { ExecutorDecision::Allow(ExecutorPayOptions::default()) },
+            |_staged| async { CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected pending staged allowance attempt");
+    };
+    let obligation = payer.payments().await.unwrap()[0].obligation;
+    kept.forget_claim(&obligation);
+    crate::provider_loss::declare_loss(&w);
+    crate::provider_loss::follow_loss(&mut payer).await;
+    assert!(payer
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .is_none());
+
+    let outcome = payer
+        .fail_staged_attempt(attempt_id, String::new())
+        .await
+        .unwrap();
+    let PayOutcome::Failed {
+        attempt_id: id,
+        reason: returned_reason,
+        ..
+    } = outcome
+    else {
+        panic!("expected Failed, got {outcome:?}");
+    };
+    assert_eq!(id, attempt_id);
+    assert!(!returned_reason.is_empty());
+    let after = payer.payment_outcome(&attempt_id).await.unwrap();
+    assert!(
+        matches!(
+            after,
+            Some(PayOutcome::Failed {
+                attempt_id: id,
+                ref reason,
+                ..
+            }) if id == attempt_id && reason == &returned_reason
+        ),
+        "{after:?}"
+    );
+    let entry = crate::local_state::held_json(&payer, &format!("j/{}", attempt_id.to_text())).await;
+    assert_eq!(entry["d"]["stage"], "abandoned", "{entry}");
+    assert_eq!(entry["d"]["ended_unfunded"], true, "{entry}");
+    assert_eq!(entry["d"]["never_dispatched"], true, "{entry}");
+}
+
+#[tokio::test]
+async fn test_release_acceptance_waits_while_payer_record_is_divergent() {
+    // An attempt at `Stage::Paying` whose acceptance has not been released yet must not release
+    // acceptance during `resume_payments` (neither when the rail still reports `Pending` nor
+    // when it reports `Paid`) while its payer record is divergent (Paykit spec 6, 7.2), and
+    // must release once the user confirms divergence.
+    use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
+
+    let w = World::new();
+    let base = crate::common::store();
+    let fault = std::sync::Arc::new(FaultStore::new(std::sync::Arc::clone(&base), Fault::None));
+    let storage = std::sync::Arc::clone(&fault) as std::sync::Arc<dyn StateStore>;
+    let mut wallet = w.wallet_on("wallet", storage).await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let record = wallet.request(&request).await.unwrap().record;
+
+    // Fail the outbox write right after `rail.pay` starts so the entry stops at `Stage::Paying`
+    // with `acceptance_released == false`.
+    w.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    fault.fail_put_once(b"out/");
+    let _ = wallet.pay_request(&request, PayOptions::default()).await;
+    let attempt_id = wallet.payments().await.unwrap()[0].attempt_id;
+    wallet.flush().await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        shop.payee_activity().await.unwrap()[0].status,
+        PayeeStatus::Requested
+    );
+    let before =
+        crate::local_state::held_json(&wallet, &format!("j/{}", attempt_id.to_text())).await;
+    assert_eq!(before["d"]["stage"], "paying", "{before}");
+    assert_eq!(before["d"]["acceptance_released"], false, "{before}");
+
+    crate::divergent::set_divergent(&base, &wallet, &record, true);
+
+    // While the rail still reports `Pending`, resume must hold acceptance behind divergence.
+    let pending = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            pending.as_slice(),
+            [PayOutcome::Pending { attempt_id: id, .. }] if *id == attempt_id
+        ),
+        "{pending:?}"
+    );
+    wallet.flush().await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        shop.payee_activity().await.unwrap()[0].status,
+        PayeeStatus::Requested
+    );
+
+    // Once the rail reports `Paid`, resume must still hold acceptance behind divergence.
+    w.rail.settle(&attempt_id, true);
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            resumed.as_slice(),
+            [PayOutcome::RecordDivergent { attempt_id: id, record: rec, .. }] if *id == attempt_id && *rec == record
+        ),
+        "{resumed:?}"
+    );
+    wallet.flush().await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        shop.payee_activity().await.unwrap()[0].status,
+        PayeeStatus::Requested
+    );
+
+    // After the user confirms divergence, resume releases acceptance and delivers proof.
+    crate::divergent::confirm(&mut wallet, &record)
+        .await
+        .unwrap();
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            resumed.as_slice(),
+            [PayOutcome::Paid { attempt_id: id, .. }] if *id == attempt_id
+        ),
+        "{resumed:?}"
+    );
+    wallet.flush().await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        shop.payee_activity().await.unwrap()[0].status,
+        PayeeStatus::ProofReceived
+    );
+}

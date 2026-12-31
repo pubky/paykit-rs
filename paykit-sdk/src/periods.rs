@@ -581,18 +581,22 @@ pub(crate) fn takes_details(
             Window::Closed
         }
     };
-    // The latest period to have started, the request's last once it has ended; none
-    // before the first starts.
-    let last = recurrence.last().ok().flatten().map(|last| last.index);
-    let latest = recurrence
-        .rule()
-        .index_at(t)
-        .ok()
-        .map(|k| last.map_or(k, |last| k.min(last)))
-        .filter(|k| *k >= first.index);
-    let Some(k) = latest else {
+    if t < first.starts_at {
         return Ok(open(period.index == first.index));
+    }
+    // The latest period to have started, the request's last once it has ended. When `t`
+    // overflows the recurrence horizon, clamp to the finite last period or fail closed.
+    let last = recurrence.last().ok().flatten().map(|last| last.index);
+    let k = match recurrence.rule().index_at(t) {
+        Ok(k) => last.map_or(k, |last| k.min(last)),
+        Err(_) => match last {
+            Some(last) => last,
+            None => return Ok(Window::Closed),
+        },
     };
+    if k < first.index {
+        return Ok(open(period.index == first.index));
+    }
     if Some(period.index) == k.checked_add(1) {
         return Ok(Window::Takes);
     }
@@ -1215,13 +1219,10 @@ pub(crate) fn attempted_with(listed: &[u64], start: u64, finished: &[u64]) -> Op
         .copied()
         .filter(|period| !finished.contains(period))
         .collect();
-    if list.len() >= MAX_ATTEMPTED_PERIODS {
-        return None;
-    }
     list.push(start);
     list.sort_unstable();
     list.dedup();
-    Some(list)
+    (list.len() <= MAX_ATTEMPTED_PERIODS).then_some(list)
 }
 
 /// The step of a listed period's claim, `view`, when it has no open attempt, at which a
@@ -3082,6 +3083,97 @@ pub(crate) mod tests {
         assert_eq!(
             stores_details(&record, None, &second, t, false).unwrap(),
             Window::Closed
+        );
+    }
+
+    #[test]
+    fn test_periods_attempted_with_keeps_existing_start_at_cap() {
+        let listed: Vec<u64> = (1..=MAX_ATTEMPTED_PERIODS as u64)
+            .map(|i| i * 1000)
+            .collect();
+        // Re-attempting a period already listed at the 16-period cap must stay allowed.
+        let kept =
+            attempted_with(&listed, 5_000, &[]).expect("existing start at cap stays allowed");
+        assert_eq!(kept, listed);
+        // Adding a 17th distinct period when none finished is still refused.
+        assert!(attempted_with(&listed, 99_000, &[]).is_none());
+        // Dropping a finished period makes room for a new one.
+        let replaced = attempted_with(&listed, 99_000, &[5_000]).expect("room after finished drop");
+        assert_eq!(replaced.len(), MAX_ATTEMPTED_PERIODS);
+        assert!(replaced.contains(&99_000));
+        assert!(!replaced.contains(&5_000));
+    }
+
+    #[test]
+    fn test_periods_takes_details_overflow_clamps_or_closes() {
+        let (alice, bob) = parties();
+        let unbounded = bob.message(
+            &alice,
+            "paykit.payment_request",
+            Vec::new(),
+            object(json!({
+                "amount": { "asset": "btc", "value": "1" },
+                "payment_reference": "plan-unbounded",
+                "proposal_expires_at": null,
+                "recurrence": {
+                    "anchor": "2026-01-31T00:00:00.000Z", "ends_at": null, "every": 1,
+                    "starts_at": "2026-01-31T00:00:00.000Z", "unit": "month"
+                }
+            })),
+        );
+        let Body::PaymentRequest(unbounded_req) = unbounded.body() else {
+            panic!("payment request");
+        };
+        let first = unbounded_req.recurrence.as_ref().unwrap().first().unwrap();
+        // Before the first period starts, first still takes details.
+        assert_eq!(
+            takes_details(unbounded_req, &first, false, Some(first.starts_at - 1)).unwrap(),
+            Window::Takes
+        );
+        // When `t` overflows `index_at`, an unbounded recurrence must fail closed instead of
+        // reopening the first period.
+        assert_eq!(
+            takes_details(unbounded_req, &first, false, Some(u64::MAX)).unwrap(),
+            Window::Closed
+        );
+
+        let bounded = bob.message(
+            &alice,
+            "paykit.payment_request",
+            Vec::new(),
+            object(json!({
+                "amount": { "asset": "btc", "value": "1" },
+                "payment_reference": "plan-bounded",
+                "proposal_expires_at": null,
+                "recurrence": {
+                    "anchor": "2026-01-01T00:00:00.000Z",
+                    "ends_at": "2028-01-01T00:00:00.000Z",
+                    "every": 1,
+                    "starts_at": "2026-01-01T00:00:00.000Z",
+                    "unit": "month"
+                }
+            })),
+        );
+        let Body::PaymentRequest(bounded_req) = bounded.body() else {
+            panic!("payment request");
+        };
+        let bounded_first = bounded_req.recurrence.as_ref().unwrap().first().unwrap();
+        let bounded_last = bounded_req
+            .recurrence
+            .as_ref()
+            .unwrap()
+            .last()
+            .unwrap()
+            .unwrap();
+        // Overflow on a bounded recurrence clamps to `last`: old `first` stays closed, while
+        // `last` remains within the started window.
+        assert_eq!(
+            takes_details(bounded_req, &bounded_first, false, Some(u64::MAX)).unwrap(),
+            Window::Closed
+        );
+        assert_eq!(
+            takes_details(bounded_req, &bounded_last, false, Some(u64::MAX)).unwrap(),
+            Window::Takes
         );
     }
 }
