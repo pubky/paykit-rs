@@ -121,6 +121,11 @@ jobs:
           set -eu
           cargo install cargo-ndk --version 4.1.2 --locked
           paykit-ffi/build_android.sh
+      - name: Upload native debug symbols artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paykit-native-debug-symbols-${{ steps.release.outputs.version }}
+          path: paykit-ffi/dist/android/native-debug-symbols.zip
       - name: Publish to GitHub Packages
         working-directory: paykit-ffi/bindings/android
         env:

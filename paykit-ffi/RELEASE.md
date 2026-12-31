@@ -100,7 +100,9 @@ the workspace version and its tag doesn't exist yet, the packages workflow fails
 unless both are byte-for-byte identical to the sources it generates. Once the
 version is tagged they stay as released, and the workflow compiles its consumer
 against fresh sources and a fresh archive instead.
-The AAR is `paykit-ffi/bindings/android/lib/build/outputs/aar/lib-release.aar`.
+The AAR is `paykit-ffi/bindings/android/lib/build/outputs/aar/lib-release.aar`,
+with stripped native libraries; matching unstripped DWARF debug symbols are
+written to `paykit-ffi/dist/android/native-debug-symbols.zip`.
 For local debugging, run `paykit-ffi/build_ios.sh` or `paykit-ffi/build_android.sh`.
 
 The consumer ProGuard rules in `bindings/android/lib/consumer-rules.pro` are not
@@ -157,10 +159,11 @@ minification. An app that minifies should run its own build against the AAR.
    What the workflows check is that they build the commit the tag named. That the
    commit is the approved one rests on the signed tag and on who may push `v*`
    tags and publish releases (see [Before the first release](#before-the-first-release)).
-4. The **Gradle Package** workflow builds the AAR and publishes
-   `com.synonym:paykit-android:$VERSION` to GitHub Packages. If publication has
-   not occurred, run it by hand with the version or tag and the full 40-hex SHA
-   of the release commit; it builds only if the tag points at that commit. A
+4. The **Gradle Package** workflow builds the AAR and matching native debug
+   symbols archive and publishes `com.synonym:paykit-android:$VERSION` (including
+   the `native-debug-symbols` zip classifier) to GitHub Packages. If publication
+   has not occurred, run it by hand with the version or tag and the full 40-hex
+   SHA of the release commit; it builds only if the tag points at that commit. A
    manual run trusts the person who starts it to name the approved commit:
    only the tag check stands between that input and a publication.
 5. The **npm Package** workflow checks that the tag, the workspace version and
