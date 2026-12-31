@@ -858,8 +858,8 @@ impl StartAgain {
         // Also of a restore these records hold that never told it.
         let records_replaced =
             records_replaced || signer.alerts().contains(&Alert::RecordsReplaced);
-        clear_records_replaced(&mut signer).await;
         // One that is still listed stays connected, unless its removal only waits to be sent.
+        // Read before the alert is cleared: after a write that failed the signer doesn't tell.
         let newest = signer.identity_doc().ok().flatten();
         cut_off.retain(|app| {
             let listed = newest
@@ -869,6 +869,7 @@ impl StartAgain {
         });
         cut_off.sort_unstable();
         cut_off.dedup();
+        clear_records_replaced(&mut signer).await;
         let answer = LocalSigner {
             signer_id: signer.install_id().into(),
             cut_off: cut_off.into_iter().map(Vec::from).collect(),
