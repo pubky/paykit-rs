@@ -908,3 +908,41 @@ async fn test_not_here_a_history_record_that_does_not_read_counts() {
     let paid = pay(&mut wallet, &request, PayOptions::default()).await;
     moved_doubt(&paid);
 }
+
+#[tokio::test]
+async fn test_not_here_moved_one_time_request_with_kept_stop_asks_payee_again() {
+    // A one-time request whose record may have been moved receives a cancellation whose batch
+    // cannot be placed yet. It shows cancelled, and because payment may already be open, a
+    // `missed` item still asks the payee to send again (Paykit spec 7.2).
+    let w = World::new();
+    let (mut wallet, _shop, request) = sent_again(&w, one_time(&w), MOVED_AFTER_MS, true).await;
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        as_listed(&wallet, &request).await.status,
+        RequestStatus::MayBePaid
+    );
+    let cancel_body = paykit_lib::bodies::RequestReply {
+        reason: None,
+        label: None,
+    }
+    .to_body()
+    .unwrap();
+    let cancel = w.sign_as(
+        &w.bob,
+        "shop",
+        &w.alice,
+        paykit_lib::kinds::Kind::PaymentRequestCancellation.as_str(),
+        vec![request.request_hash],
+        cancel_body,
+    );
+    w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &cancel);
+    crate::restore_hold::missed(&w);
+    crate::one_time::refuse_batches(&w, 1);
+    wallet.receive(None).await.unwrap();
+    assert!(!crate::one_time::is_cancelled_in_its_record(&wallet, &request).await);
+    assert_eq!(
+        as_listed(&wallet, &request).await.status,
+        RequestStatus::Cancelled
+    );
+    assert_eq!(crate::common::asked(&wallet, &w.bob_id()).await.len(), 1);
+}

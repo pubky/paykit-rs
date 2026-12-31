@@ -1485,3 +1485,128 @@ async fn test_offline_public_uncertain_payment_not_left_unknown_without_a_claim(
     let left = wallet.payments().await.unwrap().remove(0);
     assert_eq!(left.stage, Stage::Paying);
 }
+
+/// A store failure during offline pre-handoff local reads leaves the journal entry at
+/// `Stage::Recorded`, never `Stage::Paying`, and never starts the payment method (Paykit spec 7.2).
+#[tokio::test]
+async fn test_offline_public_pre_handoff_read_failure_leaves_entry_at_recorded() {
+    use std::sync::Arc;
+    let world = World::new();
+    let storage = Arc::new(crate::common::FailingRecordReads::default());
+    let mut wallet = world
+        .wallet_with("wallet", storage.clone(), PaykitConfig::default())
+        .await;
+    let _shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    world.router.remove(world.alice.origin());
+    let own_block_key = format!(
+        "p/paykit/bk/{}",
+        pubky_dispatch_core::enc::b64(&world.bob_id())
+    );
+    storage.stay_down();
+    storage.fail_get_after(own_block_key.as_bytes(), 1);
+    let outcome = wallet.pay_without_request(payment(&world)).await.outcome;
+    assert!(
+        matches!(
+            outcome,
+            Err(paykit_sdk::PaykitError::Client(
+                pubky_dispatch_client::app::AppError::Store(
+                    pubky_dispatch_client::error::StoreError::Unavailable
+                )
+            ))
+        ),
+        "{outcome:?}"
+    );
+    assert!(storage.get_failed());
+    storage.heal();
+    assert!(world.rail.all_executions().is_empty());
+    let payments = wallet.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert_eq!(payments[0].stage, Stage::Recorded, "{payments:?}");
+    wallet.resume_payments().await.unwrap();
+    let payments = wallet.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert_eq!(payments[0].stage, Stage::Abandoned, "{payments:?}");
+    assert!(world.rail.all_executions().is_empty());
+}
+
+/// Recording an offline payment behind multiple unsent kept batches sets `kept_to_send` via
+/// `note_submitted` so the host knows to flush queued batches with `send_kept`.
+#[tokio::test]
+async fn test_offline_public_record_behind_kept_batch_sets_kept_to_send() {
+    use pubky_dispatch_client::clock::Clock;
+    use std::sync::Arc;
+    let world = World::new();
+    let storage = store();
+    let scopes = AppScopes::new().pay().request().build().unwrap();
+    let mut wallet = world
+        .join_with(
+            &world.alice,
+            "wallet",
+            scopes,
+            PaykitConfig::default(),
+            Arc::clone(&storage),
+        )
+        .await;
+    let app_id = wallet.app_id();
+    let mut shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+
+    // Pay offline while Dispatch is unreachable, then queue six kept batches ahead of the
+    // offline recording (more than `KEPT_RESENDS_PER_READ` + 1) and reload the wallet so
+    // in-memory `kept_to_send` starts false.
+    world.router.remove(world.alice.origin());
+    let id = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    for value in ["1", "2", "3", "4", "5", "6"] {
+        let draft = crate::common::draft(value, world.clock.now_ms());
+        let sent = wallet.send_request(world.bob_id(), draft).await.unwrap();
+        assert!(sent.request.is_some());
+    }
+    drop(wallet);
+    let mut wallet = world
+        .load_on_clock(&world.alice, storage, app_id, Arc::clone(&world.clock))
+        .await;
+    assert!(!wallet.kept_to_send());
+
+    // Reconnect Dispatch and resume: submitting the offline recording drains the first kept
+    // batch, hits `KeptBatchesAhead` behind the second, and `note_submitted` sets `kept_to_send`.
+    world
+        .router
+        .add_dispatch(world.alice.origin(), world.alice.dispatch());
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            resumed.as_slice(),
+            [PayOutcome::PaidOutcomeUnwritten { attempt_id, .. }] if *attempt_id == id
+        ),
+        "{resumed:?}"
+    );
+    assert!(
+        wallet.kept_to_send(),
+        "recording an offline attempt behind kept batches must set kept_to_send"
+    );
+
+    // Flushing kept batches and resuming completes recording and delivers proof once.
+    while wallet.kept_to_send() {
+        wallet.send_kept().await.unwrap();
+    }
+    wallet.send_kept().await.unwrap();
+    let finished = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            finished.as_slice(),
+            [PayOutcome::Paid { attempt_id, proof_msg_id: Some(_), .. }] if *attempt_id == id
+        ),
+        "{finished:?}"
+    );
+    shop.receive(None).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1);
+    assert_eq!(sales[0].status, PayeeStatus::ProofReceived);
+}

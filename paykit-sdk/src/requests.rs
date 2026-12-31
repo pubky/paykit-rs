@@ -4220,6 +4220,17 @@ impl Paykit {
             self.kept_stop_message_with(reads.stops.as_ref(), &target)
                 .await?
         };
+        // No claim is left to tell of a one-time request that may have been moved. A recurring
+        // one is shown as its record says. Check this before `payment_open` so a moved one-time
+        // request that also has an unrecorded cancellation keeps `payment_open = true`.
+        if !request.is_recurring()
+            && matches!(status, RequestStatus::Open | RequestStatus::Expired)
+            && self
+                .record_shown_as_moved(stored, None, held, marked, None, unpaid)
+                .await?
+        {
+            status = RequestStatus::MayBePaid;
+        }
         let payment_open = matches!(
             status,
             RequestStatus::BeingPaidHere
@@ -4234,16 +4245,6 @@ impl Paykit {
                     .await?
         {
             status = RequestStatus::Cancelled;
-        }
-        // No claim is left to tell of a one-time request that may have been moved. A recurring
-        // one is shown as its record says.
-        if !request.is_recurring()
-            && matches!(status, RequestStatus::Open | RequestStatus::Expired)
-            && self
-                .record_shown_as_moved(stored, None, held, marked, None, unpaid)
-                .await?
-        {
-            status = RequestStatus::MayBePaid;
         }
         // Whether the request is still open, taken before the status is overlaid for display
         // with a restore's hold, a block or a divergent record: none of them ends the request,
