@@ -421,3 +421,66 @@ async fn known_and_new(lab: &Lab) -> TestResult {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn test_request_counts_remove_packs_present_contacts_across_absent_ones() -> TestResult {
+    on_scripted_backend(remove_packs_across_absent).await
+}
+
+/// Removing present contacts interleaved with absent ones packs present contacts into full
+/// batches of eight instead of sending sparse batches split by the absent entries, while
+/// all-absent removals send no write batches and keep each turn bounded.
+async fn remove_packs_across_absent(lab: &Lab) -> TestResult {
+    let (mut wallet, contacts) = wallet_and_contacts(lab, "pack-absent", 8).await?;
+    all_turns(&mut wallet, PeersCall::keep(&contacts)).await?;
+    assert_eq!(admitted(&wallet, &contacts).await?, 8);
+
+    let mut mixed = Vec::with_capacity(32);
+    for (i, contact) in contacts.iter().enumerate() {
+        mixed.push(*contact);
+        for j in 0..3u8 {
+            let mut absent = [0xA0u8.wrapping_add(j); 32];
+            absent[0] = u8::try_from(i).unwrap();
+            mixed.push(absent);
+        }
+    }
+    let ((), removed) = measured(lab, all_turns(&mut wallet, PeersCall::remove(&mixed))).await?;
+    println!("mixed 8 present + 24 absent: {removed:?}");
+    assert_eq!(admitted(&wallet, &contacts).await?, 0);
+    // One read of the lists plus a single batch of eight present contacts (2 rounds total).
+    assert_eq!(
+        (removed.own, removed.rounds, removed.theirs),
+        (2, 2, 0),
+        "{removed:?}"
+    );
+
+    // Repeating removal with 40 absent contacts sends only the allow-list read, submits no write
+    // batches, and bounds local work to at most 32 contacts per turn.
+    let mut all_absent = Vec::with_capacity(40);
+    for i in 0..40u8 {
+        let mut absent = [0xB0u8; 32];
+        absent[0] = i;
+        all_absent.push(absent);
+    }
+    let (turn_counts, absent_only) = measured(lab, async {
+        let mut call = PeersCall::remove(&all_absent);
+        let mut counts = Vec::new();
+        while !call.is_done() {
+            let answers = wallet.peers_turn(&mut call).await?;
+            for one in &answers {
+                one.answer.as_ref().map_err(Clone::clone)?;
+            }
+            counts.push(answers.len());
+        }
+        Ok(counts)
+    })
+    .await?;
+    println!("all-absent 40: turns={turn_counts:?} {absent_only:?}");
+    assert_eq!(turn_counts, [0, 32, 8]);
+    assert_eq!(
+        (absent_only.own, absent_only.rounds, absent_only.theirs),
+        (1, 1, 0),
+        "{absent_only:?}"
+    );
+    Ok(())
+}
