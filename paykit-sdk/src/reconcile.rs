@@ -1326,7 +1326,7 @@ impl Paykit {
                 .clone()
                 .filter(|e| basis == Basis::Owner && e.stage == Stage::RailPaid)
             {
-                return match on_heap(|| self.write_outcome(&mut paid, true, false)).await? {
+                return match on_heap(|| self.write_outcome(&mut paid, true, false, None)).await? {
                     Written::Done => Ok(()),
                     Written::Held => Err(Refusal::RecordHeld(
                         "the payment waits for an activity record it can update".into(),
