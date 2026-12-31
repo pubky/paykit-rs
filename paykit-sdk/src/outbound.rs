@@ -333,7 +333,7 @@ impl Paykit {
     }
 
     /// Note what the answer to a batch says of the service's time and of what is still to send.
-    fn note_submitted(&mut self, submitted: &std::result::Result<Submitted, AppError>) {
+    pub(crate) fn note_submitted(&mut self, submitted: &std::result::Result<Submitted, AppError>) {
         match submitted {
             Ok(_) => self.observe_service_time(),
             Err(AppError::Kept { error, .. }) => {

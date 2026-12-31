@@ -5,6 +5,12 @@ use super::*;
 use crate::journal::OfflineRecording;
 use pubky_dispatch_client::app::{server_time_in, KeptBatchDrop, ProviderStatus};
 
+struct OfflineHandoffSnapshot {
+    read: Option<u64>,
+    copy: Option<Vec<[u8; 32]>>,
+    changed: Option<Option<bool>>,
+}
+
 impl Paykit {
     pub(super) async fn pay_public_offline(
         &mut self,
@@ -53,10 +59,28 @@ impl Paykit {
         // From here on the host can't end the call, as online: the method may pay.
         self.begin_write()?;
         self.save(&entry).await?;
+        // Complete async local reads and pre-check while still at Stage::Recorded so a crash or
+        // cancellation before handoff never leaves an unstarted Paying entry (Paykit spec 7.2).
+        let snapshot = match self.offline_handoff_reads(&entry, &mut peer).await {
+            Ok(snapshot) => {
+                if let Err(error) = self
+                    .offline_handoff_check_sync(&entry, &peer, &carrier, options, &snapshot, false)
+                {
+                    self.set_stage(&mut entry, Stage::Abandoned).await?;
+                    return Err(error);
+                }
+                snapshot
+            }
+            Err(error) => {
+                self.set_stage(&mut entry, Stage::Abandoned).await?;
+                return Err(error);
+            }
+        };
         self.set_stage(&mut entry, Stage::Paying).await?;
-        if let Err(error) = self
-            .offline_handoff_check(&entry, &mut peer, &carrier, options)
-            .await
+        // Zero-await final re-check immediately before rail.pay in case time or state changed
+        // across the Stage::Paying commit.
+        if let Err(error) =
+            self.offline_handoff_check_sync(&entry, &peer, &carrier, options, &snapshot, true)
         {
             self.set_stage(&mut entry, Stage::Abandoned).await?;
             return Err(error);
@@ -102,13 +126,11 @@ impl Paykit {
         Ok(())
     }
 
-    async fn offline_handoff_check(
+    async fn offline_handoff_reads(
         &mut self,
         entry: &JournalEntry,
         peer: &mut PeerIdentity,
-        carrier: &Carrier,
-        options: &PayOptions,
-    ) -> Result<()> {
+    ) -> Result<OfflineHandoffSnapshot> {
         if let Some(answer) = self.take_kept_lookup(&entry.payee).await?? {
             *peer = answer;
         }
@@ -121,13 +143,32 @@ impl Paykit {
             Some(mark) => Some(self.own_change(&mark).await?),
             None => None,
         };
+        Ok(OfflineHandoffSnapshot {
+            read,
+            copy,
+            changed,
+        })
+    }
+
+    fn offline_handoff_check_sync(
+        &self,
+        entry: &JournalEntry,
+        peer: &PeerIdentity,
+        carrier: &Carrier,
+        options: &PayOptions,
+        snapshot: &OfflineHandoffSnapshot,
+        check_transfer: bool,
+    ) -> Result<()> {
         let lookup_answered = self.kept_lookup_answered(&entry.payee);
         self.require_pay()?;
-        self.transfer_holds(entry, peer, false)??;
+        if check_transfer {
+            self.transfer_holds(entry, peer, false)??;
+        }
         self.app.may_attempt(false).map_err(may_not_attempt)?;
         let (now, own_fresh) = self.handoff_time();
-        let Some((_, denied)) = read
-            .zip(copy)
+        let Some((_, denied)) = snapshot
+            .read
+            .zip(snapshot.copy.as_deref())
             .filter(|(at, _)| crate::receive::lists_read_is_fresh(*at, now))
         else {
             return Err(Refusal::DispatchUnavailable(
@@ -135,13 +176,14 @@ impl Paykit {
             )
             .into());
         };
-        if changed == Some(None) {
+        if snapshot.changed == Some(None) {
             return Err(Refusal::NotNow(crate::NotNowReason::ReadAgain(
                 "the deny list must be read again",
             ))
             .into());
         }
-        if changed
+        if snapshot
+            .changed
             .flatten()
             .unwrap_or_else(|| denied.contains(&entry.payee))
         {
@@ -348,7 +390,9 @@ impl Paykit {
             .local(LocalWrite::Delete {
                 key: marker.into_bytes(),
             });
-        let submitted = self.app.submit_batch(batch).await?;
+        let submitted = self.app.submit_batch(batch).await;
+        self.note_submitted(&submitted);
+        let submitted = submitted?;
         let proof = submitted.proofs.first().ok_or_else(PaykitError::corrupt)?;
         applied.step = proof.body().step;
         applied.attempt_proof = Some(proof.signed().clone());
