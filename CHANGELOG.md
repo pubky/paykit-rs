@@ -7,6 +7,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc22] - 2026-12-31
+
+Twenty-second published build of Paykit v0.2, for integration work. It is not the launch build.
+
 ### Messages and the wallet
 
 - A message the wallet had just read is no longer lost when the app stops while the wallet reads
