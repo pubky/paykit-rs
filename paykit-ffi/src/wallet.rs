@@ -278,9 +278,9 @@ pub struct NativeWallet {
     commands: Commands,
     /// When the worker stops whatever it is doing, once the user signs out.
     pub(crate) leave_by: watch::Sender<Option<Instant>>,
-    /// Set once the wallet was asked to leave or to shut down: its sends end then, and what
-    /// they would have sent stays queued.
-    pub(crate) closing: watch::Sender<bool>,
+    /// Set once the wallet was asked to leave or to shut down, or its worker exited: its sends
+    /// end then, and what they would have sent stays queued.
+    pub(crate) closing: Arc<watch::Sender<bool>>,
     pub(crate) senders: Senders,
     /// How the leave ended, set once the worker has stopped and released the store.
     pub(crate) left: watch::Receiver<Option<LeaveOutcome>>,
@@ -290,8 +290,8 @@ pub struct NativeWallet {
     pub(crate) transport: Arc<OwnDispatch>,
     /// The Homeserver of that host.
     pub(crate) home: Arc<dyn HistoryHomeserver>,
-    /// What [`NativeWallet::update_history`] goes on with.
-    pub(crate) history: std::sync::Mutex<Option<HistoryWork>>,
+    /// What [`NativeWallet::update_history`] goes on with, serialized across concurrent callers.
+    pub(crate) history: tokio::sync::Mutex<Option<HistoryWork>>,
     /// The turns of the push calls.
     pub(crate) push_turns: crate::push::PushTurns,
     /// Which addresses that host contacts for another party's URL.
@@ -318,9 +318,10 @@ impl NativeWallet {
         let (outcome, left) = watch::channel(None);
         let flights = rail.flights().clone();
         let own = (commands.downgrade(), calls.clone());
-        let closing = watch::Sender::new(false);
+        let closing = Arc::new(watch::Sender::new(false));
         let (senders, turns) = Senders::new(closing.subscribe(), calls.clone());
         let work_senders = senders.clone();
+        let work_closing = Arc::downgrade(&closing);
         let (app_id, identity) = (app.app_id(), app.identity());
         let _ = transport.own.set(identity);
         let current = Current {
@@ -329,6 +330,10 @@ impl NativeWallet {
             closing: closing.subscribe(),
         };
         runtime::spawn(async move {
+            let _close = WorkerClose {
+                closing: work_closing,
+                senders: work_senders.clone(),
+            };
             let queues = (queue, turns);
             let work = work(app, flights, own, queues, work_senders, cut, ownership);
             if let Some(ended) = CURRENT.scope(current, work).await {
@@ -350,7 +355,7 @@ impl NativeWallet {
             pace: Arc::default(),
             transport,
             home,
-            history: std::sync::Mutex::default(),
+            history: tokio::sync::Mutex::new(None),
             push_turns: Arc::default(),
             relays,
             swap_records_seen: Default::default(),
@@ -1144,6 +1149,24 @@ pub(crate) async fn refuse_waiting<T>(mut queue: mpsc::UnboundedReceiver<T>) {
     while queue.recv().await.is_some() {}
 }
 
+/// Ensures any worker exit, including an unwind, marks the wallet closed before dropping
+/// pending waits so callers waiting on `flush`, `message_delivery_after_try`, or `until_closed`
+/// observe `WalletError::Closed` rather than hanging or treating a dropped wait as complete.
+/// Holds a `Weak` reference so dropping the last `NativeWallet` still drops `closing` directly.
+struct WorkerClose {
+    closing: std::sync::Weak<watch::Sender<bool>>,
+    senders: Senders,
+}
+
+impl Drop for WorkerClose {
+    fn drop(&mut self) {
+        if let Some(closing) = self.closing.upgrade() {
+            closing.send_replace(true);
+        }
+        self.senders.abort_waits();
+    }
+}
+
 /// The wallet's worker. It stops after a shutdown or a leave, or once every handle is gone and
 /// the calls already sent have run; then it drops the SDK value and releases the store. Once
 /// the time of a leave is over it stops where it is, whatever it is doing: the SDK takes a call
@@ -1699,5 +1722,27 @@ mod ends_tests {
         ends.tell();
         assert!(was_told(&second));
         assert!(turn.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_worker_close_drop_guard_unblocks_waits_on_unwind() {
+        let closing = Arc::new(watch::Sender::new(false));
+        let (senders, _turns) = Senders::new(closing.subscribe(), Calls::default());
+        let tried = senders.tried(["msg-panic".to_owned()].into());
+        let worker_closing = Arc::downgrade(&closing);
+        let worker_senders = senders.clone();
+        let join = tokio::spawn(async move {
+            let _guard = WorkerClose {
+                closing: worker_closing,
+                senders: worker_senders,
+            };
+            panic!("simulated worker panic");
+        });
+        assert!(join.await.is_err());
+        let result = tokio::time::timeout(Duration::from_secs(2), senders.wait_for(tried))
+            .await
+            .expect("wait_for must not hang after worker panic");
+        assert!(matches!(result, Err(WalletError::Closed)), "{result:?}");
+        drop(closing);
     }
 }

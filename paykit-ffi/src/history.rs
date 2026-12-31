@@ -7,7 +7,6 @@ use crate::wallet::told;
 use crate::{NativeWallet, WalletError};
 use paykit_sdk::{HistoryStep, HistoryStepAnswer, HistoryWork, Paykit};
 use pubky_dispatch_client::transport::BoxFuture;
-use std::sync::PoisonError;
 use tokio::sync::watch;
 use tokio::time::{timeout_at, Instant};
 
@@ -25,8 +24,11 @@ impl NativeWallet {
     /// doesn't answer or refuses is no error: it returns false, and the next idle time tries
     /// again. Nothing needs to be shown for it.
     pub async fn update_history(&self) -> Result<bool, WalletError> {
-        let kept = self.history().take();
-        let mut work = kept.unwrap_or_else(HistoryWork::idle);
+        runtime::refuse_reentry()?;
+        let mut slot = self
+            .until_closed(async { Ok(self.history.lock().await) })
+            .await?;
+        let mut work = slot.take().unwrap_or_else(HistoryWork::idle);
         let (mut work, step) = self
             .with_wallet(move |app| {
                 Box::pin(async move {
@@ -50,16 +52,12 @@ impl NativeWallet {
                 })
             })
             .await?;
-        *self.history() = Some(work);
+        *slot = Some(work);
         Ok(true)
     }
 }
 
 impl NativeWallet {
-    fn history(&self) -> std::sync::MutexGuard<'_, Option<HistoryWork>> {
-        self.history.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// Run `call`, about the user's payment of a request or a Billing Period, once `work` read
     /// what the history files hold of it ([`Self::look_up`]).
     pub(crate) async fn once_looked_up<T, F>(

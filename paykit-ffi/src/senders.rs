@@ -295,6 +295,15 @@ impl Senders {
         tried
     }
 
+    /// Drop every pending wait so callers waiting on `flush` or `message_delivery_after_try`
+    /// unblock immediately after the wallet worker exits. Must be called only after `closing`
+    /// has been marked true so `wait_for` returns `WalletError::Closed` rather than `Ok(())`.
+    pub(crate) fn abort_waits(&self) {
+        let mut open = self.open();
+        open.waits.clear();
+        open.awaited.clear();
+    }
+
     /// Ask the servers of a contact for all that is due there. A step that fails leaves its
     /// messages queued for the next flush, and so does a panic of the host in a request.
     async fn ask(&self, work: PeerWork, kind: TaskKind) {
@@ -636,5 +645,20 @@ mod tests {
         let mut left = turns.count();
         assert!(turns.next_short(&mut left).is_none());
         assert_eq!(contact(turns.next_of(&mut left)), Some(1));
+    }
+
+    #[tokio::test]
+    async fn test_senders_abort_waits_after_closing_fails_waits_with_closed() {
+        let closing = Arc::new(watch::Sender::new(false));
+        let (senders, _turns) = Senders::new(closing.subscribe(), Calls::default());
+        let tried = senders.tried(["msg-1".to_owned()].into());
+        let awaited = wait_for_one_to(&senders, 1);
+        // Matches WorkerClose::drop ordering: mark closing before clearing waits so
+        // wait_for returns Err(Closed) instead of Ok(()).
+        closing.send_replace(true);
+        senders.abort_waits();
+        let waited = senders.wait_for(tried).await;
+        assert!(matches!(waited, Err(WalletError::Closed)), "{waited:?}");
+        assert!(awaited.await.is_err());
     }
 }

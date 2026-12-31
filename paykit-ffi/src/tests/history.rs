@@ -429,3 +429,99 @@ fn test_history_idle_call_cut_off_leaves_the_wallet_free_and_its_work_to_the_nex
 fn test_history_payment_by_hand_reads_the_index_within_one_limit() {
     run(Backend::Scripted, payment_by_hand_waits_no_longer);
 }
+
+/// Concurrent `update_history` calls serialize on the wallet's history slot rather than running
+/// duplicate Homeserver work in parallel and clobbering progress.
+async fn concurrent_update_history_serializes_work(world: &World) -> TestResult {
+    let old = Box::pin(old_request(world)).await?;
+    records_moved(&old.wallet, &old.request).await?;
+    old.home.takes(Duration::MAX);
+    let mut first = Box::pin(old.wallet.update_history());
+    soon(async {
+        while old.home.asked() == 0 {
+            tokio::select! {
+                _ = &mut first => return Err::<(), Box<dyn Error>>("first call ended early".into()),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    assert_eq!(old.home.asked(), 1);
+    let mut second = Box::pin(old.wallet.update_history());
+    let mut second_done = false;
+    // Give the second call multiple turns alongside an unrelated wallet read: it must stay
+    // queued behind the first call instead of issuing a second concurrent Homeserver request.
+    for _ in 0..3 {
+        tokio::select! {
+            biased;
+            _ = &mut second => {
+                second_done = true;
+                break;
+            }
+            read = reads(&old.wallet) => read?,
+        }
+    }
+    assert!(
+        !second_done,
+        "second update_history ran before first finished"
+    );
+    assert_eq!(old.home.asked(), 1);
+    old.home.takes(Duration::ZERO);
+    let first_more = soon(first).await?;
+    let second_more = soon(second).await?;
+    assert!(first_more);
+    assert!(!second_more || old.home.asked() >= 2);
+    old.wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_history_concurrent_update_history_serializes_work() {
+    run(Backend::Scripted, concurrent_update_history_serializes_work);
+}
+
+/// Reentering `update_history` from inside a synchronous host callback while another
+/// `update_history` call already holds the history slot must fail immediately with
+/// `WalletError::Reentrant` on its first poll rather than blocking on the mutex.
+async fn reentrant_update_history_fails_immediately_while_slot_held(world: &World) -> TestResult {
+    use std::future::Future;
+    let old = Box::pin(old_request(world)).await?;
+    records_moved(&old.wallet, &old.request).await?;
+    old.home.takes(Duration::MAX);
+    let mut first = Box::pin(old.wallet.update_history());
+    soon(async {
+        while old.home.asked() == 0 {
+            tokio::select! {
+                _ = &mut first => return Err::<(), Box<dyn Error>>("first call ended early".into()),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    assert_eq!(old.home.asked(), 1);
+    let polled = crate::runtime::in_callback(|| {
+        let mut reentrant = Box::pin(old.wallet.update_history());
+        let waker = std::task::Waker::noop();
+        reentrant
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(waker))
+    });
+    assert!(
+        matches!(polled, std::task::Poll::Ready(Err(WalletError::Reentrant))),
+        "expected immediate WalletError::Reentrant on first poll inside callback, got {polled:?}"
+    );
+    old.home.takes(Duration::ZERO);
+    assert!(soon(first).await?);
+    old.wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_history_update_history_refuses_reentry_while_slot_held() {
+    run(
+        Backend::Scripted,
+        reentrant_update_history_fails_immediately_while_slot_held,
+    );
+}
