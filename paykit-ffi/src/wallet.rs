@@ -278,9 +278,9 @@ pub struct NativeWallet {
     commands: Commands,
     /// When the worker stops whatever it is doing, once the user signs out.
     pub(crate) leave_by: watch::Sender<Option<Instant>>,
-    /// Set once the wallet was asked to leave or to shut down: its sends end then, and what
-    /// they would have sent stays queued.
-    pub(crate) closing: watch::Sender<bool>,
+    /// Set once the wallet was asked to leave or to shut down, or its worker exited: its sends
+    /// end then, and what they would have sent stays queued.
+    pub(crate) closing: Arc<watch::Sender<bool>>,
     pub(crate) senders: Senders,
     /// How the leave ended, set once the worker has stopped and released the store.
     pub(crate) left: watch::Receiver<Option<LeaveOutcome>>,
@@ -290,8 +290,8 @@ pub struct NativeWallet {
     pub(crate) transport: Arc<OwnDispatch>,
     /// The Homeserver of that host.
     pub(crate) home: Arc<dyn HistoryHomeserver>,
-    /// What [`NativeWallet::update_history`] goes on with.
-    pub(crate) history: std::sync::Mutex<Option<HistoryWork>>,
+    /// What [`NativeWallet::update_history`] goes on with, serialized across concurrent callers.
+    pub(crate) history: tokio::sync::Mutex<Option<HistoryWork>>,
     /// The turns of the push calls.
     pub(crate) push_turns: crate::push::PushTurns,
     /// Which addresses that host contacts for another party's URL.
@@ -299,6 +299,8 @@ pub struct NativeWallet {
     /// The app records of swap providers read while the wallet is open: one older than those isn't
     /// used (Dispatch spec 4.2).
     pub(crate) swap_records_seen: std::sync::Mutex<SeenRecords>,
+    #[cfg(test)]
+    worker: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl NativeWallet {
@@ -318,9 +320,10 @@ impl NativeWallet {
         let (outcome, left) = watch::channel(None);
         let flights = rail.flights().clone();
         let own = (commands.downgrade(), calls.clone());
-        let closing = watch::Sender::new(false);
+        let closing = Arc::new(watch::Sender::new(false));
         let (senders, turns) = Senders::new(closing.subscribe(), calls.clone());
         let work_senders = senders.clone();
+        let work_closing = Arc::downgrade(&closing);
         let (app_id, identity) = (app.app_id(), app.identity());
         let _ = transport.own.set(identity);
         let current = Current {
@@ -328,13 +331,28 @@ impl NativeWallet {
             calls: calls.clone(),
             closing: closing.subscribe(),
         };
-        runtime::spawn(async move {
+        let worker = runtime::spawn(async move {
+            let _close = WorkerClose {
+                closing: work_closing.clone(),
+                senders: work_senders.clone(),
+            };
             let queues = (queue, turns);
-            let work = work(app, flights, own, queues, work_senders, cut, ownership);
+            let work = work(
+                app,
+                flights,
+                own,
+                queues,
+                work_closing,
+                work_senders,
+                cut,
+                ownership,
+            );
             if let Some(ended) = CURRENT.scope(current, work).await {
                 outcome.send_replace(Some(ended));
             }
         })?;
+        #[cfg(not(test))]
+        drop(worker);
         Ok(Arc::new(Self {
             app_id,
             identity,
@@ -350,10 +368,12 @@ impl NativeWallet {
             pace: Arc::default(),
             transport,
             home,
-            history: std::sync::Mutex::default(),
+            history: tokio::sync::Mutex::new(None),
             push_turns: Arc::default(),
             relays,
             swap_records_seen: Default::default(),
+            #[cfg(test)]
+            worker: std::sync::Mutex::new(Some(worker)),
         }))
     }
 
@@ -807,6 +827,16 @@ impl NativeWallet {
         self.commands.calls.waiting.any()
     }
 
+    #[cfg(test)]
+    pub(crate) fn take_worker(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.worker.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_flight_open(&self) -> bool {
+        self.rail.flights().is_open(&self.app_id)
+    }
+
     /// The answer of `work`, or `Closed` once the wallet shuts down, which ends it. For a task
     /// on the bindings' runtime: in the host's own future the work would go on until the host
     /// polls that again.
@@ -1144,16 +1174,55 @@ pub(crate) async fn refuse_waiting<T>(mut queue: mpsc::UnboundedReceiver<T>) {
     while queue.recv().await.is_some() {}
 }
 
+/// Ensures any worker exit, including an unwind, marks the wallet closed before dropping
+/// pending waits so callers waiting on `flush`, `message_delivery_after_try`, or `until_closed`
+/// observe `WalletError::Closed` rather than hanging or treating a dropped wait as complete.
+/// Holds a `Weak` reference so dropping the last `NativeWallet` still drops `closing` directly.
+struct WorkerClose {
+    closing: std::sync::Weak<watch::Sender<bool>>,
+    senders: Senders,
+}
+
+impl Drop for WorkerClose {
+    fn drop(&mut self) {
+        if let Some(closing) = self.closing.upgrade() {
+            closing.send_replace(true);
+        }
+        self.senders.abort_waits();
+    }
+}
+
+/// Catches an unwind while polling an inner future so the worker can mark the wallet closed
+/// and drain its command and sender-turn queues before resuming the panic.
+struct CatchUnwind<F>(std::pin::Pin<Box<F>>);
+
+impl<F: Future> Future for CatchUnwind<F> {
+    type Output = std::thread::Result<F::Output>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.0.as_mut().poll(cx))) {
+            Ok(std::task::Poll::Ready(value)) => std::task::Poll::Ready(Ok(value)),
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Err(payload) => std::task::Poll::Ready(Err(payload)),
+        }
+    }
+}
+
 /// The wallet's worker. It stops after a shutdown or a leave, or once every handle is gone and
 /// the calls already sent have run; then it drops the SDK value and releases the store. Once
 /// the time of a leave is over it stops where it is, whatever it is doing: the SDK takes a call
 /// dropped at any point, and a store call in progress ends before the store is released.
 /// Returns how the leave ended, if that is why it stopped.
+#[allow(clippy::too_many_arguments)]
 async fn work(
     app: Paykit,
     flights: Flights,
     (own, calls): (mpsc::WeakUnboundedSender<Waiting>, Calls),
     (mut queue, mut turns): Queues,
+    closing: std::sync::Weak<watch::Sender<bool>>,
     senders: Senders,
     cut: watch::Receiver<Option<Instant>>,
     ownership: Option<Arc<crate::LeaseOwner>>,
@@ -1176,15 +1245,30 @@ async fn work(
     let mut serving = Box::pin(serve(
         app, id, &flights, &queued, &mut queue, &mut turns, &senders,
     ));
-    let stopped = tokio::select! {
-        biased;
-        () = passed(cut) => Stopped::Left(LeaveOutcome::Pending),
-        stopped = &mut serving => stopped,
-    };
+    let outcome = CatchUnwind(Box::pin(async {
+        tokio::select! {
+            biased;
+            () = passed(cut) => Stopped::Left(LeaveOutcome::Pending),
+            stopped = &mut serving => stopped,
+        }
+    }))
+    .await;
     drop(serving);
+    if outcome.is_err() {
+        // Mark closed and clear send waits before draining queues so concurrent command senders,
+        // flush callers, and sender turns observe closure rather than hanging on an orphan job.
+        if let Some(closing) = closing.upgrade() {
+            closing.send_replace(true);
+        }
+        senders.abort_waits();
+    }
     refuse_waiting(queue).await;
     turns.refuse().await;
     flights.close(&id, &wake);
+    let stopped = match outcome {
+        Ok(stopped) => stopped,
+        Err(payload) => std::panic::resume_unwind(payload),
+    };
     let released = match &ownership {
         Some(owner) => owner.finish().await,
         None => Ok(()),

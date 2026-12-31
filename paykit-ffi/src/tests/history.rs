@@ -429,3 +429,202 @@ fn test_history_idle_call_cut_off_leaves_the_wallet_free_and_its_work_to_the_nex
 fn test_history_payment_by_hand_reads_the_index_within_one_limit() {
     run(Backend::Scripted, payment_by_hand_waits_no_longer);
 }
+
+/// Concurrent `update_history` calls serialize on the wallet's history slot rather than running
+/// duplicate Homeserver work in parallel and clobbering progress.
+async fn concurrent_update_history_serializes_work(world: &World) -> TestResult {
+    let old = Box::pin(old_request(world)).await?;
+    records_moved(&old.wallet, &old.request).await?;
+    old.home.takes(Duration::MAX);
+    let mut first = Box::pin(old.wallet.update_history());
+    soon(async {
+        while old.home.asked() == 0 {
+            tokio::select! {
+                _ = &mut first => return Err::<(), Box<dyn Error>>("first call ended early".into()),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    assert_eq!(old.home.asked(), 1);
+    let mut second = Box::pin(old.wallet.update_history());
+    let mut second_done = false;
+    // Give the second call multiple turns alongside an unrelated wallet read: it must stay
+    // queued behind the first call instead of issuing a second concurrent Homeserver request.
+    for _ in 0..3 {
+        tokio::select! {
+            biased;
+            _ = &mut second => {
+                second_done = true;
+                break;
+            }
+            read = reads(&old.wallet) => read?,
+        }
+    }
+    assert!(
+        !second_done,
+        "second update_history ran before first finished"
+    );
+    assert_eq!(old.home.asked(), 1);
+    old.home.takes(Duration::ZERO);
+    let first_more = soon(first).await?;
+    let second_more = soon(second).await?;
+    assert!(first_more);
+    assert!(!second_more || old.home.asked() >= 2);
+    old.wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_history_concurrent_update_history_serializes_work() {
+    run(Backend::Scripted, concurrent_update_history_serializes_work);
+}
+
+/// Reentering `update_history` from inside a synchronous host callback while another
+/// `update_history` call already holds the history slot must fail immediately with
+/// `WalletError::Reentrant` on its first poll rather than blocking on the mutex.
+async fn reentrant_update_history_fails_immediately_while_slot_held(world: &World) -> TestResult {
+    use std::future::Future;
+    let old = Box::pin(old_request(world)).await?;
+    records_moved(&old.wallet, &old.request).await?;
+    old.home.takes(Duration::MAX);
+    let mut first = Box::pin(old.wallet.update_history());
+    soon(async {
+        while old.home.asked() == 0 {
+            tokio::select! {
+                _ = &mut first => return Err::<(), Box<dyn Error>>("first call ended early".into()),
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    assert_eq!(old.home.asked(), 1);
+    let polled = crate::runtime::in_callback(|| {
+        let mut reentrant = Box::pin(old.wallet.update_history());
+        let waker = std::task::Waker::noop();
+        reentrant
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(waker))
+    });
+    assert!(
+        matches!(polled, std::task::Poll::Ready(Err(WalletError::Reentrant))),
+        "expected immediate WalletError::Reentrant on first poll inside callback, got {polled:?}"
+    );
+    old.home.takes(Duration::ZERO);
+    assert!(soon(first).await?);
+    old.wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_history_update_history_refuses_reentry_while_slot_held() {
+    run(
+        Backend::Scripted,
+        reentrant_update_history_fails_immediately_while_slot_held,
+    );
+}
+
+/// When the production worker unwinds inside `serve`, `work()` must mark the wallet closed,
+/// abort pending send waits, drain both the command queue and queued sender turns, close its
+/// flight registration, and propagate the panic even while `NativeWallet` keeps its senders alive.
+async fn worker_unwind_drains_queued_commands_and_turns(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (_host, wallet, _app_id, _signer) =
+        Box::pin(enrolled_payer(world, root.path(), account)).await?;
+    let worker = wallet.take_worker().ok_or("missing worker join handle")?;
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let entered_in = entered.clone();
+    let release_in = release.clone();
+    let panicking = tokio::spawn({
+        let wallet = wallet.clone();
+        async move {
+            wallet
+                .tidy_wallet::<(), _>(move |_| {
+                    Box::pin(async move {
+                        entered_in.notify_one();
+                        release_in.notified().await;
+                        panic!("simulated worker panic");
+                    })
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified()).await?;
+    assert!(wallet.is_flight_open());
+
+    // Queue a pending command, a real queued sender turn, and an active send wait while the
+    // worker is occupied and `wallet` keeps every sender alive.
+    let pending_cmd = tokio::spawn({
+        let wallet = wallet.clone();
+        async move { wallet.tidy_wallet(|_| Box::pin(async { Ok(()) })).await }
+    });
+    soon(async {
+        while !wallet.call_waits() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    })
+    .await?;
+
+    let turns_before = wallet.senders.turns_asked.load(Ordering::SeqCst);
+    let pending_turn = tokio::spawn({
+        let senders = wallet.senders.clone();
+        async move { senders.turn(|_| Box::pin(async { Ok(()) })).await }
+    });
+    soon(async {
+        while wallet.senders.turns_asked.load(Ordering::SeqCst) == turns_before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        Ok::<(), Box<dyn Error>>(())
+    })
+    .await?;
+
+    let tried = wallet.senders.tried(["msg-panic".to_owned()].into());
+    let pending_wait = tokio::spawn({
+        let senders = wallet.senders.clone();
+        async move { senders.wait_for(tried).await }
+    });
+
+    release.notify_one();
+
+    // Actual panic propagation from production `work()`.
+    let join_err = tokio::time::timeout(Duration::from_secs(2), worker)
+        .await?
+        .expect_err("worker task must propagate the panic");
+    assert!(join_err.is_panic(), "expected panic, got {join_err:?}");
+
+    // Every queued waiter unblocks promptly with `Closed` even while `wallet` is still alive,
+    // and `flights.close` ran before the panic resumed.
+    let panicking_res = tokio::time::timeout(Duration::from_secs(2), panicking).await??;
+    assert!(
+        matches!(panicking_res, Err(WalletError::Closed)),
+        "{panicking_res:?}"
+    );
+    let cmd_res = tokio::time::timeout(Duration::from_secs(2), pending_cmd).await??;
+    assert!(matches!(cmd_res, Err(WalletError::Closed)), "{cmd_res:?}");
+    let turn_res = tokio::time::timeout(Duration::from_secs(2), pending_turn).await??;
+    assert!(matches!(turn_res, Err(WalletError::Closed)), "{turn_res:?}");
+    let wait_res = tokio::time::timeout(Duration::from_secs(2), pending_wait).await??;
+    assert!(matches!(wait_res, Err(WalletError::Closed)), "{wait_res:?}");
+    assert!(*wallet.closing.borrow());
+    assert!(
+        !wallet.is_flight_open(),
+        "work() must call flights.close before resuming unwind"
+    );
+    let later = wallet.tidy_wallet(|_| Box::pin(async { Ok(()) })).await;
+    assert!(matches!(later, Err(WalletError::Closed)), "{later:?}");
+    Ok(())
+}
+
+#[test]
+fn test_worker_unwind_drains_queued_commands_and_turns() {
+    run(
+        Backend::Scripted,
+        worker_unwind_drains_queued_commands_and_turns,
+    );
+}
