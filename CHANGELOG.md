@@ -7,6 +7,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc21] - 2026-12-31
+
+Twenty-first published build of Paykit v0.2, for integration work. It is not the launch build.
+
 ### Payments
 
 - After the user settled an open payment by hand and the change was sent later, `paymentOutcomes`
