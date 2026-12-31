@@ -7,7 +7,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
-## [0.2.0-rc20] - 2026-12-30
+## [0.2.0-rc20] - 2026-12-31
 
 Twentieth published build of Paykit v0.2, for integration work. It is not the launch build.
 
