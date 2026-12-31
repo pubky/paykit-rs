@@ -1600,7 +1600,9 @@ public func FfiConverterTypeMethodTransfer_lower(_ value: MethodTransfer) -> Uns
  *
  * A call queues its messages, and each contact's go on their own, so a contact that can't be
  * reached holds up neither the call nor a message to another ([`NativeWallet::flush`]). A
- * preview or a payment asks the payee's servers while the worker is free for other calls.
+ * message the host waits for ([`NativeWallet::message_delivery_after_try`]) goes on between two
+ * calls that can wait, such as those that save contacts. A preview or a payment asks the
+ * payee's servers while the worker is free for other calls.
  */
 public protocol NativeWalletProtocol: AnyObject, Sendable {
     
@@ -2085,11 +2087,11 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * Each entry gets its own answer, in the order given. One that can't be added, also one that
      * names no identity (`InvalidInput`), keeps no other from being added. One named twice is
      * added once. Call again for the contacts whose change the user still wants. What refuses the
-     * whole call, as `scope_missing` does, fails it. When the wallet can't go on after some are
-     * done, as when it is closed, each of the others has that error. An addition the Dispatch
-     * didn't answer is an error too: it may have been applied, and otherwise goes again by itself.
-     * One that may have reached the Dispatch is dropped about 30 days after its first send
-     * (`KeptBatchDropped`).
+     * whole call, as `scope_missing` does, fails it. When the wallet can't go on after some have
+     * their answer, as when it is closed during the call, each of the others has that error. An
+     * addition the Dispatch didn't answer is an error too: it may have been applied, and otherwise
+     * goes again by itself. One that may have reached the Dispatch is dropped about 30 days after
+     * its first send (`KeptBatchDropped`).
      *
      * The requests sent together are one turn: another call, such as a payment or a `receive`,
      * waits behind at most one turn each time it queues for the wallet. The first turn may send
@@ -2437,8 +2439,9 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * counterparty follow each other as two single calls do. Calling again is safe only with the
      * last wanted choice of each counterparty: an earlier one would replace it. A choice signed
      * already isn't signed again. What refuses the whole call, such as `app_removed`, fails it.
-     * When the wallet can't go on, as when it is closed, each list decided before keeps its
-     * answer, and each of the others has that error. With none decided the whole call fails.
+     * When the wallet can't go on, as when it is closed, each list decided before, also one with
+     * invalid input, keeps its answer, and each of the others has that error. With none decided,
+     * or closed before the first lists were begun, the whole call fails.
      *
      * Eight lists are a turn of their own, so every other call, such as a payment or a `receive`,
      * waits for the ones under way and goes before the rest. A cancelled Kotlin coroutine leaves
@@ -3346,7 +3349,9 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
  *
  * A call queues its messages, and each contact's go on their own, so a contact that can't be
  * reached holds up neither the call nor a message to another ([`NativeWallet::flush`]). A
- * preview or a payment asks the payee's servers while the worker is free for other calls.
+ * message the host waits for ([`NativeWallet::message_delivery_after_try`]) goes on between two
+ * calls that can wait, such as those that save contacts. A preview or a payment asks the
+ * payee's servers while the worker is free for other calls.
  */
 open class NativeWallet: NativeWalletProtocol, @unchecked Sendable {
     fileprivate let pointer: UnsafeMutableRawPointer!
@@ -4527,11 +4532,11 @@ open func keepPeer(peer: Data)async throws   {
      * Each entry gets its own answer, in the order given. One that can't be added, also one that
      * names no identity (`InvalidInput`), keeps no other from being added. One named twice is
      * added once. Call again for the contacts whose change the user still wants. What refuses the
-     * whole call, as `scope_missing` does, fails it. When the wallet can't go on after some are
-     * done, as when it is closed, each of the others has that error. An addition the Dispatch
-     * didn't answer is an error too: it may have been applied, and otherwise goes again by itself.
-     * One that may have reached the Dispatch is dropped about 30 days after its first send
-     * (`KeptBatchDropped`).
+     * whole call, as `scope_missing` does, fails it. When the wallet can't go on after some have
+     * their answer, as when it is closed during the call, each of the others has that error. An
+     * addition the Dispatch didn't answer is an error too: it may have been applied, and otherwise
+     * goes again by itself. One that may have reached the Dispatch is dropped about 30 days after
+     * its first send (`KeptBatchDropped`).
      *
      * The requests sent together are one turn: another call, such as a payment or a `receive`,
      * waits behind at most one turn each time it queues for the wallet. The first turn may send
@@ -5269,8 +5274,9 @@ open func publishListTo(recipient: Data, endpoints: [PrivateListEndpoint])async 
      * counterparty follow each other as two single calls do. Calling again is safe only with the
      * last wanted choice of each counterparty: an earlier one would replace it. A choice signed
      * already isn't signed again. What refuses the whole call, such as `app_removed`, fails it.
-     * When the wallet can't go on, as when it is closed, each list decided before keeps its
-     * answer, and each of the others has that error. With none decided the whole call fails.
+     * When the wallet can't go on, as when it is closed, each list decided before, also one with
+     * invalid input, keeps its answer, and each of the others has that error. With none decided,
+     * or closed before the first lists were begun, the whole call fails.
      *
      * Eight lists are a turn of their own, so every other call, such as a payment or a `receive`,
      * waits for the ones under way and goes before the rest. A cancelled Kotlin coroutine leaves
@@ -43799,7 +43805,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_keep_peer() != 3793) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_keep_peers() != 55553) {
+    if (uniffi_paykit_checksum_method_nativewallet_keep_peers() != 52535) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_kept_peer() != 44280) {
@@ -43877,7 +43883,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_publish_list_to() != 29367) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_queue_lists() != 54154) {
+    if (uniffi_paykit_checksum_method_nativewallet_queue_lists() != 16607) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_receipts() != 47432) {
