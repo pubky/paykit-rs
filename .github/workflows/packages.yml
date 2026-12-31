@@ -155,7 +155,7 @@ jobs:
         run: |
           set -eu
           android="$PWD/paykit-ffi/bindings/android"
-          gradle -p "$android" --no-daemon :lib:generatePomFileForMavenPublication
+          gradle -p "$android" --no-daemon :lib:generatePomFileForMavenPublication :lib:generateMetadataFileForMavenPublication
           version=$(sed -n 's/^version=//p' "$android/gradle.properties")
           : "${version:?Missing Android package version}"
           consumer="$RUNNER_TEMP/kotlin-consumer"
@@ -163,6 +163,7 @@ jobs:
           mkdir -p "$(dirname "$artifact")" "$consumer/src/main"
           cp "$android/lib/build/outputs/aar/lib-release.aar" "$artifact.aar"
           cp "$android/lib/build/publications/maven/pom-default.xml" "$artifact.pom"
+          cp paykit-ffi/dist/android/native-debug-symbols.zip "$artifact-native-debug-symbols.zip"
           cp -R "$android/lib/src/test" "$consumer/src/"
           cp "$android/lib/src/main/AndroidManifest.xml" "$consumer/src/main/"
           cp paykit-ffi/tests/android/settings.gradle.kts "$android/gradle.properties" "$consumer/"
@@ -189,8 +190,25 @@ jobs:
               compileSdk = 36
               defaultConfig { minSdk = 28 }
           }
-          dependencies { testImplementation("com.synonym:paykit-android:" + providers.gradleProperty("version").get()) }
+          val nativeDebugSymbols = configurations.create("nativeDebugSymbols") {
+              isCanBeConsumed = false
+              isCanBeResolved = true
+          }
+          val paykitVersion = providers.gradleProperty("version").get()
+          dependencies {
+              testImplementation("com.synonym:paykit-android:$paykitVersion")
+              nativeDebugSymbols("com.synonym:paykit-android:$paykitVersion:native-debug-symbols@zip")
+          }
+          tasks.register<Sync>("syncNativeDebugSymbolArtifacts") {
+              from(nativeDebugSymbols)
+              into(layout.buildDirectory.dir("native-debug-symbol-artifacts"))
+          }
           GRADLE
-          gradle --no-daemon compileDebugUnitTestKotlin
+          gradle --no-daemon compileDebugUnitTestKotlin syncNativeDebugSymbolArtifacts
           compiled=$(find build -name WalletBindingsCompileKt.class -print -quit)
           test -s "$compiled" || { echo "Missing compiled Kotlin consumer" >&2; exit 1; }
+          resolved_symbols="build/native-debug-symbol-artifacts/paykit-android-$version-native-debug-symbols.zip"
+          test -s "$resolved_symbols" || { echo "Missing resolved native debug symbols archive" >&2; exit 1; }
+          cmp -s "$resolved_symbols" "$artifact-native-debug-symbols.zip" || {
+              echo "Resolved native debug symbols archive differs from built archive" >&2; exit 1;
+          }

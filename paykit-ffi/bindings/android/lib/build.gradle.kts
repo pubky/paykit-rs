@@ -36,6 +36,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 }
 
+val nativeDebugSymbols = rootProject.file("../../dist/android/native-debug-symbols.zip")
+
 // Only libraries and bindings that paykit-ffi/build_android.sh put in place are packaged: the
 // bindings must carry the line prepare-bindings.py writes first.
 val checkBindings = tasks.register("checkBindings") {
@@ -45,6 +47,9 @@ val checkBindings = tasks.register("checkBindings") {
         val kotlin = "generated/kotlin/com/synonym/paykit/paykit.kt"
         for (path in libraries + kotlin) {
             check(main.file(path).asFile.length() > 0) { "Missing $path. Run paykit-ffi/build_android.sh." }
+        }
+        check(nativeDebugSymbols.length() > 0) {
+            "Missing paykit-ffi/dist/android/native-debug-symbols.zip. Run paykit-ffi/build_android.sh."
         }
         val first = main.file(kotlin).asFile.useLines { it.firstOrNull() }
         check(first == "// Prepared by paykit-ffi/prepare-bindings.py") {
@@ -67,6 +72,10 @@ afterEvaluate {
     publishing.publications.create<MavenPublication>("maven") {
         artifactId = "paykit-android"
         from(components["release"])
+        artifact(nativeDebugSymbols) {
+            classifier = "native-debug-symbols"
+            extension = "zip"
+        }
     }
 }
 
