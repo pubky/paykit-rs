@@ -378,7 +378,7 @@ An origin other than `https://localhost`, with or without a port, is `InvalidInp
 
 What such a host reaches:
 
-- **Its one local Dispatch.** Requests to any other Dispatch are refused before anything is sent, so every contact has to be on the same local Dispatch. Requests to a push relay are refused too.
+- **Its one local Dispatch.** Requests to any other Dispatch are refused before anything is sent, so every contact has to be on the same local Dispatch. Requests to a push relay on any other origin are refused too.
 - **Public HTTPS only, as always,** for the relays of sign-in links and the providers of swap quotes. They can't be on your machine.
 - **The Homeserver the host gives it.** `WalletHomeserver` is the host's own, so the host chooses where that runs.
 

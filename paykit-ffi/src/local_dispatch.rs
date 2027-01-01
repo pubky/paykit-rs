@@ -102,9 +102,9 @@ impl WalletHost {
     /// 443, and have to leave out an origin with another one.
     ///
     /// Requests to any other Dispatch are refused before anything is sent: a contact has to be
-    /// on the same local Dispatch. So are requests to a push relay. The relays of sign-in links
-    /// and the providers of swap quotes don't go through it, and still need public HTTPS. The
-    /// Homeserver is the host's own, as always.
+    /// on the same local Dispatch. So are requests to a push relay on any other origin. The
+    /// relays of sign-in links and the providers of swap quotes don't go through it, and still
+    /// need public HTTPS. The Homeserver is the host's own, as always.
     ///
     /// The listener has to be on the loopback address of the device the app runs on. An iOS
     /// simulator shares that of its Mac. An Android emulator or a device on USB reaches it after
