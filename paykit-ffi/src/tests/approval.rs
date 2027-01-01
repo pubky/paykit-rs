@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-const RELAY: &str = "https://relay.example/inbox";
+pub(super) const RELAY: &str = "https://relay.example/inbox";
 const ORIGIN: &str = "https://dispatch.example";
 /// Long enough for the relay's answers, and far from any test's end.
 const WAIT: Duration = Duration::from_secs(20);
@@ -75,7 +75,7 @@ fn grant(auth: &AuthRequest, relay: &str) -> String {
     url.into()
 }
 
-async fn sign_in(relay: &str) -> TestResult<(String, Vec<u8>)> {
+pub(super) async fn sign_in(relay: &str) -> TestResult<(String, Vec<u8>)> {
     let root = tempfile::tempdir()?;
     let wallet = WalletEnrollment::new(Arc::new(DeviceStore::open(root.path())));
     let (auth, request) = asked(&wallet, [7; 16]).await?;

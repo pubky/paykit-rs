@@ -39,6 +39,8 @@ mod flights;
 mod history;
 mod link_approval;
 mod lists;
+#[cfg(feature = "local-dispatch")]
+mod local_dispatch;
 mod method;
 mod notices;
 mod opaque;

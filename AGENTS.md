@@ -54,7 +54,7 @@
 - Cite the rule a piece of code enforces by its section, naming the spec: `(Paykit spec 3.1)`, `(Paykit wire 4.5)`, `(Dispatch spec 3.5)` or `(Dispatch wire 7.4)`.
 
 ## Backends
-- Paykit v0.2 has two backends and no others: the **Pubky Homeserver** and the **Pubky Dispatch**. Do not add generic transport traits, feature-gated transport adapters or alternate-backend seams.
+- Paykit v0.2 has two backends and no others: the **Pubky Homeserver** and the **Pubky Dispatch**. Do not add generic transport traits, feature-gated transport adapters or alternate-backend seams. The one exception is the `local-dispatch` feature, for local development: it may send to one Dispatch on the developer's own machine, and no published build enables it.
 - **The Pubky Dispatch** is reached only through `pubky-dispatch-client`: its request signing, response checks, operation batches, feed, `StateStore` and admission. Paykit adds no HTTP client of its own for the Dispatch.
 - **The Homeserver** holds long-term public data. Homeserver calls take concrete Pubky SDK handles (`pubky::PubkySession` for authenticated writes, `pubky::PublicStorage` for unauthenticated reads), and a missing file reads as `None`. Payers read public Payment Endpoints from app records on the Homeserver (Paykit spec 4).
 - Session creation, capability scope and key storage remain the caller's responsibility; document that on each API that takes a session or a key. Transport timeouts are configured by the caller on the HTTP or Pubky client. The protocol's own deadlines, such as claim deadlines and `server_time_in` conditions, come from the specs and use service time.

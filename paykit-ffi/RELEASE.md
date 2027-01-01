@@ -20,11 +20,35 @@ run of Gradle Package publishes; a manual run of npm Package is a dry run.
   no other secret is needed.
 - Confirm the package name `com.synonym:paykit-android` and the Swift package's
   release URL in `paykit-ffi/swift/Package.release.swift`.
-- Let the npm Package workflow publish `@synonymdev/react-native-paykit`: add
-  it on npmjs.com as the package's trusted publisher (GitHub Actions,
-  repository `pubky/paykit-rs`, workflow `npm-publish.yml`, with `npm publish`
-  allowed), or save a granular access token for the `@synonymdev` scope as the
-  `NPM_TOKEN` repository secret.
+- Let the npm Package workflow publish `@synonymdev/react-native-paykit`. It
+  uses npm trusted publishing and no npm token. npm can only add a trusted
+  publisher to a package that already exists, so a maintainer with publish
+  rights on the `@synonymdev` scope publishes the first version by hand:
+  1. Download the `react-native-package` artifact of the npm Package run for the
+     latest release, and unzip the download to get the package's `.tgz`. Don't
+     unpack the `.tgz`: npm publishes it as it is. The run builds and checks it
+     before the publish job starts, so it is there even if only that job failed.
+  2. Log in with `npm login`, then run
+     `npm publish <file>.tgz --ignore-scripts --access public --tag next`. A version
+     published by hand has no provenance. npm also gives the first version of a
+     package the `latest` tag, so until the first final release `latest` names
+     this candidate and users should install `@next`.
+  3. A repository administrator creates the `npm` environment in the repository
+     settings and limits its deployments to `v*` tags, with required reviewers if
+     wanted. npm doesn't check the branch or tag, so without that limit anyone who
+     can push a branch can publish. GitHub creates the environment without rules
+     if a run used it first, so check that the `v*` rule is there before adding
+     the trusted publisher.
+  4. In the package's settings on npmjs.com, add the trusted publisher: GitHub
+     Actions, organization `pubky`, repository `paykit-rs`, workflow filename
+     `npm-publish.yml`, environment `npm`. Allow direct `npm publish`; by default
+     npm allows only staged publishing.
+  5. Publish the next release within 2 days: npm expires a new trusted publisher
+     unless a publish through it succeeds in that time. If it expired, delete it
+     and add it again. The release needs a new version, because npm refuses a
+     version that is already published.
+  6. Once that release is on npm, set the package's publishing access to require
+     two-factor authentication and disallow tokens.
 - The `Package.swift` at the repository root is written by a release build, with
   that release's tag and archive checksum, and the release commit carries it with
   the generated Swift sources. It names the last release that was built. Swift
@@ -105,6 +129,9 @@ with stripped native libraries; matching unstripped DWARF debug symbols are
 written to `paykit-ffi/dist/android/native-debug-symbols.zip`.
 For local debugging, run `paykit-ffi/build_ios.sh` or `paykit-ffi/build_android.sh`.
 
+Both scripts refuse a library or generated source built with the `local-dispatch`
+feature, which is for local development only and is never published.
+
 The consumer ProGuard rules in `bindings/android/lib/consumer-rules.pro` are not
 exercised by any check here: the packages workflow compiles its consumer without
 minification. An app that minifies should run its own build against the AAR.
@@ -122,8 +149,8 @@ minification. An app that minifies should run its own build against the AAR.
 | JDK 17 | `.github/workflows/packages.yml`, `.github/workflows/gradle-publish.yml`, `.github/workflows/ci.yml` |
 | iOS 15 | `build_ios.sh` (`IPHONEOS_DEPLOYMENT_TARGET`), `swift/Package.release.swift`, `swift/Package.swift`, `tests/Package.swift`, `.github/workflows/packages.yml`, `README.md` |
 | Swift tools 5.9 | `swift/Package.release.swift`, `swift/Package.swift`, `.github/workflows/packages.yml` |
-| React Native minSdk 28 | `paykit-react-native/ubrn.config.yaml` and `ubrn.test-wallet.config.yaml` (`apiLevel`), `paykit-react-native/android/gradle.properties`, `paykit-react-native/example/android/build.gradle` |
-| React Native iOS 15 | `paykit-react-native/package.json` (`build:ios:xcframework`, `build:ios:test-wallet`) |
+| React Native minSdk 28 | `paykit-react-native/ubrn.config.yaml`, `ubrn.test-wallet.config.yaml` and `ubrn.local-dispatch.config.yaml` (`apiLevel`), `paykit-react-native/android/gradle.properties`, `paykit-react-native/example/android/build.gradle` |
+| React Native iOS 15 | `paykit-react-native/package.json` (`build:ios:xcframework`, `build:ios:test-wallet`, `build:ios:local-dispatch`) |
 | React Native NDK r28c | `paykit-react-native/android/gradle.properties`, `paykit-react-native/example/android/build.gradle`, `.github/actions/rn-android-setup/action.yml` |
 | cargo-ndk 3.5.4, for ubrn | `.github/actions/rn-android-setup/action.yml`, `paykit-react-native/README.md` |
 
@@ -170,10 +197,16 @@ minification. An app that minifies should run its own build against the AAR.
    `paykit-react-native/package.json` agree, builds the XCFramework and the
    Android libraries and bindings with the production `ubrn.config.yaml`, runs
    `npm run pack:check` and publishes `@synonymdev/react-native-paykit` with
-   provenance. An alpha or candidate goes to the `next` dist-tag, so `latest`
-   stays on the last final release. A manual run with the version or tag
-   builds the same way but only runs `npm publish --dry-run`. If a release run
-   fails, re-run its failed jobs.
+   npm trusted publishing and provenance. An alpha or candidate goes to the
+   `next` dist-tag; `latest` moves only with a final release. A manual run
+   with the version or tag builds the same way but only runs
+   `npm publish --dry-run`. Start it from the release tag: its publish job also
+   runs in the `npm` environment, which refuses a run from a branch. The run uses
+   the workflow file in that tag, so a change to the publish job can't be dry-run
+   before it is in a release tag. If a release run fails, re-run its failed jobs.
+   An `ENEEDAUTH` failure in the publish job means npm did not accept the run as
+   the package's trusted publisher: it is missing, expired or doesn't match (see
+   [Before the first release](#before-the-first-release)).
 
 Never reuse a published tag or replace its artifacts. A correction needs
 a new version, a new signed tag and the matching archive and checksum.
