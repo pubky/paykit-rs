@@ -96,6 +96,8 @@ impl Paykit {
             payment_reference: None,
             user_started: entry.user_started,
             allowance_record_key: None,
+            // The attempt was made by this call, and a resume never comes through here.
+            first_handoff: true,
         };
         let told = match self.rail.pay(payment).await {
             Ok(outcome) => {

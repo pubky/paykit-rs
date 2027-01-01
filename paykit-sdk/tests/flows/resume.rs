@@ -1380,6 +1380,69 @@ async fn test_resume_handoff_still_running_asks_no_history_and_writes_nothing() 
     assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
+/// The rail is told that the call of a new attempt is its first handoff, and that a resume's
+/// repeat of it isn't (Paykit spec 7.2, No second execution).
+#[tokio::test]
+async fn test_resume_repeat_is_no_first_handoff() {
+    let w = World::new();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
+    let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
+    assert_eq!(w.rail.pay_call_first_handoffs(&attempt_id), [true]);
+    // The method keeps no history and is idempotent: the resume hands the attempt off again.
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_idempotent(true),
+    );
+    wallet.resume_payments().await.unwrap();
+    assert_eq!(w.rail.pay_call_first_handoffs(&attempt_id), [true, false]);
+}
+
+/// An attempt that waits has no payment started, so its funding is the first handoff, also
+/// after a resume (Paykit spec 7.2, Waiting before the handoff).
+#[tokio::test]
+async fn test_resume_then_funding_of_a_waiting_attempt_is_its_first_handoff() {
+    let w = World::new();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
+    let waiting = wallet
+        .pay_request_staged(&request, PayOptions::default(), |_staged| async {
+            paykit_sdk::CommitOutcome::Pending
+        })
+        .await
+        .outcome
+        .unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = waiting else {
+        panic!("the attempt doesn't wait: {waiting:?}");
+    };
+    wallet.resume_payments().await.unwrap();
+    assert!(w.rail.pay_call_first_handoffs(&attempt_id).is_empty());
+    let funded = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+    assert!(matches!(funded, PayOutcome::Paid { .. }), "{funded:?}");
+    assert_eq!(w.rail.pay_call_first_handoffs(&attempt_id), [true]);
+}
+
+/// An offline payment makes its attempt and hands it off once (Paykit spec 8.4): that call is
+/// the first handoff, and a resume that records the payment makes no other.
+#[tokio::test]
+async fn test_resume_offline_payment_was_the_first_handoff() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _shop = crate::offline_public::shop_with_endpoint(&w).await;
+    wallet.receive(None).await.unwrap();
+    w.router.remove(w.alice.origin());
+    let paid = wallet
+        .pay_without_request(crate::offline_public::payment(&w))
+        .await
+        .outcome
+        .unwrap();
+    assert_eq!(w.rail.pay_call_first_handoffs(&paid.attempt_id()), [true]);
+    w.router.add_dispatch(w.alice.origin(), w.alice.dispatch());
+    wallet.resume_payments().await.unwrap();
+    assert_eq!(w.rail.pay_call_first_handoffs(&paid.attempt_id()), [true]);
+}
+
 /// A doubt kept with no entry, after a restore from a backup that predates the attempt, whose
 /// payment the method then shows made: the same reconcile keeps the sighting, rebuilds the
 /// entry, learns the proof and settles the claim, and retiring the doubt keeps all of that, so

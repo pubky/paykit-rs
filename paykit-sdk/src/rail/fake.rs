@@ -100,6 +100,7 @@ struct Inner {
     call_amounts: BTreeMap<AttemptId, Vec<PaymentAmount>>,
     call_contexts: Vec<(bool, Option<[u8; 32]>)>,
     call_identities: Vec<([u8; 32], [u8; 32])>,
+    call_first_handoffs: BTreeMap<AttemptId, Vec<bool>>,
     declaration: Option<RailDeclaration>,
     /// See [`FakeRail::declare_once`].
     declared_once: Option<RailDeclaration>,
@@ -613,6 +614,7 @@ impl FakeRail {
             payment_reference: None,
             user_started: true,
             allowance_record_key: None,
+            first_handoff: true,
         })
         .await
     }
@@ -636,6 +638,16 @@ impl FakeRail {
     /// included.
     pub fn pay_call_identities(&self) -> Vec<([u8; 32], [u8; 32])> {
         self.lock().call_identities.clone()
+    }
+
+    /// Whether each call of [`Rail::pay`] under `key` was named the attempt's first handoff
+    /// ([`RailPayment::first_handoff`]), in call order.
+    pub fn pay_call_first_handoffs(&self, key: &AttemptId) -> Vec<bool> {
+        self.lock()
+            .call_first_handoffs
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// The amount each call of [`Rail::pay`] under `key` was asked to transfer, repeats
@@ -941,6 +953,11 @@ impl Rail for FakeRail {
                 .call_contexts
                 .push((payment.user_started, payment.allowance_record_key));
             inner.call_identities.push((payment.payer, payment.payee));
+            inner
+                .call_first_handoffs
+                .entry(key)
+                .or_default()
+                .push(payment.first_handoff);
             let calls = inner.calls.entry(key).or_insert(0);
             *calls = calls.saturating_add(1);
             inner
@@ -1285,6 +1302,7 @@ mod tests {
             payment_reference: None,
             user_started: true,
             allowance_record_key: None,
+            first_handoff: true,
         }
     }
 

@@ -268,6 +268,7 @@ mod tests {
                     payment_reference: Some(SECRET.into()),
                     user_started: true,
                     allowance_record_key: None,
+                    first_handoff: true,
                 }
             ),
             format!(

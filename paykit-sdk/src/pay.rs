@@ -9191,6 +9191,7 @@ impl Paykit {
             payment_reference: entry.payment_reference.clone(),
             user_started: entry.user_started,
             allowance_record_key,
+            first_handoff: matches!(kind, Handoff::First { .. }),
         };
         // The one retry this call may still make, with the claim view its pay gate judges;
         // none for a staged attempt whose commit stage has run, which a hold leaves staged.
@@ -15864,6 +15865,65 @@ mod method_answer_table {
             journaled_at_ms,
             now_ms,
         ))
+    }
+
+    /// What a rail over a host's payment method must answer
+    /// ([`crate::rail::handoff_cases`]), judged: the SDK repeats a handoff exactly where the
+    /// cases have `pay` called again, and never takes a payment whose call still runs, or
+    /// answered `Paid`, for one not made (Paykit spec 7.2, No second execution).
+    #[test]
+    fn test_method_answer_table_agrees_with_the_handoff_cases_of_a_rail() {
+        use crate::rail::handoff_cases::{
+            handoff_cases, AskedFor, HistoryAnswer, Listed, PayAgain, PayAnswer, PayCall,
+        };
+        let declaration = declared(true, true);
+        let mut repeated = 0;
+        for case in handoff_cases() {
+            // An outcome given in time is journaled, and the running call's own `Pending` is
+            // the row of `combined` for a history not asked.
+            if case.asked_for == AskedFor::AnotherApp
+                || matches!(case.call, PayCall::AnsweredInTime(_))
+                || case.history == HistoryAnswer::NotAsked
+            {
+                continue;
+            }
+            let own = match case.own_answer {
+                None => "none",
+                Some(PayAnswer::Paid) => "Paid",
+                // A refusal that doesn't stand alone counts as `Failed`.
+                Some(PayAnswer::Failed | PayAnswer::Refused) => "Failed",
+                Some(other) => panic!("{other:?} is no own answer once the call is over"),
+            };
+            let history = match (own, case.history, case.listed) {
+                ("Paid", ..) => None,
+                (_, HistoryAnswer::DoesNotCount, _) => Some("unreadable"),
+                (_, _, Listed::Nothing) => Some("none"),
+                (_, _, Listed::Failed) => Some("Failed"),
+                (_, _, Listed::Pending) => Some("Pending"),
+                (_, _, Listed::Paid) => Some("Paid"),
+            };
+            let verdict = |time| {
+                let judged = judged_of(own, history, &declaration, false, false, time);
+                judged.map(|judged| named(&judged.verdict))
+            };
+            // Past the history's retention, where its silence proves nothing.
+            let repeats = verdict(Time::Past) == Some("NoWord");
+            let called = case.again == PayAgain::Called && case.history == HistoryAnswer::Counts;
+            assert_eq!(repeats, called, "{case:?}");
+            repeated += usize::from(repeats);
+            let may_be_paid = match case.call {
+                // A history that shows the attempt failed is authoritative.
+                PayCall::PastFlight => case.listed != Listed::Failed,
+                PayCall::AnsweredLate(answer) | PayCall::AnsweredDuringRead(answer) => {
+                    answer == PayAnswer::Paid
+                }
+                PayCall::InFlight | PayCall::AnsweredInTime(_) => unreachable!(),
+            };
+            if may_be_paid {
+                assert_ne!(verdict(Time::Within), Some("NotMade"), "{case:?}");
+            }
+        }
+        assert!(repeated > 0);
     }
 
     /// The history's retention the table declares.
