@@ -10,7 +10,7 @@ use paykit_sdk::{
     PaymentEndpointIdentifier, PaymentEndpointPayload, RailDeclaration, RailError, RailOutcome,
     RailPaid, RailPayment, Timer,
 };
-use pubky_dispatch_client::clock::TestClock;
+use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::testing::START_MS;
 use pubky_dispatch_client::transport::BoxFuture;
 use serde_json::{Map, Value};
@@ -47,6 +47,10 @@ impl Timer for TestRuntime {
 }
 
 impl Runtime for TestRuntime {
+    fn monotonic_ms(&self) -> u64 {
+        self.0.now_ms()
+    }
+
     fn spawn(&self, task: BoxFuture<'static, ()>) {
         tokio::spawn(task);
     }

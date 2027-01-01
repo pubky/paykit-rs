@@ -10,10 +10,11 @@
 //! - [`enrollment`]: an app's request, its approval and its join, kept in the host's store;
 //! - [`driver`]: the one owner of a wallet, which runs the page's calls in their order;
 //! - [`peer_work`]: the wallet's requests to other people's servers, in tasks beside its calls;
+//! - [`feed`]: the loop that waits on the feed beside the calls, and hands the host what it reads;
 //! - [`method`]: the host's payment method as the SDK's `Rail`, which never lets a payment that
 //!   may still be made be made again;
 //! - [`store`]: waiting for a store that another tab or worker still holds;
-//! - [`runtime`]: the worker's timer and tasks, and how long a call to the host may take.
+//! - [`runtime`]: the worker's timer, clock and tasks, and how long a call to the host may take.
 //!
 //! `host`, on `wasm32-unknown-unknown` only, joins them to what the host gives in JavaScript: its
 //! Homeserver reader, its payment method and its choice of wrapping key.
@@ -34,6 +35,7 @@
 pub mod driver;
 pub mod enrollment;
 pub mod error;
+pub mod feed;
 mod flights;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod host;

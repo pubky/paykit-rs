@@ -185,7 +185,7 @@ impl World {
 
     /// A read of the feed that ends only as a call waits.
     fn read(&self) -> JoinHandle<Result<(), WalletError>> {
-        let read = self.driver.read_feed(|wallet, waiting| {
+        let read = self.driver.shared.read_feed(|wallet, waiting| {
             Box::pin(async move {
                 while !waiting.any() {
                     tokio::task::yield_now().await;
@@ -419,7 +419,7 @@ async fn test_driver_refuses_calls_from_inside_a_callback() {
             |_| Box::pin(async { Ok(()) }),
             |_, _, _| Box::pin(async { None }),
         );
-        let read = driver.read_feed(|_, _| Box::pin(async { Ok(()) }));
+        let read = driver.shared.read_feed(|_, _| Box::pin(async { Ok(()) }));
         let close = driver.close();
         let told = Arc::clone(&told);
         tokio::spawn(async move {
@@ -480,7 +480,7 @@ async fn test_driver_call_made_while_pay_runs_runs_at_once() {
         w.resumes_to(Some(entry));
         let paying = w.pay().await;
         // A read of the feed that waits counts too.
-        let read = w.driver.read_feed(|_, _| Box::pin(async { Ok(()) }));
+        let read = w.driver.shared.read_feed(|_, _| Box::pin(async { Ok(()) }));
         read.await.unwrap();
         w.note("call").await.unwrap().unwrap();
         assert!(!paying.is_finished());

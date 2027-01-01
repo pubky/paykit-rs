@@ -2,6 +2,7 @@
 //! promises, timers and a secure random generator, but no durable store: opening one is for a
 //! browser.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use paykit_browser::store::WrappingKey;
@@ -18,6 +19,7 @@ use wasm_bindgen_test::wasm_bindgen_test;
 use super::homeserver::MAX_FILE_BYTES;
 use super::*;
 use crate::driver::Driver;
+use crate::feed::FeedEnd;
 use crate::input::{self, pubky_id_text};
 use crate::method::HostRail;
 use crate::test_world::{received, World, BOLT11, PAYLOAD};
@@ -551,6 +553,37 @@ async fn test_host_worker_sends_a_message_with_no_further_call() {
         }
     }
     panic!("nothing was sent");
+}
+
+#[wasm_bindgen_test]
+async fn test_host_monotonic_clock_goes_on_while_the_wall_clock_is_set_back() {
+    let mut last = WorkerRuntime.monotonic_ms();
+    js("globalThis.wallClock = Date.now");
+    js("Date.now = () => 0");
+    let begun = last;
+    for _ in 0..5 {
+        WorkerRuntime.sleep(2).await;
+        let now = WorkerRuntime.monotonic_ms();
+        assert!(now > last, "{now} after {last}");
+        last = now;
+    }
+    js("Date.now = globalThis.wallClock");
+    // Each sleep is two milliseconds, and a reading drops less than one.
+    assert!(last - begun >= 9, "{begun} to {last}");
+}
+
+#[wasm_bindgen_test]
+async fn test_host_worker_follows_the_feed_until_it_is_stopped() {
+    let (_world, driver) = payer("{}").await;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let read = Arc::clone(&reads);
+    // The Dispatch ends every wait at once, so the loop is in a pause by then.
+    let followed = driver.follow_feed(WorkerRuntime.sleep(50), move |given| {
+        read.fetch_add(usize::from(given.is_ok()), Ordering::SeqCst);
+        async { true }
+    });
+    assert_eq!(followed.await.unwrap(), FeedEnd::Stopped);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
 }
 
 #[wasm_bindgen_test]

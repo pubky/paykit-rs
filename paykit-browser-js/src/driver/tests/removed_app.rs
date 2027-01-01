@@ -41,7 +41,9 @@ const NEED_APPROVAL: [Failing; 3] = [
     },
     |w, error| {
         let driver = &w.driver;
-        let read = driver.read_feed(move |_, _| Box::pin(async move { Err(error()) }));
+        let read = driver
+            .shared
+            .read_feed(move |_, _| Box::pin(async move { Err(error()) }));
         Box::pin(read)
     },
 ];

@@ -91,6 +91,27 @@ impl World {
         self.payer.dispatch()
     }
 
+    /// Have the payer's Dispatch hold a wait on the feed, as the service does, until the feed shows
+    /// something or the wait has passed by [`Self::clock`]
+    /// ([`ScriptedDispatch::release_held_reads`]). Without this it answers every wait at once.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn hold_feed_waits(&self) {
+        let dispatch = self.payer.dispatch().holding_transport();
+        self.router.add(self.payer.origin(), dispatch);
+    }
+
+    /// The payer's Dispatch can't be reached.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn lose_own_dispatch(&self) {
+        self.router.remove(self.payer.origin());
+    }
+
+    /// The wall clock of everyone here.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn clock(&self) -> &TestClock {
+        self.payer.clock()
+    }
+
     /// What the wallet runs on, to load it again.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn env(&self) -> AppEnv {

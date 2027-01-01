@@ -22,7 +22,7 @@ use pubky_dispatch_client::app::DEFAULT_CALL_BUDGET_MS;
 
 use crate::driver::{Shared, Wallet};
 use crate::error::WalletError;
-use crate::runtime::{started, Runtime};
+use crate::runtime::{is_over, started, Runtime};
 
 /// Where a message stands once its try has ended.
 type Delivered = Result<Option<MessageDelivery>, WalletError>;
@@ -60,11 +60,13 @@ struct State {
     tries: Vec<(BTreeSet<String>, oneshot::Sender<()>)>,
     /// Those who wait to be told where a message stands then.
     deliveries: Vec<(String, oneshot::Sender<Delivered>)>,
+    /// Those who wait for the wallet to close.
+    open: Vec<oneshot::Sender<()>>,
 }
 
 /// The tasks of one wallet, and whoever waits for them.
 pub(crate) struct Tasks {
-    runtime: Arc<dyn Runtime>,
+    pub(crate) runtime: Arc<dyn Runtime>,
     state: Mutex<State>,
 }
 
@@ -139,6 +141,7 @@ impl Tasks {
                 std::mem::take(&mut state.running),
                 std::mem::take(&mut state.tries),
                 std::mem::take(&mut state.deliveries),
+                std::mem::take(&mut state.open),
             )
         };
         drop(ended);
@@ -146,6 +149,17 @@ impl Tasks {
 
     pub(crate) fn closed(&self) -> bool {
         self.state().closed
+    }
+
+    /// Ends as the wallet closes, or at once if it has closed.
+    pub(crate) fn until_closed(&self) -> oneshot::Receiver<()> {
+        let (open, closed) = oneshot::channel();
+        let mut state = self.state();
+        if !state.closed {
+            state.open.retain(|open| !open.is_canceled());
+            state.open.push(open);
+        }
+        closed
     }
 
     /// Ends once each of `messages` was tried, or the wallet can't go on with it, or closes. For a
@@ -200,8 +214,7 @@ impl Tasks {
             for ended in running {
                 let _ = ended.await;
             }
-            let over = poll_fn(|cx| Poll::Ready(budget.as_mut().poll(cx).is_ready()));
-            if over.await {
+            if is_over(&mut budget).await {
                 return;
             }
             running = self.running(|kind| kind == TaskKind::LooksUp);

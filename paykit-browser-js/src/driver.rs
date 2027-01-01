@@ -9,6 +9,9 @@
 //! ([`peer_work`](crate::peer_work)). They take their turns in the wallet while no call waits, and
 //! before a read of the feed.
 //!
+//! [`Driver::follow_feed`] waits on the feed without the wallet, and reads it as it shows something
+//! ([`feed`](crate::feed)).
+//!
 //! Once the identity's signer removed the app, a call that needs its approval answers
 //! `app_removed`, and the wallet can still be read ([`Driver::read`], [`Driver::tidy`]).
 
@@ -368,6 +371,37 @@ impl<W: Wallet> Shared<W> {
             answered.await.map_err(|_| WalletError::Closed)?
         }
     }
+
+    /// As [`Driver::call`], for a read of the feed, which has to end soon once one of the calls it
+    /// is given waits.
+    pub(crate) fn read_feed<T, F>(
+        &self,
+        call: F,
+    ) -> impl Future<Output = Result<T, WalletError>> + Send
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut W, WaitingCalls) -> BoxFuture<'a, Result<T, WalletError>>
+            + Send
+            + 'static,
+    {
+        let waiting = self.waiting.clone();
+        self.queue(
+            |wallet| Box::pin(if_approved(wallet, |wallet| call(wallet, waiting))),
+            false,
+            Command::ReadFeed,
+        )
+    }
+}
+
+impl Shared<Paykit> {
+    /// [`Driver::receive`].
+    pub(crate) fn receive(
+        &self,
+    ) -> impl Future<Output = Result<ReceiveSummary, WalletError>> + Send {
+        self.read_feed(|wallet, waiting| {
+            Box::pin(async move { Ok(wallet.receive_until_called(&waiting).await?) })
+        })
+    }
 }
 
 /// Run `call`, which needs the signer's approval of the app: in an app known to be removed it
@@ -404,7 +438,7 @@ struct Retry {
 
 /// The one owner of a wallet. Dropping it closes the wallet.
 pub struct Driver<W: Wallet = Paykit> {
-    shared: Arc<Shared<W>>,
+    pub(crate) shared: Arc<Shared<W>>,
 }
 
 impl<W: Wallet> Driver<W> {
@@ -571,23 +605,6 @@ impl<W: Wallet> Driver<W> {
         }
     }
 
-    /// As [`Self::call`], for a read of the feed, which has to end soon once one of the calls it
-    /// is given waits.
-    fn read_feed<T, F>(&self, call: F) -> impl Future<Output = Result<T, WalletError>> + Send
-    where
-        T: Send + 'static,
-        F: for<'a> FnOnce(&'a mut W, WaitingCalls) -> BoxFuture<'a, Result<T, WalletError>>
-            + Send
-            + 'static,
-    {
-        let waiting = self.shared.waiting.clone();
-        self.shared.queue(
-            |wallet| Box::pin(if_approved(wallet, |wallet| call(wallet, waiting))),
-            false,
-            Command::ReadFeed,
-        )
-    }
-
     /// Close the wallet: every call that waits answers [`WalletError::Closed`], and the call under
     /// way ends first, without waiting for the payment method or for more of the feed. The
     /// wallet and its store are released when the future ends. The requests to other people's
@@ -625,9 +642,7 @@ impl Driver<Paykit> {
     ///
     /// As [`Self::call`].
     pub fn receive(&self) -> impl Future<Output = Result<ReceiveSummary, WalletError>> + Send {
-        self.read_feed(|wallet, waiting| {
-            Box::pin(async move { Ok(wallet.receive_until_called(&waiting).await?) })
-        })
+        self.shared.receive()
     }
 
     /// Have every queued message tried once ([`Paykit::flush`]), and wait until each was, every
