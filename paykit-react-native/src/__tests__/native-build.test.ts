@@ -146,7 +146,9 @@ describe('npm publish workflow', () => {
     // With a registry-url, setup-node writes a token placeholder that npm sends
     // when no trusted publisher matches, which hides the missing login.
     const publish = workflow.jobs.publish!;
-    expect(JSON.stringify(publish)).not.toMatch(/\bsecrets\b|NODE_AUTH_TOKEN/);
+    expect(JSON.stringify(publish)).not.toMatch(
+      /\bsecrets\b|NODE_AUTH_TOKEN|NPM_TOKEN|NPM_CONFIG_/
+    );
     const setupNode = publish.steps.find(({ uses }) =>
       uses?.startsWith('actions/setup-node@')
     );
@@ -155,6 +157,15 @@ describe('npm publish workflow', () => {
     // npm's trusted publisher names this environment, whose deployment rule
     // limits publishing to release tags.
     expect(publish.environment).toBe('npm');
+  });
+
+  test('test_node_version_ships_npm_with_trusted_publishing', () => {
+    // Trusted publishing needs npm 11.5.1, first shipped with Node 24.5.0. The
+    // publish job takes its Node version from .nvmrc through the package job.
+    const version = read(packageDir, '.nvmrc').trim();
+    expect(version).toMatch(/^\d+\.\d+\.\d+$/);
+    const [major, minor] = version.split('.').map(Number);
+    expect(major! > 24 || (major === 24 && minor! >= 5)).toBe(true);
   });
 
   test('test_package_job_checks_contents_before_packing', () => {
