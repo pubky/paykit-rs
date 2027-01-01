@@ -1990,6 +1990,55 @@ fn test_start_account_again_never_loses_its_answer_to_a_note() {
     run(Backend::Service, past_a_note_that_stays);
 }
 
+/// The Homeserver's copy disagreed about the wallet when the files were read, and was right again
+/// before this device signed, so the wallet stays connected. The answer doesn't name it, also
+/// where the note about replaced records can't be cleared then.
+async fn names_no_app_that_stays_listed(world: &World) -> TestResult {
+    let names = ["cleared", "kept"];
+    for (case, id) in names.into_iter().zip(identities(world, names).await?) {
+        let (mut own, wallet, saved) = joined(world, &id).await?;
+        let app: [u8; 16] = fixed(wallet.app_id().await?, "app id")?;
+        wallet.shutdown().await?;
+        own.damage()?;
+        if case == "kept" {
+            DeviceStore::keep_signer_alert(own.root.path(), "RecordsReplaced", true);
+        }
+        assert!(own.restored(&saved).await?.records_replaced, "{case}");
+
+        let [right, _] = published(world, &id).await?;
+        let right = right.ok_or("no copy")?;
+        let mut body = at_dispatch(world, &id).await?.body().clone();
+        let listed = body.apps.iter_mut().find(|listed| app == listed.app_id);
+        listed.ok_or("the wallet isn't listed")?.cert = [7; 32];
+        let another = serde_json::to_vec(IdentityDoc::sign(id.key(), body)?.signed())?;
+        publish(world, &id, IDENTITY_PATH, &another).await?;
+        assert_eq!(own.survey(Some(&saved)).await?.cut_off, [app], "{case}");
+        let (files, public) = (world.files().clone(), id.public());
+        own.through(|inner| Answers {
+            inner,
+            key: its_key(),
+            says: move |_: &Request| {
+                files.put(public, IDENTITY_PATH, right.clone());
+                None
+            },
+        });
+
+        let first = own.start(Some(&saved), ORIGIN, None).await;
+        let first = first.map_err(|error| format!("{case}: {error:?}"))?;
+        assert_eq!(first.records_replaced, case == "kept", "{case}");
+        let held = at_dispatch(world, &id).await?;
+        assert!(held.listed_cert(&app).is_some(), "{case}");
+        assert!(first.cut_off.is_empty(), "{case}: {:?}", first.cut_off);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_start_account_again_names_no_app_that_stays_listed() {
+    run(Backend::Scripted, names_no_app_that_stays_listed);
+    run(Backend::Service, names_no_app_that_stays_listed);
+}
+
 /// No copy of the wallet's certificate is left, so the start disconnects it, and the Dispatch
 /// can't be reached for that at once. The answer names the wallet all the same: the call that
 /// finishes the removal later doesn't.
