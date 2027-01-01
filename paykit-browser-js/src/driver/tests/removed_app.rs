@@ -3,8 +3,8 @@
 
 use super::payments::Payer;
 use super::*;
-use crate::test_world::{acknowledge, give_up_a_message, unacknowledged};
-use paykit_sdk::RequestStatus;
+use crate::test_world::{acknowledge, give_up_a_message, reject, unacknowledged};
+use paykit_sdk::{MessageDelivery, RequestStatus};
 use pubky_dispatch_client::app::{AppError, AppEvent, Refusal as AppRefusal};
 use pubky_dispatch_client::testing::{Seeds, TestIdentity};
 
@@ -47,7 +47,7 @@ const NEED_APPROVAL: [Failing; 3] = [
 ];
 
 /// One of each kind that needs none.
-const NEED_NONE: [Failing; 2] = [
+const NEED_NONE: [Failing; 3] = [
     |w, error| {
         let read = w
             .driver
@@ -59,6 +59,13 @@ const NEED_NONE: [Failing; 2] = [
             .driver
             .tidy(move |_| Box::pin(async move { Err(error()) }));
         Box::pin(tidy)
+    },
+    |w, error| {
+        let turn = w
+            .driver
+            .shared
+            .turn(move |_| Box::pin(async move { Err(error()) }));
+        Box::pin(turn)
     },
 ];
 
@@ -83,6 +90,13 @@ async fn test_driver_error_of_an_app_still_approved_stays_as_it_was() {
         w.note("after").await.unwrap().unwrap();
         assert_eq!(w.log(), ["confirm", "after"]);
     }
+}
+
+#[tokio::test]
+async fn test_driver_pay_refused_to_an_app_still_approved_is_no_answer_of_the_payment() {
+    let w = World::new();
+    let paid = w.driver.pay(|_| Box::pin(async { Err(gone()) }));
+    assert_eq!(code(paid.await), "gone");
 }
 
 #[tokio::test]
@@ -154,6 +168,19 @@ async fn test_driver_removed_app_acknowledges_its_events() {
     let last = last.expect("an event waits for an acknowledgement");
     acknowledge(&p.driver, last).await;
     assert_eq!(unacknowledged(&p.driver).await, []);
+}
+
+#[tokio::test]
+async fn test_driver_removed_app_tells_where_its_message_stands() {
+    let p = Payer::new().await;
+    let msg_id = reject(&p.driver, p.world.request).await.unwrap();
+    p.world.remove(p.app);
+    assert_eq!(code(invite(&p.driver).await), "app_removed");
+    let told = p.driver.message_delivery_after_try(msg_id).await.unwrap();
+    assert!(
+        matches!(told, Some(MessageDelivery::Accepted { .. })),
+        "{told:?}"
+    );
 }
 
 #[tokio::test]

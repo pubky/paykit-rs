@@ -47,6 +47,8 @@ struct Books {
     unanswered: bool,
     /// The payee's apps a payment names as failed.
     public_failures: Vec<PublicAppFailure>,
+    /// How often it was told to start the peer tasks.
+    peer_work: usize,
 }
 
 struct TestWallet(Arc<Mutex<Books>>);
@@ -127,9 +129,13 @@ impl Wallet for TestWallet {
         Box::pin(async move { PayeeTurn::Done(call(self).await) })
     }
 
-    /// It has nobody to ask. `peer_work` tests the tasks with the SDK's wallet.
+    /// It has nobody to ask, and only counts. `peer_work` tests the tasks with the SDK's wallet.
     fn start_peer_work<'a>(&'a mut self, _: &'a Peers<Self>) -> BoxFuture<'a, ()> {
-        Box::pin(async {})
+        Box::pin(async {
+            // Whoever was answered already goes on here.
+            tokio::task::yield_now().await;
+            self.0.lock().unwrap().peer_work += 1;
+        })
     }
 
     fn kept_to_send(&self) -> bool {
@@ -351,6 +357,17 @@ async fn test_driver_call_runs_on_when_its_caller_stops_waiting() {
 }
 
 #[tokio::test]
+async fn test_driver_call_is_answered_once_the_peer_work_it_left_has_started() {
+    let w = World::new();
+    w.host.runtime.settled().await;
+    for started in 2..4 {
+        let call = w.driver.call(|_| Box::pin(async { Ok(()) }));
+        call.await.unwrap();
+        assert_eq!(w.books.lock().unwrap().peer_work, started);
+    }
+}
+
+#[tokio::test]
 async fn test_driver_feed_read_ends_for_a_call_but_not_for_another_read() {
     let w = World::new();
     let reads = [w.read(), w.read()];
@@ -425,6 +442,24 @@ async fn test_driver_peer_turn_made_while_pay_runs_runs_at_once() {
 }
 
 #[tokio::test]
+async fn test_driver_pay_gives_way_to_a_peer_turn_queued_before_it() {
+    let w = World::new();
+    w.resumes_to(Some(PAID));
+    let (release, _held) = w.hold();
+    let turn = w.turn("turn");
+    let paying = w.pay().await;
+    assert_eq!(w.host.method.paid_for(), []);
+    release.send(()).unwrap();
+    // No time passes here.
+    w.host.runtime.settled().await;
+    assert_eq!(w.host.method.paid_for().len(), 1);
+    assert!(turn.is_finished() && !paying.is_finished());
+    w.host.answer(Ok(paid())).await;
+    assert_eq!(told(paying).await, made());
+    assert_eq!(w.log(), ["turn", "settle", "outcome"]);
+}
+
+#[tokio::test]
 async fn test_driver_sends_what_was_saved_until_nothing_is_left() {
     let w = World::new();
     let saves = w.driver.call(|wallet| {
@@ -460,6 +495,25 @@ async fn test_driver_drops_the_sending_of_what_was_saved_for_whatever_comes() {
     w.note("again").await.unwrap().unwrap();
     w.driver.close().await.unwrap();
     assert_eq!(w.log().last(), Some(&"dropped"));
+}
+
+#[tokio::test]
+async fn test_driver_retry_of_a_settle_drops_the_sending_of_what_was_saved() {
+    let w = World::new();
+    w.left_paying().await;
+    // The resume fails.
+    w.host.answer(Ok(paid())).await;
+    assert_eq!((w.resumes(), w.kept()), (1, 1));
+    w.resumes_to(Some(PAID));
+    w.books.lock().unwrap().kept = 1;
+    w.books.lock().unwrap().unanswered = true;
+    w.note("call").await.unwrap().unwrap();
+    w.host.runtime.pass(SETTLE_RETRY_MS).await;
+    assert_eq!((w.resumes(), w.kept()), (2, 0));
+    assert_eq!(
+        w.log(),
+        ["settle", "call", "send kept", "settle", "send kept"]
+    );
 }
 
 #[tokio::test]
@@ -554,6 +608,21 @@ async fn test_driver_call_made_while_pay_runs_runs_at_once() {
         assert_eq!(w.log(), ["call", "settle", "outcome"]);
         assert_eq!(w.host.method.paid_for().len(), 1);
     }
+}
+
+#[tokio::test]
+async fn test_driver_pay_reads_its_outcome_before_the_calls_made_after_the_answer() {
+    let w = World::new();
+    w.resumes_to(Some(PAID));
+    let paying = w.pay().await;
+    let (release, _held) = w.hold();
+    w.host.runtime.settled().await;
+    w.host.answer(Ok(paid())).await;
+    let after = w.note("after");
+    release.send(()).unwrap();
+    after.await.unwrap().unwrap();
+    assert_eq!(w.log(), ["settle", "outcome", "after"]);
+    assert_eq!(told(paying).await, made());
 }
 
 #[tokio::test]
@@ -833,6 +902,19 @@ async fn test_driver_records_a_late_answer_in_its_turn() {
 }
 
 #[tokio::test]
+async fn test_driver_late_answer_ends_a_feed_read() {
+    let w = World::new();
+    w.left_paying().await;
+    w.resumes_to(Some(PAID));
+    let read = w.read();
+    w.host.runtime.settled().await;
+    assert!(!read.is_finished());
+    w.host.answer(Ok(paid())).await;
+    assert_eq!(w.log(), ["read", "settle"]);
+    assert_eq!(w.kept(), 0);
+}
+
+#[tokio::test]
 async fn test_driver_records_late_answers_that_wait_together_in_one_settle() {
     let w = World::new();
     let attempts = [ATTEMPT, [8; 16]].map(AttemptId::from_bytes);
@@ -882,6 +964,21 @@ async fn test_driver_keeps_a_late_answer_until_the_journal_holds_it() {
     assert_eq!((w.resumes(), w.kept()), (4, 0));
     w.host.runtime.pass(SETTLE_RETRY_CAP_MS).await;
     assert_eq!(w.resumes(), 4);
+}
+
+#[tokio::test]
+async fn test_driver_retry_of_a_settle_goes_behind_the_calls_and_before_the_peer_turns() {
+    let w = World::new();
+    w.left_paying().await;
+    // The resume fails.
+    w.host.answer(Ok(paid())).await;
+    w.resumes_to(Some(PAID));
+    let (release, _held) = w.hold();
+    let _waiting = [w.turn("first"), w.turn("second"), w.note("call")];
+    w.host.runtime.pass(SETTLE_RETRY_MS).await;
+    release.send(()).unwrap();
+    w.host.runtime.settled().await;
+    assert_eq!(w.log(), ["settle", "call", "settle", "first", "second"]);
 }
 
 #[tokio::test]

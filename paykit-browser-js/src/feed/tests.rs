@@ -8,8 +8,10 @@ use crate::test_world::{
 };
 use crate::testing::{TestHost, TestRuntime};
 use futures_channel::oneshot;
-use paykit_sdk::{MessageDelivery, RequestStatus};
+use paykit_sdk::rail::FakeRail;
+use paykit_sdk::{AppEnv, MessageDelivery, PaykitConfig, RequestStatus};
 use pubky_dispatch_client::app::{AppEvent, MAX_PAUSE_MS, MIN_PAUSE_MS};
+use pubky_dispatch_client::store::{MemoryStore, StoreHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -59,6 +61,34 @@ impl Payer {
     async fn reopen(&mut self) {
         self.driver.close().await.unwrap();
         self.driver = self.host.load(self.world.env(), self.app).await;
+    }
+
+    /// Another copy of the wallet, on a store of its own. It takes over with its first read.
+    async fn copy(&self) -> Paykit {
+        let backup = self
+            .driver
+            .call(|wallet| Box::pin(async move { Ok(wallet.backup().await?) }));
+        let backup = backup.await.unwrap();
+        let env = AppEnv {
+            store: StoreHandle::inline(Arc::new(MemoryStore::new())),
+            ..self.world.env()
+        };
+        let (rail, timer) = (FakeRail::new(), self.host.runtime.clone());
+        let config = PaykitConfig::default();
+        let copy = Paykit::restore(env, config, &backup, Arc::new(rail), Arc::new(timer));
+        Box::pin(copy).await.unwrap()
+    }
+
+    /// A call that holds the wallet until the sender is used.
+    fn hold(&self) -> (oneshot::Sender<()>, BoxFuture<'_, Result<(), WalletError>>) {
+        let (release, released) = oneshot::channel();
+        let held = self.driver.call(|_| {
+            Box::pin(async {
+                let _ = released.await;
+                Ok(())
+            })
+        });
+        (release, Box::pin(held))
     }
 
     /// Start the loop, and let it run as far as it gets.
@@ -168,13 +198,7 @@ async fn test_feed_read_cut_short_by_a_call_goes_on_with_no_wait() {
     for _ in 0..2 {
         send_request(&mut p.world.shop, p.id).await;
     }
-    let (release, released) = oneshot::channel();
-    let held = p.driver.call(|_| {
-        Box::pin(async {
-            let _ = released.await;
-            Ok(())
-        })
-    });
+    let (release, held) = p.hold();
     // The first read waits for the wallet, and the call behind it.
     let follower = p.follow().await;
     let behind = p.driver.call(|_| Box::pin(async { Ok(()) }));
@@ -187,6 +211,73 @@ async fn test_feed_read_cut_short_by_a_call_goes_on_with_no_wait() {
     assert_eq!(read.len(), 2, "{read:?}");
     assert_eq!(read.concat(), [REQUEST; 2]);
     assert_eq!(p.waits(), 1);
+}
+
+#[tokio::test]
+async fn test_feed_wait_ends_no_read_of_the_host() {
+    let p = Payer::new(true).await;
+    let (release, _held) = p.hold();
+    let _follower = p.follow().await;
+    // It goes on until the loop, whose own read comes first, has asked for its wait.
+    let runtime = p.host.runtime.clone();
+    let read = p.driver.shared.read_feed(|_, waiting| {
+        Box::pin(async move {
+            runtime.settled().await;
+            Ok(waiting.any())
+        })
+    });
+    release.send(()).unwrap();
+    assert!(!read.await.unwrap(), "the read would end for the wait");
+    p.host.runtime.settled().await;
+    assert_eq!(p.waits(), 1);
+}
+
+#[tokio::test]
+async fn test_feed_wallet_that_another_copy_took_over_is_read_after_growing_pauses() {
+    let p = Payer::new(true).await;
+    let mut copy = p.copy().await;
+    received(&mut copy).await;
+    let follower = p.follow().await;
+    let first = std::mem::take(&mut *follower.reads.lock().unwrap());
+    assert!(
+        matches!(&first[..], [Ok(read)] if read.report.stopped),
+        "{first:?}"
+    );
+    // The wait asks the Dispatch nothing.
+    for pause_ms in [MIN_PAUSE_MS, 2 * MIN_PAUSE_MS] {
+        p.host.runtime.pass(pause_ms - 1).await;
+        assert_eq!(follower.failed().len(), 0, "{pause_ms}");
+        p.host.runtime.pass(1).await;
+        assert_eq!(follower.failed().len(), 1, "{pause_ms}");
+    }
+    assert_eq!(p.waits(), 0);
+}
+
+#[tokio::test]
+async fn test_feed_wallet_paused_after_a_read_that_says_more_is_read_after_a_pause() {
+    let mut p = Payer::new(true).await;
+    for _ in 0..2 {
+        send_request(&mut p.world.shop, p.id).await;
+    }
+    let mut copy = p.copy().await;
+    let (release, _held) = p.hold();
+    // The first read ends for the call behind it, which finds that the copy took over.
+    let follower = p.follow().await;
+    let paused = p.driver.call(|wallet| {
+        Box::pin(async move {
+            received(&mut copy).await;
+            while wallet.paused().is_none() {
+                wallet.app_mut().receive(None).await?;
+            }
+            Ok(wallet.reads_on())
+        })
+    });
+    release.send(()).unwrap();
+    assert!(paused.await.unwrap());
+    p.host.runtime.pass(MIN_PAUSE_MS - 1).await;
+    assert_eq!(follower.failed(), [false]);
+    p.host.runtime.pass(1).await;
+    assert_eq!((follower.failed().len(), p.waits()), (1, 0));
 }
 
 #[tokio::test]
@@ -209,9 +300,11 @@ async fn test_feed_dispatch_that_ends_every_wait_at_once_gets_growing_pauses() {
 #[tokio::test]
 async fn test_feed_wait_held_to_its_end_is_followed_by_the_next_with_no_pause() {
     let p = Payer::new(true).await;
-    let _follower = p.follow().await;
-    for waits in 1..4 {
+    let follower = p.follow().await;
+    // A read is due after the first wait, and none after a quiet one.
+    for (waits, reads) in [(1, 1), (2, 1), (3, 0), (4, 0)] {
         assert_eq!((p.waits(), p.held()), (waits, 1));
+        assert_eq!(follower.failed(), vec![false; reads], "{waits}");
         p.world.clock().advance_ms(WAIT_MS);
         p.host.runtime.pass(WAIT_MS).await;
         p.world.own_dispatch().release_held_reads();
@@ -308,13 +401,7 @@ async fn test_feed_stop_ends_a_held_wait_and_a_pause() {
 async fn test_feed_stop_while_a_read_waits_for_the_wallet_hands_it_over_first() {
     let mut p = Payer::new(true).await;
     send_request(&mut p.world.shop, p.id).await;
-    let (release, released) = oneshot::channel();
-    let held = p.driver.call(|_| {
-        Box::pin(async {
-            let _ = released.await;
-            Ok(())
-        })
-    });
+    let (release, held) = p.hold();
     let Follower {
         reads, stop, ended, ..
     } = p.follow().await;
@@ -386,6 +473,18 @@ async fn test_feed_close_ends_a_held_wait_and_a_pause() {
         let late = p.follow().await.end().await;
         assert!(matches!(late, Err(WalletError::Closed)), "{late:?}");
     }
+}
+
+#[tokio::test]
+async fn test_feed_read_that_finds_the_wallet_closed_is_not_handed_over() {
+    let p = Payer::new(true).await;
+    let (_release, _held) = p.hold();
+    let follower = p.follow().await;
+    let reads = Arc::clone(&follower.reads);
+    drop(p.driver.close());
+    let end = follower.end().await;
+    assert!(matches!(end, Err(WalletError::Closed)), "{end:?}");
+    assert!(reads.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

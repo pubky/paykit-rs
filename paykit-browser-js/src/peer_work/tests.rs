@@ -7,7 +7,7 @@ use crate::test_world::{
     self, ask_to_pay, kinds, received, send_request, World, REJECTION, REQUEST,
 };
 use crate::testing::{SlowHomeserver, TestHost, TestRuntime};
-use paykit_sdk::{PayOptions, Refusal, RequestRef, RequestStatus};
+use paykit_sdk::{AppEnv, PayOptions, Refusal, RequestRef, RequestStatus};
 use pubky_dispatch_client::app::DOC_CACHE_MS;
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
@@ -96,6 +96,17 @@ impl Payer {
             app: wallet.app_id(),
             driver: Driver::start(wallet, rail),
         }
+    }
+
+    /// Load the wallet again from its store, on `env`.
+    async fn reopen_on(&mut self, env: AppEnv) {
+        self.driver.close().await.unwrap();
+        self.driver = self.host.load(env, self.app).await;
+        let apart = self.driver.call(|wallet| {
+            wallet.send_apart(true);
+            Box::pin(async { Ok(()) })
+        });
+        apart.await.unwrap();
     }
 
     fn hold(&self, held: bool) {
@@ -230,6 +241,18 @@ async fn test_peer_work_message_to_an_unreachable_contact_waits_for_the_next_flu
 }
 
 #[tokio::test]
+async fn test_peer_work_flush_sends_also_when_its_caller_stops_waiting() {
+    let mut p = Payer::new().await;
+    let origin = p.world.payee.origin().to_owned();
+    p.world.router.remove(&origin);
+    p.rejected().await;
+    p.world.router.add(&origin, Arc::clone(&p.slow) as Arc<_>);
+    drop(p.driver.flush());
+    p.runtime.settled().await;
+    assert_eq!(received(&mut p.world.shop).await, [REJECTION]);
+}
+
+#[tokio::test]
 async fn test_peer_work_slow_contact_holds_up_no_call_and_no_other_message() {
     let mut p = Payer::new().await;
     p.hold(true);
@@ -295,13 +318,7 @@ async fn test_peer_work_sender_is_looked_up_with_no_call_in_a_wallet_opened_agai
 async fn test_peer_work_flush_waits_for_the_look_up_of_a_sender() {
     let mut p = Payer::new().await;
     let (slow, env) = SlowHomeserver::before(p.world.env(), p.world.request.payee);
-    p.driver.close().await.unwrap();
-    p.driver = p.host.load(env, p.app).await;
-    let apart = p.driver.call(|wallet| {
-        wallet.send_apart(true);
-        Box::pin(async { Ok(()) })
-    });
-    apart.await.unwrap();
+    p.reopen_on(env).await;
     p.send_to_look_up().await;
     p.receive_waiting().await;
     p.runtime.settled().await;
@@ -314,8 +331,49 @@ async fn test_peer_work_flush_waits_for_the_look_up_of_a_sender() {
 }
 
 #[tokio::test]
+async fn test_peer_work_flush_waits_for_a_look_up_that_starts_meanwhile() {
+    let mut p = Payer::new().await;
+    let (slow, env) = SlowHomeserver::before(p.world.env(), p.world.request.payee);
+    let (slow_too, env) = SlowHomeserver::before(env, p.other_shop.identity());
+    p.reopen_on(env).await;
+    p.send_to_look_up().await;
+    p.receive_waiting().await;
+    let flush = tokio::spawn(p.driver.flush());
+    p.runtime.settled().await;
+    send_request(&mut p.other_shop, p.id).await;
+    p.driver.receive().await.unwrap();
+    p.runtime.settled().await;
+    assert_eq!((slow.asked(), slow_too.asked()), (1, 1));
+    slow.answer();
+    p.runtime.settled().await;
+    assert!(!flush.is_finished());
+    slow_too.answer();
+    flush.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_peer_work_flush_waits_for_no_send_that_starts_meanwhile() {
+    let mut p = Payer::new().await;
+    let (slow, env) = SlowHomeserver::before(p.world.env(), p.other_shop.identity());
+    p.reopen_on(env).await;
+    p.world.clock().advance_ms(DOC_CACHE_MS);
+    send_request(&mut p.other_shop, p.id).await;
+    p.receive_waiting().await;
+    let flush = tokio::spawn(p.driver.flush());
+    p.runtime.settled().await;
+    assert!(!flush.is_finished());
+    p.hold(true);
+    p.rejected().await;
+    slow.answer();
+    p.runtime.settled().await;
+    assert!(flush.is_finished(), "it waits for the send");
+    flush.await.unwrap().unwrap();
+    assert_eq!(p.slow.under_way.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn test_peer_work_flush_waits_for_no_ask_to_a_newly_added_contact() {
-    let p = Payer::new().await;
+    let mut p = Payer::new().await;
     let payee = p.world.request.payee;
     p.hold(true);
     let added = p.driver.call(move |wallet| {
@@ -331,6 +389,31 @@ async fn test_peer_work_flush_waits_for_no_ask_to_a_newly_added_contact() {
     let flush = tokio::spawn(p.driver.flush());
     p.runtime.settled().await;
     assert!(flush.is_finished(), "it waits for the ask");
+    flush.await.unwrap().unwrap();
+    assert_eq!(p.slow.under_way.load(Ordering::SeqCst), 1);
+    // But it waits for a message that goes behind the ask.
+    p.rejected().await;
+    let flush = tokio::spawn(p.driver.flush());
+    p.runtime.settled().await;
+    assert!(!flush.is_finished());
+    p.hold(false);
+    flush.await.unwrap().unwrap();
+    assert!(received(&mut p.world.shop)
+        .await
+        .contains(&REJECTION.to_owned()));
+}
+
+#[tokio::test]
+async fn test_peer_work_flush_waits_for_no_look_up_of_a_payee() {
+    let p = Payer::new().await;
+    p.world.clock().advance_ms(DOC_CACHE_MS);
+    p.hold(true);
+    assert!(!p.preview_is_refused().await);
+    p.runtime.settled().await;
+    assert_eq!(p.slow.under_way.load(Ordering::SeqCst), 1);
+    let flush = tokio::spawn(p.driver.flush());
+    p.runtime.settled().await;
+    assert!(flush.is_finished(), "it waits for the look-up");
     flush.await.unwrap().unwrap();
     assert_eq!(p.slow.under_way.load(Ordering::SeqCst), 1);
 }
@@ -388,6 +471,9 @@ async fn test_peer_work_step_that_fails_is_put_off_until_the_next_flush() {
             matches!(told, Some(MessageDelivery::Queued { .. })),
             "{told:?}"
         );
+        // That call started no other task.
+        p.runtime.settled().await;
+        assert_eq!(p.asked(), 1, "panics: {panics}");
         p.slow.panics.store(false, Ordering::SeqCst);
         p.driver.flush().await.unwrap();
         assert_eq!(received(&mut p.world.shop).await, [REJECTION]);
@@ -496,13 +582,38 @@ async fn test_peer_work_finish_waits_for_the_tasks_there_are_but_no_unawaited_on
     let (tasks, runtime) = tasks();
     let _unawaited = task(&tasks, TaskKind::Unawaited);
     finish(&tasks).await.unwrap();
-    let send = task(&tasks, TaskKind::Sends);
+    let [first, send] = [(); 2].map(|()| task(&tasks, TaskKind::Sends));
     let finished = finish(&tasks);
+    runtime.settled().await;
+    first.send(()).unwrap();
     // However long it takes.
     runtime.pass(10 * DEFAULT_CALL_BUDGET_MS).await;
     assert!(!finished.is_finished());
     let _later = task(&tasks, TaskKind::Sends);
     send.send(()).unwrap();
+    finished.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_peer_work_finish_waits_for_no_send_that_starts_meanwhile() {
+    let (tasks, runtime) = tasks();
+    let send = task(&tasks, TaskKind::Sends);
+    let finished = finish(&tasks);
+    runtime.settled().await;
+    let _later = task(&tasks, TaskKind::Sends);
+    send.send(()).unwrap();
+    finished.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_peer_work_finish_counts_its_budget_from_its_start() {
+    let (tasks, runtime) = tasks();
+    let look_up = task(&tasks, TaskKind::LooksUp);
+    let finished = finish(&tasks);
+    runtime.pass(DEFAULT_CALL_BUDGET_MS).await;
+    assert!(!finished.is_finished());
+    let _next = task(&tasks, TaskKind::LooksUp);
+    look_up.send(()).unwrap();
     finished.await.unwrap();
 }
 
@@ -553,13 +664,17 @@ async fn test_peer_work_closed_begins_no_task_and_no_wait() {
     let (tasks, runtime) = tasks();
     let _running = task(&tasks, TaskKind::Sends);
     let finished = finish(&tasks);
+    let tried = tasks.tried(["message".to_owned()].into());
     runtime.settled().await;
     assert!(!finished.is_finished());
     tasks.close();
     finished.await.unwrap();
+    assert!(tried.await.is_err());
     // A call under way at the close may still ask for these.
     assert!(tasks.tried(["message".to_owned()].into()).await.is_err());
     assert!(tasks.delivery("message".to_owned()).await.is_err());
     let never = task(&tasks, TaskKind::Sends);
     assert!(never.is_canceled());
+    let asked = tasks.unless_closed(async { panic!("it asks") }).await;
+    assert!(matches!(asked, Err::<(), _>(WalletError::Closed)));
 }
