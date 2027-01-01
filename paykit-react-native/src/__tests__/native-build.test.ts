@@ -118,7 +118,7 @@ describe('npm publish workflow', () => {
   type Job = {
     needs?: string | string[];
     permissions?: Record<string, string>;
-    steps: { uses?: string; run?: string }[];
+    steps: { uses?: string; with?: Record<string, unknown>; run?: string }[];
   };
   const workflow = load(
     read(repoRoot, '.github/workflows/npm-publish.yml')
@@ -139,6 +139,18 @@ describe('npm publish workflow', () => {
         expect(run ?? '').not.toMatch(/\bnpm (?:ci|install|i|run|pack)\b/);
       }
     }
+  });
+
+  test('test_publish_job_uses_trusted_publishing_only', () => {
+    // With a registry-url, setup-node writes a token placeholder that npm sends
+    // when no trusted publisher matches, which hides the missing login.
+    const publish = workflow.jobs.publish!;
+    expect(JSON.stringify(publish)).not.toMatch(/\bsecrets\b|NODE_AUTH_TOKEN/);
+    const setupNode = publish.steps.find(({ uses }) =>
+      uses?.startsWith('actions/setup-node@')
+    );
+    expect(setupNode).toBeDefined();
+    expect(setupNode!.with).not.toHaveProperty('registry-url');
   });
 
   test('test_package_job_checks_contents_before_packing', () => {

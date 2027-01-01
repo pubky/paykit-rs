@@ -20,11 +20,26 @@ run of Gradle Package publishes; a manual run of npm Package is a dry run.
   no other secret is needed.
 - Confirm the package name `com.synonym:paykit-android` and the Swift package's
   release URL in `paykit-ffi/swift/Package.release.swift`.
-- Let the npm Package workflow publish `@synonymdev/react-native-paykit`: add
-  it on npmjs.com as the package's trusted publisher (GitHub Actions,
-  repository `pubky/paykit-rs`, workflow `npm-publish.yml`, with `npm publish`
-  allowed), or save a granular access token for the `@synonymdev` scope as the
-  `NPM_TOKEN` repository secret.
+- Let the npm Package workflow publish `@synonymdev/react-native-paykit`. It
+  uses npm trusted publishing and no npm token. npm can only add a trusted
+  publisher to a package that already exists, so a maintainer with publish
+  rights on the `@synonymdev` scope publishes the first version by hand:
+  1. Download the `react-native-package` artifact of the npm Package run for the
+     latest release, and extract the tarball. The run builds and checks it before
+     the publish job starts, so it is there even if only that job failed.
+  2. Log in with `npm login`, then run
+     `npm publish <tarball> --ignore-scripts --access public --tag next`. A version
+     published by hand has no provenance.
+  3. In the package's settings on npmjs.com, add the trusted publisher: GitHub
+     Actions, organization `pubky`, repository `paykit-rs`, workflow filename
+     `npm-publish.yml`, no environment. Allow direct `npm publish`; by default npm
+     allows only staged publishing.
+  4. Publish the next release within 2 days: npm expires a new trusted publisher
+     unless a publish through it succeeds in that time. If it expired, delete it
+     and add it again. The release needs a new version, because npm refuses a
+     version that is already published.
+  5. Once that release is on npm, set the package's publishing access to require
+     two-factor authentication and disallow tokens.
 - The `Package.swift` at the repository root is written by a release build, with
   that release's tag and archive checksum, and the release commit carries it with
   the generated Swift sources. It names the last release that was built. Swift
@@ -170,10 +185,13 @@ minification. An app that minifies should run its own build against the AAR.
    `paykit-react-native/package.json` agree, builds the XCFramework and the
    Android libraries and bindings with the production `ubrn.config.yaml`, runs
    `npm run pack:check` and publishes `@synonymdev/react-native-paykit` with
-   provenance. An alpha or candidate goes to the `next` dist-tag, so `latest`
-   stays on the last final release. A manual run with the version or tag
-   builds the same way but only runs `npm publish --dry-run`. If a release run
-   fails, re-run its failed jobs.
+   npm trusted publishing and provenance. An alpha or candidate goes to the
+   `next` dist-tag, so `latest` stays on the last final release. A manual run
+   with the version or tag builds the same way but only runs
+   `npm publish --dry-run`. If a release run fails, re-run its failed jobs. An
+   `ENEEDAUTH` failure in the publish job means npm did not accept the run as the
+   package's trusted publisher: it is missing, expired or doesn't match (see
+   [Before the first release](#before-the-first-release)).
 
 Never reuse a published tag or replace its artifacts. A correction needs
 a new version, a new signed tag and the matching archive and checksum.
