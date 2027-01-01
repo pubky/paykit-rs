@@ -1137,10 +1137,9 @@ async fn test_restore_hold_missed_item_listing_failing_in_the_read_fails_the_rec
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     w.alice
         .dispatch()
-        .fail_next(pubky_dispatch_client::testing::Fault::Error {
+        .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
             path: "records?collection".into(),
-            code: pubky_dispatch_core::http::ErrorCode::Unavailable,
-            current: serde_json::Value::Null,
+            after: 0,
         });
     assert!(wallet.receive(None).await.is_err());
     // The item was passed: the records count as not listed by Paykit since.

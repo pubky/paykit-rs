@@ -31,6 +31,7 @@ use pubky_dispatch_client::testing::{
 use pubky_dispatch_client::transport::{Request, Response, Transport};
 use pubky_dispatch_core::http::{
     header, sign_response, BodyField, ReceivedHeaders, ReceivedRequest, ResponseParts,
+    LIST_READS_AT_ONCE,
 };
 use pubky_dispatch_core::keys::IdentityKey;
 use pubky_dispatch_core::ops::{IdInputs, OpKind, RecordPut, RecordVersion};
@@ -314,10 +315,11 @@ pub fn first_call_reads() -> usize {
         .div_ceil(LISTING_PAGES_PER_READ as usize)
 }
 
-/// Deliver the first collection page of each bounded read from before a newer directory.
+/// Deliver the first collection pages of each bounded read, which are asked for at the same time,
+/// from before a newer directory.
 pub fn delay_listing_pages(signer: &TestSigner, earlier: u64) {
     assert!(signer.dispatch().tip_seq() > earlier);
-    for _ in 0..first_call_reads() {
+    for _ in 0..first_call_reads() * LIST_READS_AT_ONCE {
         signer
             .dispatch()
             .fail_next(pubky_dispatch_client::testing::Fault::Head {
