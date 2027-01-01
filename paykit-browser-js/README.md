@@ -85,6 +85,13 @@ The docs of `host_rail` in [`src/host/method.rs`](src/host/method.rs) list what 
 declares, its functions, their time limits and its error codes. Those of `JsHomeserver` in
 [`src/host/homeserver.rs`](src/host/homeserver.rs) do so for the Homeserver reader.
 
+The `proofJson` of a payment is decoded before it is signed, so a number can lose its spelling,
+and a large one its value: `1.50` is signed as `1.5`, and an integer above 2^64 changes. It isn't
+refused for that, because the money has already moved. Write any number that must survive exactly
+as a string, such as `{"fee":"1.50"}`. The
+[host guide](../docs/paykit-host-guide.md#the-payment-methods-proof) has the other limits of a
+proof.
+
 **A payment is never made twice** (Paykit spec 7.2). The wallet makes a payment again only once
 the method's history has nothing of it, so:
 

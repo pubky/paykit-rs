@@ -36,7 +36,9 @@ use crate::method::{EndpointSupport, HostRail, PaymentMethod};
 /// - `settlementId(identifier, proofJson)`: a base64url text, or null for a proof that names
 ///   none;
 /// - `pay(payment)`: an outcome, `{ status: "Paid", proofJson, paidAtMs }`,
-///   `{ status: "Failed" }` or `{ status: "Pending" }`;
+///   `{ status: "Failed" }` or `{ status: "Pending" }`. `proofJson` is the text of a JSON object.
+///   It is decoded before it is signed, so a number can lose its spelling, and a large one its
+///   value. Write any number that must survive exactly as a string, such as `{"fee":"1.50"}`;
 /// - `payment(attemptId)`: an outcome, or null only when `pay` was never called with this ID, on
 ///   any start of the page. That lets the payment be made again;
 /// - `verify(proof)`: the payment's verified time in Unix milliseconds, or null;
@@ -356,7 +358,7 @@ fn proof(check: ProofCheck) -> JsValue {
     ])
 }
 
-/// A proof as JSON text, which keeps every digit of its numbers.
+/// A proof as JSON text, and not as an object: JavaScript would round its integers above 2^53.
 fn proof_json(proof: &Map<String, Value>) -> JsValue {
     // A JSON object always has a text.
     serde_json::to_string(proof).unwrap_or_default().into()
