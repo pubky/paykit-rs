@@ -8,6 +8,10 @@
 //! change, and a header `fetch` would drop or change, are refused before anything is sent:
 //! the request must go out as the exact bytes the client signed (Dispatch wire 7.1).
 //!
+//! The one exception to the origin check is the constructor for local development
+//! (`FetchTransport::for_local_development`, feature `local-dispatch` only), whose transport
+//! reaches one Dispatch on the developer's own machine and no other origin.
+//!
 //! The error mapping matters for safety. The client keeps a batch whose first send failed
 //! with [`TransportError::Refused`] or [`TransportError::Connect`] as never sent, and may
 //! sign it again under a new ID. A browser reports a DNS, connection, TLS or CORS failure,
@@ -28,6 +32,8 @@ use pubky_dispatch_client::transport::{
 };
 use pubky_dispatch_core::http::{header, response_body_cap};
 use pubky_dispatch_core::net::{check_url, UrlUse};
+#[cfg(feature = "local-dispatch")]
+use pubky_dispatch_core::records::is_origin;
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -114,11 +120,14 @@ impl Default for FetchConfig {
 ///   [`TransportError::Refused`], and nothing is sent.
 /// - [`FetchTransport::new`] also refuses the hosts `localhost`, `localdomain` and
 ///   `localdomain6` and every name under them, such as `localhost.localdomain`, in any case,
-///   as [`TransportError::Refused`]: they resolve to the local machine. Both constructors,
-///   the loopback test one included (feature `test-support` only), refuse the same way a host
-///   name of one label, such as `router`, and the names `local`, `internal`, `home.arpa`,
+///   as [`TransportError::Refused`]: they resolve to the local machine. It and the loopback
+///   test constructor (feature `test-support` only) refuse the same way a host name of one
+///   label, such as `router`, and the names `local`, `internal`, `home.arpa`,
 ///   `lan`, `home`, `corp`, `private` and `intranet` and every name under them: browsers and
 ///   the networks they run on resolve them to local network addresses.
+/// - In place of those origin checks, the transport for local development (feature
+///   `local-dispatch` only) takes requests for its one `https://localhost` origin, sends them
+///   to `127.0.0.1` over plain HTTP, and refuses every other origin the same way.
 /// - It sends the request's method, headers and body bytes exactly, and adds no header of its
 ///   own; `fetch` adds some, such as `Origin` and `User-Agent`, which the request signature
 ///   does not cover. A path or query the browser's URL parser would change, a fragment, a
@@ -168,6 +177,8 @@ impl Default for FetchConfig {
 pub struct FetchTransport {
     config: FetchConfig,
     allows_localhost: bool,
+    #[cfg(feature = "local-dispatch")]
+    local: Option<LocalDispatch>,
 }
 
 impl FetchTransport {
@@ -179,6 +190,8 @@ impl FetchTransport {
         Self {
             config,
             allows_localhost: false,
+            #[cfg(feature = "local-dispatch")]
+            local: None,
         }
     }
 
@@ -195,9 +208,46 @@ impl FetchTransport {
     #[cfg(feature = "test-support")]
     pub fn allowing_localhost_for_loopback_tests(config: FetchConfig) -> Self {
         Self {
-            config,
             allows_localhost: true,
+            ..Self::new(config)
         }
+    }
+
+    /// For local development only: a transport that sends every request to a Dispatch on this
+    /// machine, over plain HTTP. There is no TLS, so never ship a build that has this
+    /// constructor.
+    ///
+    /// `origin` is the origin that Dispatch is configured with and that identities name:
+    /// `https://localhost` or `https://localhost:<port>`, spelled the same. Requests are signed
+    /// for it and sent to `http://127.0.0.1:<listener_port>`. Requests to any other Dispatch are
+    /// [`TransportError::Refused`] before anything is sent: a contact has to be on the same
+    /// local Dispatch.
+    ///
+    /// What the page needs:
+    ///
+    /// - Serve it over plain HTTP from a loopback address, such as `http://localhost:<port>`. A
+    ///   browser may block plain HTTP requests from an `https` page.
+    /// - The Dispatch must answer CORS requests from the page's origin and expose the headers
+    ///   [`FetchTransport`] names, unless it serves the page itself.
+    /// - If the page has a Content Security Policy, its `connect-src` must allow
+    ///   `http://127.0.0.1:<listener_port>`, the address the requests go to.
+    ///
+    /// The timeouts and the body limit of `config` apply as always. Its
+    /// [`FetchConfig::extra_ports`] is not used: `origin` and `listener_port` name the only ports.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError::Refused`] if `origin` is any other origin, or `listener_port` is 0.
+    #[cfg(feature = "local-dispatch")]
+    pub fn for_local_development(
+        config: FetchConfig,
+        origin: &str,
+        listener_port: u16,
+    ) -> Result<Self, TransportError> {
+        Ok(Self {
+            local: Some(LocalDispatch::new(origin, listener_port)?),
+            ..Self::new(config)
+        })
     }
 
     /// One call, raced against its timeout. When the timeout wins, the call's future is
@@ -267,7 +317,8 @@ impl FetchTransport {
     /// Dispatch's check, is not a local network name and, for [`FetchTransport::new`], is not
     /// a name of the local machine such as `localhost`; the browser's URL parser reads the
     /// same scheme, host and port, with no user info; and it reads the path and query as
-    /// exactly the signed bytes.
+    /// exactly the signed bytes. A transport for local development has its own origin rule
+    /// (`LocalDispatch::listener_url`).
     fn checked_url(&self, request: &Request) -> Result<String, TransportError> {
         let refused =
             |reason: &str| TransportError::Refused(format!("Dispatch wire 7.1: {reason}"));
@@ -275,6 +326,10 @@ impl FetchTransport {
             return Err(TransportError::InvalidRequest(
                 "the path doesn't start with '/'".into(),
             ));
+        }
+        #[cfg(feature = "local-dispatch")]
+        if let Some(local) = &self.local {
+            return signed_href(&local.listener_url(request)?, request);
         }
         let checked = check_url(
             &request.origin,
@@ -323,16 +378,70 @@ impl FetchTransport {
         if !same_host {
             return Err(refused("the URL's host reads differently"));
         }
-        // A fragment is never sent, so a path and query with one isn't what goes out.
-        let href = url.href();
-        if request.path_and_query.contains('#')
-            || href.strip_prefix(url.origin().as_str()) != Some(request.path_and_query.as_str())
-        {
-            return Err(TransportError::InvalidRequest(
-                "the URL changes the signed path or query".into(),
+        signed_href(&url, request)
+    }
+}
+
+/// The text of `url`, whose path and query the browser's URL parser must read as exactly the
+/// signed bytes of `request` (Dispatch wire 7.1).
+fn signed_href(url: &Url, request: &Request) -> Result<String, TransportError> {
+    // A fragment is never sent, so a path and query with one isn't what goes out.
+    let href = url.href();
+    if request.path_and_query.contains('#')
+        || href.strip_prefix(url.origin().as_str()) != Some(request.path_and_query.as_str())
+    {
+        return Err(TransportError::InvalidRequest(
+            "the URL changes the signed path or query".into(),
+        ));
+    }
+    Ok(href)
+}
+
+/// The one Dispatch a transport for local development reaches.
+///
+/// Other people name their Dispatch in an `identity.json` they control, so every other origin is
+/// refused (Dispatch wire 7.1).
+#[cfg(feature = "local-dispatch")]
+#[derive(Clone, Debug)]
+struct LocalDispatch {
+    /// The origin the client knows the Dispatch by, which its request signatures cover.
+    origin: String,
+    /// Where its requests go instead: `http://127.0.0.1:<port>`.
+    listener: String,
+}
+
+#[cfg(feature = "local-dispatch")]
+impl LocalDispatch {
+    fn new(origin: &str, listener_port: u16) -> Result<Self, TransportError> {
+        let local = origin == "https://localhost" || origin.starts_with("https://localhost:");
+        if !local || !is_origin(origin) {
+            return Err(TransportError::Refused(
+                "the local Dispatch's origin isn't https://localhost, with or without a port"
+                    .into(),
             ));
         }
-        Ok(href)
+        if listener_port == 0 {
+            return Err(TransportError::Refused(
+                "the local Dispatch's listener port is 0".into(),
+            ));
+        }
+        Ok(Self {
+            origin: origin.into(),
+            listener: format!("http://127.0.0.1:{listener_port}"),
+        })
+    }
+
+    /// Where `request` goes: its path and query at the listener. Its path starts with `/`, so
+    /// it can't change the host or port. A request for another origin is refused, which tells
+    /// the client that nothing was sent.
+    fn listener_url(&self, request: &Request) -> Result<Url, TransportError> {
+        if request.origin != self.origin {
+            return Err(TransportError::Refused(
+                "this local development build reaches only its local Dispatch".into(),
+            ));
+        }
+        Url::new(&format!("{}{}", self.listener, request.path_and_query))
+            .map_err(|_| TransportError::Refused("the local Dispatch's URL doesn't parse".into()))
     }
 }
 

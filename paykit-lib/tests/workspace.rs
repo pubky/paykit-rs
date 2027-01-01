@@ -14,6 +14,7 @@ const TEST_ONLY_FEATURES: &[(&str, &str)] = &[
     ("paykit-ffi", "test-wallet"),
     ("paykit-ffi", "local-dispatch"),
     ("paykit-browser", "test-support"),
+    ("paykit-browser", "local-dispatch"),
     ("pubky-dispatch", "test-util"),
     ("pubky-dispatch-core", "test-vectors"),
     ("pubky-dispatch-client", "test-support"),

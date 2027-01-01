@@ -1,10 +1,14 @@
-//! `FetchTransport`: the checks it makes before it calls `fetch`. Every request here is
-//! refused before `fetch`, so none reaches the network; the hosts are under `.invalid`, which
-//! never resolves, or a top-level name that does not exist, in case one did.
+//! `FetchTransport`: the checks it makes before it calls `fetch`. Every request here but one is
+//! refused before `fetch`, so none of those reaches the network; the public hosts are under
+//! `.invalid`, which never resolves, or a top-level name that does not exist, in case one did.
+//! The one that is sent goes to the test runner's own server on this machine, which serves the
+//! page.
 
 use paykit_browser::fetch::{FetchConfig, FetchTransport};
 use pubky_dispatch_client::transport::{Header, Request, TimeoutClass, Transport, TransportError};
 use wasm_bindgen_test::wasm_bindgen_test;
+
+use crate::support::page_server_port;
 
 fn request(origin: &str) -> Request {
     Request {
@@ -242,4 +246,125 @@ async fn test_fetch_refuses_requests_it_cant_send_as_signed() {
             case.headers
         );
     }
+}
+
+/// The origin of the local Dispatch in the tests for local development, and its listener port.
+const LOCAL_ORIGIN: &str = "https://localhost:8443";
+const LISTENER_PORT: u16 = 8080;
+
+fn local(origin: &str, listener_port: u16) -> Result<FetchTransport, TransportError> {
+    FetchTransport::for_local_development(config(), origin, listener_port)
+}
+
+/// The transport for local development takes only `https://localhost`, with or without a port,
+/// and a listener port other than 0.
+#[wasm_bindgen_test]
+fn test_fetch_for_local_development_accepts_only_a_localhost_origin_and_a_port() {
+    for origin in [
+        "https://localhost",
+        "https://localhost:1",
+        "https://localhost:443",
+        "https://localhost:65535",
+    ] {
+        assert!(local(origin, LISTENER_PORT).is_ok(), "{origin}");
+    }
+    for origin in [
+        "",
+        "localhost:8443",
+        "http://localhost:8443",
+        "https://LOCALHOST:8443",
+        "https://localhost/",
+        "https://localhost:8443/",
+        "https://localhost:8443?a",
+        "https://localhost:",
+        "https://localhost:0",
+        "https://localhost:08443",
+        "https://localhost:65536",
+        "https://localhost:8443@dispatch.invalid",
+        "https://user@localhost:8443",
+        "https://localhost.dispatch.invalid",
+        "https://localhost.:8443",
+        "https://127.0.0.1:8443",
+        "https://[::1]:8443",
+        "https://dispatch.invalid",
+    ] {
+        let error = local(origin, LISTENER_PORT).unwrap_err();
+        assert!(
+            matches!(error, TransportError::Refused(_)),
+            "{origin}: {error:?}"
+        );
+    }
+    let error = local(LOCAL_ORIGIN, 0).unwrap_err();
+    assert!(matches!(error, TransportError::Refused(_)), "{error:?}");
+}
+
+/// The transport for local development refuses every origin but its own before `fetch`, its
+/// listener's own address and a port in `extra_ports` included (Dispatch wire 7.1).
+#[wasm_bindgen_test]
+async fn test_fetch_for_local_development_refuses_other_origins_before_sending() {
+    // `config` allows port 8443, which this Dispatch's origin doesn't have.
+    let transport = local("https://localhost:8444", LISTENER_PORT).unwrap();
+    for origin in [
+        "https://dispatch.invalid",
+        "https://localhost",
+        "https://localhost:8443",
+        "https://LOCALHOST:8444",
+        "https://localhost:8444/",
+        "http://localhost:8444",
+        "https://127.0.0.1:8444",
+        "http://127.0.0.1:8080",
+    ] {
+        let error = transport.send(request(origin)).await.unwrap_err();
+        assert!(
+            matches!(error, TransportError::Refused(_)),
+            "{origin}: {error:?}"
+        );
+    }
+}
+
+/// The transport for local development passes its own origin, whatever the listener port, 80
+/// included, which a URL leaves out: the header check refuses the request. A path or query the
+/// URL parser changes is refused as for any other origin (Dispatch wire 7.1).
+#[wasm_bindgen_test]
+async fn test_fetch_for_local_development_sends_only_the_signed_path() {
+    for listener_port in [80, LISTENER_PORT] {
+        let transport = local(LOCAL_ORIGIN, listener_port).unwrap();
+        let error = transport
+            .send(with_forbidden_header(LOCAL_ORIGIN))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, TransportError::InvalidRequest(what) if what.contains("header")),
+            "{listener_port}: {error:?}"
+        );
+        for path in [
+            "v1/x/directory",
+            "@dispatch.invalid/v1/x",
+            "/v1/x/../y",
+            "/v1/x directory",
+            "/v1/x/feed?after=a b",
+            "/v1/x/directory#part",
+        ] {
+            let mut request = request(LOCAL_ORIGIN);
+            request.path_and_query = path.into();
+            let error = transport.send(request).await.unwrap_err();
+            assert!(
+                matches!(error, TransportError::InvalidRequest(_)),
+                "{path}: {error:?}"
+            );
+        }
+    }
+}
+
+/// The transport for local development reaches the listener over plain HTTP. The listener is the
+/// server the page came from, so the browser asks it for no CORS answer.
+#[wasm_bindgen_test]
+async fn test_fetch_for_local_development_reaches_its_listener() {
+    let port = page_server_port();
+    let origin = format!("https://localhost:{port}");
+    let mut request = request(&origin);
+    request.path_and_query = "/".into();
+    let response = local(&origin, port).unwrap().send(request).await.unwrap();
+    assert_eq!(response.status, 200);
+    assert!(!response.body.is_empty());
 }
