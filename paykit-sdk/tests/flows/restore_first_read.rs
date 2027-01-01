@@ -1321,16 +1321,15 @@ async fn block_taken_back_after_a_failed_read(
 async fn test_restore_first_read_that_fails_once_it_lost_the_scope_leaves_no_block() {
     // The read that takes the renewal fails at the listing it makes next.
     let fail = |w: &World, _: &ScriptedIdentityReads| {
-        w.alice.dispatch().fail_next(Fault::Error {
+        w.alice.dispatch().fail_next(Fault::Unreachable {
             path: "records?collection".into(),
-            code: ErrorCode::Unavailable,
-            current: serde_json::Value::Null,
+            after: 0,
         });
     };
     let unlisted = |error: &paykit_sdk::PaykitError| {
         matches!(
             error,
-            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Dispatch(_))
+            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Transport(_))
         )
     };
     Box::pin(block_taken_back_after_a_failed_read(fail, unlisted)).await;

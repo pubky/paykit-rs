@@ -980,7 +980,8 @@ test rig code only, never for production. On the local machine, the run starts:
   `https://localhost:<rig port>`, on both `127.0.0.1` and `::1`, with a self-signed
   certificate for `localhost` that it makes at start, answers CORS preflights, adds CORS
   headers to its answers (the harness files aside, which only their own origin loads), and
-  forwards every other request to the service as it came, less the hop-by-hop headers. It
+  forwards every other request to the service as it came, less the hop-by-hop headers. The
+  CORS headers of the service itself, which allow every origin, are replaced by the rig's. It
   answers CORS only for the test page's origin, `http://127.0.0.1`, `http://localhost` or
   `http://[::1]` on any port, and, in a `--harness` run, the harness origin. It serves the
   routes under `/rig/`, and `GET /v1/rig/account` for the transport tests, itself and never
