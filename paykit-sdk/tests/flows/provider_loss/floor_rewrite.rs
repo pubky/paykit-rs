@@ -2338,12 +2338,14 @@ async fn test_floor_rewrite_upload_then_lower_write_in_one_receive_keeps_the_upl
     let reads = Arc::new(crate::common::ReadHook::new(Arc::clone(&w.router)));
     let target = floor_record(&w);
     let (wrote, written) = std::sync::mpsc::channel();
-    // Right after the reader's listing of the floor's collection, before it reads the feed.
+    // After the reader's listing of the floor's collection and of those asked for beside it,
+    // before it reads the feed.
+    let feed_read = Arc::clone(&reads);
     let listing = format!(
         "records?collection={}",
         pubky_dispatch_core::enc::b64(&writer.app().collection_id("paykit.block_floor"))
     );
-    reads.after_read(&listing, move || {
+    let write_lower = move || {
         std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -2366,6 +2368,9 @@ async fn test_floor_rewrite_upload_then_lower_write_in_one_receive_keeps_the_upl
         })
         .join()
         .unwrap();
+    };
+    reads.after_read(&listing, move || {
+        feed_read.before_read("/feed", write_lower)
     });
     let request = w.approve(
         &w.alice,

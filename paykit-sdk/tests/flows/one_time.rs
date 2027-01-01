@@ -2831,26 +2831,20 @@ async fn test_one_time_rejection_while_the_records_are_not_listed_refused_as_not
     let (mut wallet, _shop, request) = received_request(&w, "1").await;
     let now = w.clock.now_ms();
     w.alice.dispatch().push_missed(1, now - 1_000, now);
-    let unlisted = || pubky_dispatch_client::testing::Fault::Error {
+    let unlisted = |after| pubky_dispatch_client::testing::Fault::Unreachable {
         path: "records?collection".into(),
-        code: pubky_dispatch_core::http::ErrorCode::Unavailable,
-        current: serde_json::Value::Null,
+        after,
     };
     // The client lists right after the item, the wallet's four collections, before Paykit's
     // own listing at the end of the receive, which fails.
-    w.alice
-        .dispatch()
-        .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
-            path: "records?collection".into(),
-            after: 4,
-        });
+    w.alice.dispatch().fail_next(unlisted(4));
     assert!(wallet
         .receive(None)
         .await
         .unwrap()
         .records_unlisted
         .is_some());
-    w.alice.dispatch().fail_next(unlisted());
+    w.alice.dispatch().fail_next(unlisted(0));
     let refused = wallet.reject_request(&request, None).await.unwrap_err();
     assert!(
         matches!(refused.refusal(), Some(Refusal::NotNow(_))),
