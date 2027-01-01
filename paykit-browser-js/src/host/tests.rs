@@ -474,18 +474,13 @@ async fn payer(members: &str) -> (World, Driver) {
 
 async fn pay(world: &World, driver: &Driver) -> PayOutcome {
     let request = world.request;
-    let paid = driver.pay(
-        move |wallet| {
-            Box::pin(async move {
-                let paid = wallet.pay_request(&request, PayOptions::default()).await;
-                Ok(paid.outcome?)
-            })
-        },
-        |wallet, attempt, _| {
-            Box::pin(async move { wallet.payment_outcome(&attempt).await.ok().flatten() })
-        },
-    );
-    paid.await.unwrap()
+    let paid = driver.pay(move |wallet| {
+        Box::pin(async move {
+            let paid = wallet.pay_request(&request, PayOptions::default()).await;
+            Ok(paid.into())
+        })
+    });
+    paid.await.unwrap().outcome.unwrap()
 }
 
 #[wasm_bindgen_test]

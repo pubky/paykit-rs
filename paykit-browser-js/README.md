@@ -61,9 +61,54 @@ identity secret.
   waits for it up to its limit.
 - Closing answers every waiting call with `Closed`. The call under way ends first, without waiting
   for the payment method, and then the store is released.
+- Once the identity's signer removed the app, a call that needs its approval answers `app_removed`.
+  `Driver::read` and `Driver::tidy` still run, so the app can show what it holds, and store and
+  acknowledge its events.
 
-The driver doesn't yet make the requests that the SDK leaves to its host (`Paykit::work_due`), so
-messages a call queues aren't sent, and senders a received message waits for aren't looked up.
+### Messages and look-ups
+
+A call only queues its messages. Tasks beside the calls send them with no further call, one task
+for each contact, so a contact that can't be reached holds up nobody else. The same tasks look up
+the senders that received messages wait for.
+
+- `Driver::flush` has every queued message tried once, also those whose contact couldn't be reached
+  before, and waits for that. Call it before the page goes away.
+- `Driver::message_delivery_after_try` tells where one message stands after its try.
+
+### Previews and payments
+
+`Driver::with_payee` is for a call that may need something of a payee, such as a preview, and
+`Driver::pay` for one that pays. The other calls go on while the payee's servers are asked. The call
+runs anew after that, and only its last run writes.
+
+`Driver::pay` answers a `PaymentResult`. A refusal is in its `outcome`, also that of a removed app.
+When the method answered `Paid` and the wallet couldn't record it yet, the outcome is
+`PaidUnreported`: show the payment as made, and don't pay again. The wallet records it later.
+
+### Following the feed
+
+`Driver::follow_feed` reads the feed, and then again each time it shows something, until the host's
+stop signal or the wallet's closing ends it. It waits on the feed without the wallet, so the calls go
+on meanwhile. Run one such loop at a time. For each read it hands over, the host:
+
+1. stores what the events say;
+2. then acknowledges them, with `ack_events_for("paykit", id)` in a `Driver::tidy`. That covers every
+   event up to `id`, so acknowledge none before those ahead of it are stored;
+3. answers `true`, for the next read.
+
+The loop acknowledges nothing itself. A host that couldn't take a read answers `false`, which ends the
+loop. A failed read is handed over too, and tried again after a pause. The loop ends with
+`app_removed` once the app was removed.
+
+After a read that failed or that it didn't take, and each time it opens the wallet, the host stores
+the events of `unacknowledged_events` before it acknowledges anything.
+
+## What is missing
+
+- Nothing is exported to JavaScript yet. The calls above are Rust items.
+- The browser can't read the payment records that moved to the user's Homeserver (Paykit spec 6.1),
+  since the Homeserver reader has only `get`. Previews, payments and a payee's confirmation of a
+  payment are judged without them.
 
 ## Store
 

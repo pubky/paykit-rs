@@ -73,11 +73,8 @@ where
     T: Future<Output = bool> + Send + 'static,
 {
     let tasks = &shared.tasks;
-    let closed = tasks.until_closed();
+    let mut closed = tasks.until_closed();
     let mut over: BoxFuture<'static, ()> = Box::pin(async move {
-        let mut closed: BoxFuture<'static, ()> = Box::pin(async move {
-            let _ = closed.await;
-        });
         before(&mut closed, stop).await;
     });
     let mut pace = WaitPace::new();
@@ -112,8 +109,7 @@ where
 
 /// Whether no later read can give anything else.
 fn is_final(error: &WalletError) -> bool {
-    let removed = error.failure().is_some_and(|f| f.code == "app_removed");
-    removed || matches!(error, WalletError::Closed)
+    error.is_app_removed() || matches!(error, WalletError::Closed)
 }
 
 /// Wait on the feed until the wallet should read it, and sleep the pause owed before that.

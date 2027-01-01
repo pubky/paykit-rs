@@ -13,8 +13,13 @@
 //! - [`feed`]: the loop that waits on the feed beside the calls, and hands the host what it reads;
 //! - [`method`]: the host's payment method as the SDK's `Rail`, which never lets a payment that
 //!   may still be made be made again;
+//! - [`payment`]: what a call that pays answers;
 //! - [`store`]: waiting for a store that another tab or worker still holds;
 //! - [`runtime`]: the worker's timer, clock and tasks, and how long a call to the host may take.
+//!
+//! Once a wallet has a driver, its messages are sent and its senders looked up with no further call.
+//! The host runs [`Driver::follow_feed`](driver::Driver::follow_feed) to receive. It stores the
+//! events of each read, and only then acknowledges them: the loop never does.
 //!
 //! `host`, on `wasm32-unknown-unknown` only, joins them to what the host gives in JavaScript: its
 //! Homeserver reader, its payment method and its choice of wrapping key.
@@ -41,6 +46,7 @@ mod flights;
 pub mod host;
 pub mod input;
 pub mod method;
+pub mod payment;
 pub mod peer_work;
 pub mod runtime;
 pub mod store;

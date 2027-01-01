@@ -9,6 +9,9 @@
 //! ([`peer_work`](crate::peer_work)). They take their turns in the wallet while no call waits, and
 //! before a read of the feed.
 //!
+//! A preview or a payment gives the wallet back while it asks its payee's servers
+//! ([`Driver::with_payee`], [`Driver::pay`]).
+//!
 //! [`Driver::follow_feed`] waits on the feed without the wallet, and reads it as it shows something
 //! ([`feed`](crate::feed)).
 //!
@@ -23,16 +26,17 @@ use std::task::{Poll, Waker};
 
 use futures_channel::oneshot;
 use paykit_sdk::{
-    AttemptId, MessageDelivery, Paykit, Rail, RailOutcome, ReceiveSummary, Stage, WaitingCall,
-    WaitingCalls,
+    AttemptId, MessageDelivery, PayOutcome, PayeeAsk, PayeeLookUp, PayeeTurn, Paykit, Rail,
+    RailOutcome, ReceiveSummary, Stage, WaitingCall, WaitingCalls,
 };
 use pubky_dispatch_client::transport::BoxFuture;
 
 use crate::error::WalletError;
-use crate::flights::{Answer, AppId, Flights, Wake};
+use crate::flights::{Answer, AppId, Flights, StillPaying, Wake};
 use crate::method::HostRail;
+use crate::payment::{is_paid, PaymentResult};
 use crate::peer_work::{Peers, Tasks};
-use crate::runtime::refuse_reentry;
+use crate::runtime::{before, refuse_reentry};
 
 /// The first wait before a late answer that couldn't be recorded is tried again, in
 /// milliseconds, and the longest the wait grows to.
@@ -65,6 +69,24 @@ pub trait Wallet: Send + 'static {
 
     /// What the journal holds of an attempt, `None` when it doesn't hold the attempt.
     fn journaled(&self, attempt: AttemptId) -> BoxFuture<'_, Result<Option<Entry>, WalletError>>;
+
+    /// What became of the payment of an attempt ([`Paykit::payment_outcome`]), `None` when nothing
+    /// is kept of it.
+    fn payment_outcome(
+        &self,
+        attempt: AttemptId,
+    ) -> BoxFuture<'_, Result<Option<PayOutcome>, WalletError>>;
+
+    /// Run `call` up to what it has to ask of a payee's servers, or to its end
+    /// ([`Paykit::payee_turn`]).
+    fn payee_turn<T, F>(
+        &mut self,
+        look_up: PayeeLookUp,
+        call: F,
+    ) -> BoxFuture<'_, PayeeTurn<Result<T, WalletError>>>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut Self) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static;
 
     /// Start a task for each request to other people's servers that is due and has none, and tell
     /// whoever waits for a message that was tried. It makes no request itself.
@@ -137,6 +159,25 @@ impl Wallet for Paykit {
                 ),
             }))
         })
+    }
+
+    fn payment_outcome(
+        &self,
+        attempt: AttemptId,
+    ) -> BoxFuture<'_, Result<Option<PayOutcome>, WalletError>> {
+        Box::pin(async move { Ok(Paykit::payment_outcome(self, &attempt).await?) })
+    }
+
+    fn payee_turn<T, F>(
+        &mut self,
+        look_up: PayeeLookUp,
+        call: F,
+    ) -> BoxFuture<'_, PayeeTurn<Result<T, WalletError>>>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut Self) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+    {
+        Box::pin(Paykit::payee_turn(self, look_up, call))
     }
 
     fn start_peer_work<'a>(&'a mut self, peers: &'a Peers<Self>) -> BoxFuture<'a, ()> {
@@ -372,6 +413,92 @@ impl<W: Wallet> Shared<W> {
         }
     }
 
+    /// One turn of `call` ([`Wallet::payee_turn`]), and the payment it handed off, if the wallet
+    /// went on before the method answered. Only its last turn can hand one off.
+    fn payee_turn<T, F>(&self, look_up: PayeeLookUp, call: F, pays: bool) -> Turn<T>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+    {
+        let rail = Arc::clone(&self.rail);
+        let turn = self.queue(
+            |wallet| {
+                Box::pin(async move {
+                    // One that an earlier command left isn't this call's to tell.
+                    drop(rail.left_paying());
+                    let turn = if_approved(wallet, |wallet| {
+                        Box::pin(async move {
+                            Ok(match wallet.payee_turn(look_up, call).await {
+                                PayeeTurn::Ask(ask) => PayeeTurn::Ask(ask),
+                                PayeeTurn::Done(told) => PayeeTurn::Done(told?),
+                            })
+                        })
+                    });
+                    Ok((turn.await?, rail.left_paying()))
+                })
+            },
+            pays,
+            Command::Call,
+        );
+        Box::pin(turn)
+    }
+
+    /// The turns of `call`, each queued as a call of its own, the first before this returns.
+    /// Between two of them the payee's servers are asked, without the wallet.
+    fn payee_turns<T, F>(
+        self: &Arc<Self>,
+        call: F,
+        pays: bool,
+    ) -> impl Future<Output = Result<(T, Option<StillPaying>), WalletError>> + Send
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>>
+            + Clone
+            + Send
+            + 'static,
+    {
+        let shared = Arc::clone(self);
+        let mut turn = shared.payee_turn(PayeeLookUp::default(), call.clone(), pays);
+        async move {
+            loop {
+                match turn.await? {
+                    (PayeeTurn::Ask(ask), _) => {
+                        let look_up = shared.ask_payee(ask).await?;
+                        turn = shared.payee_turn(look_up, call.clone(), pays);
+                    }
+                    (PayeeTurn::Done(told), left) => return Ok((told, left)),
+                }
+            }
+        }
+    }
+
+    /// Ask the payee's servers for what a call needs before its next turn, until the wallet closes.
+    async fn ask_payee(&self, ask: PayeeAsk) -> Result<PayeeLookUp, WalletError> {
+        let asked = before(&mut self.tasks.until_closed(), ask.ask()).await;
+        asked.ok_or(WalletError::Closed)
+    }
+
+    /// What became of a payment the wallet `left` when it went on, in place of what its call told
+    /// then. `None` while that stands: the method hasn't answered within the limit, or the wallet
+    /// closed before it did.
+    async fn later_outcome(&self, left: StillPaying) -> Option<PayOutcome> {
+        let attempt = left.attempt;
+        let paid = left.ended().await?;
+        // It waits behind the settle that records the answer.
+        let read = self.queue(
+            move |wallet| wallet.payment_outcome(attempt),
+            false,
+            Command::Call,
+        );
+        let recorded = read.await.ok().flatten();
+        // The wallet may have closed, or not have recorded the answer yet. Neither takes back that
+        // the method paid.
+        if paid && !recorded.as_ref().is_some_and(is_paid) {
+            return Some(PayOutcome::paid_unreported(attempt));
+        }
+        recorded
+    }
+
     /// As [`Driver::call`], for a read of the feed, which has to end soon once one of the calls it
     /// is given waits.
     pub(crate) fn read_feed<T, F>(
@@ -429,6 +556,9 @@ where
     }
     told
 }
+
+/// A turn of a call that may need something of a payee, and the payment it left.
+type Turn<T> = BoxFuture<'static, Result<(PayeeTurn<T>, Option<StillPaying>), WalletError>>;
 
 /// The wait before a settle is tried again.
 struct Retry {
@@ -542,66 +672,70 @@ impl<W: Wallet> Driver<W> {
         )
     }
 
-    /// As [`Self::call`], for a call that makes a payment: it is refused for a method with no
-    /// history, and waits for the method outside the queue too. It doesn't decide what the method's
-    /// answer means. The SDK says which handoff is the attempt's first, whichever call makes it
-    /// ([`RailPayment::first_handoff`](paykit_sdk::RailPayment::first_handoff)).
+    /// As [`Self::call`], for a call that may need something of a payee, such as a preview: the other
+    /// calls go on while the payee's servers are asked. `call` runs anew after each time they were,
+    /// in a turn of its own, and only its last turn writes ([`Paykit::payee_turn`]). So it must do
+    /// the same each time, and call the wallet once.
     ///
-    /// The wallet waits for the method's `pay` only while no other call waits for the wallet. Then
-    /// it goes on, `call` answers as for a `pay` past its limit, and this waits outside the wallet
-    /// for the rest of the 30 seconds. If `pay` ends in that time, `outcome` reads in its turn what
-    /// became of the attempt it is given, after the wallet had its turn to record it, and what it
-    /// gives is the answer in place of that of `call`. Its last argument says whether the method
-    /// answered `Paid`: the journal may not show that yet, and the payment must not be told as
-    /// failed then. The answer of `call` stands when `pay` takes longer, when the wallet closes
-    /// first, when `outcome` gives `None`, and when `call` handed nothing off. A caller that drops
-    /// the future cancels neither the payment nor its record.
+    /// A caller that drops the future while the payee is asked ends the call, with nothing written.
     ///
     /// # Errors
     ///
-    /// As [`Self::call`], and [`WalletError::PaymentMethodWithoutLookup`].
-    pub fn pay<T, F, O>(
-        &self,
-        call: F,
-        outcome: O,
-    ) -> impl Future<Output = Result<T, WalletError>> + Send
+    /// As [`Self::call`], and [`WalletError::Closed`] also when the wallet closes while the payee is
+    /// asked.
+    pub fn with_payee<T, F>(&self, call: F) -> impl Future<Output = Result<T, WalletError>> + Send
     where
         T: Send + 'static,
-        F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
-        O: for<'a> FnOnce(&'a mut W, AttemptId, bool) -> BoxFuture<'a, Option<T>> + Send + 'static,
+        F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>>
+            + Clone
+            + Send
+            + 'static,
+    {
+        let told = self.shared.payee_turns(call, false);
+        async move { Ok(told.await?.0) }
+    }
+
+    /// As [`Self::with_payee`], for a call that makes a payment: it is refused for a method with no
+    /// history, and waits for the method outside the queue too. `call` makes one payment, and gives
+    /// what the SDK said of it. The SDK says which handoff is the attempt's first, whichever call
+    /// makes it ([`RailPayment::first_handoff`](paykit_sdk::RailPayment::first_handoff)).
+    ///
+    /// The wallet waits for the method's `pay` only while no other call waits for the wallet. Then
+    /// it goes on, `call` answers as for a `pay` past its limit, and this waits outside the wallet
+    /// for the rest of the 30 seconds. If `pay` ends in that time, the outcome is the one the wallet
+    /// has of the attempt once it had its turn to record the answer. A method that answered `Paid`
+    /// is never told as pending or failed: what the wallet couldn't record yet is
+    /// [`PayOutcome::PaidUnreported`]. The answer of `call` stands when `pay` takes longer, when the
+    /// wallet closes first, and when `call` handed nothing off. Once the payment was handed off, a
+    /// caller that drops the future cancels neither it nor its record.
+    ///
+    /// The refusal of a removed app is the payment's answer, as every refusal of the SDK is, and no
+    /// error of this.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::with_payee`], but for `app_removed`, and
+    /// [`WalletError::PaymentMethodWithoutLookup`].
+    pub fn pay<F>(&self, call: F) -> impl Future<Output = Result<PaymentResult, WalletError>> + Send
+    where
+        F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<PaymentResult, WalletError>>
+            + Clone
+            + Send
+            + 'static,
     {
         let shared = Arc::clone(&self.shared);
-        let rail = Arc::clone(&shared.rail);
-        let told = shared.queue(
-            |wallet| {
-                Box::pin(async move {
-                    // One that an earlier command left isn't this call's to tell.
-                    drop(rail.left_paying());
-                    let told = if_approved(wallet, call).await;
-                    Ok((told, rail.left_paying()))
-                })
-            },
-            true,
-            Command::Call,
-        );
+        let told = shared.payee_turns(call, true);
         async move {
-            let (told, left) = told.await?;
-            let Some(left) = left else {
-                return told;
+            let (mut told, left) = match told.await {
+                Err(error) if error.is_app_removed() => return Ok(PaymentResult::refused(error)),
+                told => told?,
             };
-            let attempt = left.attempt;
-            let Some(paid) = left.ended().await else {
-                return told;
-            };
-            let read = shared.queue(
-                move |wallet| Box::pin(async move { Ok(outcome(wallet, attempt, paid).await) }),
-                false,
-                Command::Call,
-            );
-            match read.await {
-                Ok(Some(outcome)) => Ok(outcome),
-                _ => told,
+            if let Some(left) = left {
+                if let Some(outcome) = shared.later_outcome(left).await {
+                    told.outcome = Ok(outcome);
+                }
             }
+            Ok(told)
         }
     }
 

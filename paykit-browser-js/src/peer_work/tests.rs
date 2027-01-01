@@ -5,7 +5,7 @@ use super::*;
 use crate::driver::Driver;
 use crate::test_world::{ask_to_pay, kinds, received, send_request, World};
 use crate::testing::{TestHost, TestRuntime};
-use paykit_sdk::{PayOptions, PayeeLookUp, PayeeTurn, Refusal, RequestRef, RequestStatus};
+use paykit_sdk::{PayOptions, Refusal, RequestRef, RequestStatus};
 use pubky_dispatch_client::app::DOC_CACHE_MS;
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
@@ -136,32 +136,23 @@ impl Payer {
     /// Whether a preview of the first request finds that its payee can't be paid.
     async fn preview_is_refused(&self) -> bool {
         let request = self.world.request;
-        let preview = self.driver.call(move |wallet| {
+        let preview = self.driver.with_payee(move |wallet| {
             Box::pin(async move {
-                let mut look_up = PayeeLookUp::default();
-                loop {
-                    let turn = wallet.payee_turn(look_up, move |app| {
-                        let options = PayOptions::default();
-                        Box::pin(
-                            async move { app.request_destination_preview(&request, options).await },
-                        )
-                    });
-                    look_up = match turn.await {
-                        PayeeTurn::Ask(ask) => ask.ask().await,
-                        PayeeTurn::Done(Ok(_)) => return Ok(false),
-                        PayeeTurn::Done(Err(error)) => {
-                            let refusal = error.refusal();
-                            assert!(
-                                matches!(refusal, Some(Refusal::Destination(_))),
-                                "{error:?}"
-                            );
-                            return Ok(true);
-                        }
-                    };
-                }
+                let options = PayOptions::default();
+                Ok(wallet
+                    .request_destination_preview(&request, options)
+                    .await?)
             })
         });
-        preview.await.unwrap()
+        let Err(error) = preview.await else {
+            return false;
+        };
+        let refusal = error.failure().and_then(|failure| failure.refusal.as_ref());
+        assert!(
+            matches!(refusal.map(|r| r.sdk()), Some(Refusal::Destination(_))),
+            "{error:?}"
+        );
+        true
     }
 
     /// [`Driver::flush`] and [`Driver::message_delivery_after_try`], as far as they get.

@@ -25,7 +25,7 @@ fn conflict() -> WalletError {
 type Failing = fn(&World, fn() -> WalletError) -> BoxFuture<'static, Result<(), WalletError>>;
 
 /// One of each kind that needs the signer's approval.
-const NEED_APPROVAL: [Failing; 3] = [
+const NEED_APPROVAL: [Failing; 4] = [
     |w, error| {
         let call = w
             .driver
@@ -33,11 +33,15 @@ const NEED_APPROVAL: [Failing; 3] = [
         Box::pin(call)
     },
     |w, error| {
-        let pay = w.driver.pay(
-            move |_| Box::pin(async move { Err(error()) }),
-            |_, _, _| Box::pin(async { None }),
-        );
-        Box::pin(pay)
+        let pay = w.driver.pay(move |_| Box::pin(async move { Err(error()) }));
+        // The refusal of a removed app is the payment's own answer.
+        Box::pin(async move { pay.await?.outcome.map(drop) })
+    },
+    |w, error| {
+        let preview = w
+            .driver
+            .with_payee(move |_| Box::pin(async move { Err(error()) }));
+        Box::pin(preview)
     },
     |w, error| {
         let driver = &w.driver;
@@ -125,7 +129,8 @@ async fn test_driver_removal_is_told_by_the_call_that_met_it_and_those_behind_it
     assert_eq!(code(behind.await), "app_removed");
     assert_eq!(code(receive.await), "app_removed");
     assert_eq!(p.status().await, RequestStatus::Open);
-    assert_eq!(code(p.pay().await.await.unwrap()), "app_removed");
+    let paid = p.pay().await.await.unwrap().unwrap();
+    assert_eq!(code(paid.outcome), "app_removed");
     assert_eq!(p.host.method.paid_for(), []);
 }
 

@@ -19,6 +19,7 @@ use std::task::Poll;
 use futures_channel::oneshot;
 use paykit_sdk::{MessageDelivery, Paykit, PeerWork, StepAnswer, StepAsk};
 use pubky_dispatch_client::app::DEFAULT_CALL_BUDGET_MS;
+use pubky_dispatch_client::transport::BoxFuture;
 
 use crate::driver::{Shared, Wallet};
 use crate::error::WalletError;
@@ -152,14 +153,16 @@ impl Tasks {
     }
 
     /// Ends as the wallet closes, or at once if it has closed.
-    pub(crate) fn until_closed(&self) -> oneshot::Receiver<()> {
+    pub(crate) fn until_closed(&self) -> BoxFuture<'static, ()> {
         let (open, closed) = oneshot::channel();
         let mut state = self.state();
         if !state.closed {
             state.open.retain(|open| !open.is_canceled());
             state.open.push(open);
         }
-        closed
+        Box::pin(async move {
+            let _ = closed.await;
+        })
     }
 
     /// Ends once each of `messages` was tried, or the wallet can't go on with it, or closes. For a

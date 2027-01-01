@@ -153,6 +153,12 @@ impl WalletError {
         })
     }
 
+    /// Whether the identity's signer removed this app.
+    pub(crate) fn is_app_removed(&self) -> bool {
+        self.failure()
+            .is_some_and(|failure| failure.code == "app_removed")
+    }
+
     /// This error of a step before the call wrote, sent or kept anything, such as a read: one
     /// that leaves open what that step's own request did comes as `NotSent`, since the call did
     /// nothing.
