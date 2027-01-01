@@ -1389,13 +1389,8 @@ async fn test_resume_repeat_is_no_first_handoff() {
     let attempt_id = pay_hanging(&w, &mut wallet, &request).await;
     assert_eq!(w.rail.pay_call_first_handoffs(&attempt_id), [true]);
     // The method keeps no history and is idempotent: the resume hands the attempt off again.
-    w.rail.set_declaration(
-        paykit_sdk::RailDeclaration::new(
-            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
-            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
-        )
-        .with_idempotent(true),
-    );
+    w.rail
+        .set_declaration(crate::recovery::idempotent_without_history());
     wallet.resume_payments().await.unwrap();
     assert_eq!(w.rail.pay_call_first_handoffs(&attempt_id), [true, false]);
 }

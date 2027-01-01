@@ -224,3 +224,8 @@ pub(crate) fn paid() -> RailOutcome {
     let proof = Map::from_iter([("preimage".to_owned(), "00".into())]);
     RailOutcome::Paid(RailPaid::new(proof).with_paid_at_ms(START_MS))
 }
+
+/// The method's answer that it sent nothing and never will.
+pub(crate) fn refused() -> RailError {
+    RailError::Refused("not sent".into())
+}

@@ -133,8 +133,9 @@ impl EndpointSupport {
 /// The open wallet a [`HostRail`] pays for.
 struct Payer {
     app: AppId,
-    /// The `pay` that the wallet's call left running, as another call waited for the wallet. Only
-    /// the first of an attempt: a repeat is a resume's, which no call waits for.
+    /// The `pay` that the latest handoff left running, as another call waited for the wallet.
+    /// [`Driver::pay`](crate::driver::Driver::pay) clears it before its call and takes it after:
+    /// one that any other call left is told by nobody.
     left: Option<StillPaying>,
 }
 
@@ -221,7 +222,7 @@ impl HostRail {
         self.called.set(called);
     }
 
-    /// Take the `pay` that the wallet's call left running, the first of its attempt.
+    /// Take the `pay` that the latest handoff left running, whichever call made it.
     pub(crate) fn left_paying(&self) -> Option<StillPaying> {
         self.payer().as_mut()?.left.take()
     }
@@ -270,13 +271,12 @@ impl HostRail {
         match waited.await {
             Waited::Answered(answer) => return answer,
             Waited::AlreadyRunning => return Ok(RailOutcome::Pending),
-            Waited::Called(paying) if first => {
+            Waited::Called(paying) => {
                 if let Some(payer) = &mut *self.payer() {
                     payer.left = Some(paying);
                 }
             }
-            // A payment that is only resumed has no call that waits for it.
-            Waited::Called(_) | Waited::StillRunning => {}
+            Waited::StillRunning => {}
         }
         Err(unavailable(
             "the payment method still pays; its answer is recorded when it comes",

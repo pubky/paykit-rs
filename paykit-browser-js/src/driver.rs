@@ -303,8 +303,8 @@ impl<W: Wallet> Driver<W> {
     /// gives is the answer in place of that of `call`. Its last argument says whether the method
     /// answered `Paid`: the journal may not show that yet, and the payment must not be told as
     /// failed then. The answer of `call` stands when `pay` takes longer, when the wallet closes
-    /// first, when `outcome` gives `None`, and when `call` made no first handoff. A caller that
-    /// drops the future cancels neither the payment nor its record.
+    /// first, when `outcome` gives `None`, and when `call` handed nothing off. A caller that drops
+    /// the future cancels neither the payment nor its record.
     ///
     /// # Errors
     ///
@@ -324,6 +324,8 @@ impl<W: Wallet> Driver<W> {
         let told = shared.queue(
             |wallet| {
                 Box::pin(async move {
+                    // One that an earlier command left isn't this call's to tell.
+                    drop(rail.left_paying());
                     let told = call(wallet).await;
                     Ok((told, rail.left_paying()))
                 })
@@ -439,8 +441,6 @@ async fn work<W: Wallet>(end: End<W>, mut wallet: W) {
     let rail = &shared.rail;
     let mut retry = None;
     while let Some(command) = shared.next(&mut retry).await {
-        // A `pay` left running is told by the command that made it, and by no other.
-        drop(rail.left_paying());
         match command {
             Command::Call(job) => job(&mut wallet).await,
             Command::Settle => {
@@ -454,7 +454,6 @@ async fn work<W: Wallet>(end: End<W>, mut wallet: W) {
                 });
             }
         }
-        drop(rail.left_paying());
     }
 }
 

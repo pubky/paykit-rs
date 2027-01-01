@@ -5,7 +5,8 @@
 //! rail then says of the handoff decides whether the SDK fails the attempt, repeats it or
 //! leaves it open, so a wrong word can pay twice (Paykit spec 7.2, "No second execution" and
 //! "Failed means definitively not paid"). [`handoff_cases`] lists what it must say. Each rail
-//! has a runner that puts it in the situation of every case and compares the answers.
+//! has a runner that puts it in the situation of every case, with [`payment`] for each call of
+//! [`Rail::pay`](super::Rail::pay), and compares the answers.
 //!
 //! Every case is of a method that declares a history, and the history is read within its
 //! retention. No enum here is `non_exhaustive`, so a new situation or answer fails to compile
@@ -18,6 +19,10 @@
 //! - a history that lists [`Listed::Failed`], read while a call ended with no answer of its own
 //!   to the handoff ([`PayAnswer::Unavailable`], or the refusal of a repeat);
 //! - a handoff in flight that is asked about for an app that didn't make it.
+
+use paykit_lib::{Asset, AttemptId, Decimal};
+
+use super::{PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload, RailPayment};
 
 /// Which handoff of its attempt a call of [`Rail::pay`](super::Rail::pay) is
 /// ([`RailPayment::first_handoff`](super::RailPayment::first_handoff)).
@@ -74,15 +79,6 @@ pub enum Listed {
     Paid,
 }
 
-/// The `maker` that [`Rail::handoff_answer`](super::Rail::handoff_answer) is asked with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AskedFor {
-    /// The app that made the handoff.
-    Maker,
-    /// Another own app.
-    AnotherApp,
-}
-
 /// What [`Rail::payment_by`](super::Rail::payment_by) makes of the history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HistoryAnswer {
@@ -120,10 +116,9 @@ pub struct HandoffCase {
     pub call: PayCall,
     /// What the history gives.
     pub listed: Listed,
-    /// For which app the rail is asked for its own answer.
-    pub asked_for: AskedFor,
     /// Expected of [`Rail::handoff_answer`](super::Rail::handoff_answer) once the history was
-    /// read; `None` for no answer of its own.
+    /// read; `None` for no answer of its own. It is for the app that made the handoff, as its
+    /// `maker`: once the call isn't in flight, any other app gets `None`.
     pub own_answer: Option<PayAnswer>,
     /// Expected of the history.
     pub history: HistoryAnswer,
@@ -131,18 +126,42 @@ pub struct HandoffCase {
     pub again: PayAgain,
 }
 
+/// The payment to hand to [`Rail::pay`](super::Rail::pay) for `attempt`, as the SDK does for
+/// `handoff`. All else in it is a fixed test value.
+// For tests only, and no input reaches the values below, which are valid.
+#[allow(clippy::expect_used)]
+pub fn payment(attempt: AttemptId, handoff: HandoffKind) -> RailPayment {
+    RailPayment {
+        payer: [1; 32],
+        payee: [2; 32],
+        endpoint_id: PaymentEndpointIdentifier::new("btc-lightning-bolt11").expect("valid"),
+        payload: PaymentEndpointPayload::new("lnbc1").expect("valid"),
+        amount: PaymentAmount {
+            value: Decimal::new("1").expect("valid"),
+            asset: Asset::new("btc").expect("valid"),
+        },
+        idempotency_key: attempt,
+        payment_reference: None,
+        user_started: true,
+        allowance_record_key: None,
+        first_handoff: match handoff {
+            HandoffKind::First => true,
+            HandoffKind::Repeat => false,
+        },
+    }
+}
+
 /// Every case, each once.
 pub fn handoff_cases() -> Vec<HandoffCase> {
     let mut cases = Vec::new();
     for rule in RULES {
-        for &handoff in rule.handoffs {
-            for &call in rule.calls {
+        for &(handoffs, call) in rule.calls {
+            for &handoff in handoffs {
                 for &listed in rule.listed {
                     cases.push(HandoffCase {
                         handoff,
                         call,
                         listed,
-                        asked_for: rule.asked_for,
                         own_answer: rule.own_answer,
                         history: rule.history,
                         again: rule.again,
@@ -154,12 +173,10 @@ pub fn handoff_cases() -> Vec<HandoffCase> {
     cases
 }
 
-/// The cases of every combination of `handoffs`, `calls` and `listed`, which one rule decides.
+/// The cases of each of `calls`, for the handoffs beside it, with each of `listed`.
 struct Rule {
-    handoffs: &'static [HandoffKind],
-    calls: &'static [PayCall],
+    calls: &'static [(&'static [HandoffKind], PayCall)],
     listed: &'static [Listed],
-    asked_for: AskedFor,
     own_answer: Option<PayAnswer>,
     history: HistoryAnswer,
     again: PayAgain,
@@ -186,10 +203,8 @@ const RULES: &[Rule] = &[
     // history isn't asked (`Rail::handoff_running`). An attempt is never carried out a second
     // time beside it (Paykit spec 7.2, No second execution).
     Rule {
-        handoffs: EITHER,
-        calls: &[PayCall::InFlight],
+        calls: &[(EITHER, PayCall::InFlight)],
         listed: ANYTHING,
-        asked_for: AskedFor::Maker,
         own_answer: Some(PayAnswer::Pending),
         history: HistoryAnswer::NotAsked,
         again: PayAgain::NotCalled,
@@ -198,10 +213,8 @@ const RULES: &[Rule] = &[
     // payment was never made while the call may still submit it (`Rail::handoff_answer`; Paykit
     // spec 7.2, Failed means definitively not paid).
     Rule {
-        handoffs: EITHER,
-        calls: &[PayCall::PastFlight],
+        calls: &[(EITHER, PayCall::PastFlight)],
         listed: NOTHING,
-        asked_for: AskedFor::Maker,
         own_answer: None,
         history: HistoryAnswer::DoesNotCount,
         again: PayAgain::NotCalled,
@@ -209,10 +222,8 @@ const RULES: &[Rule] = &[
     // Any record the history shows resolves the attempt (Paykit spec 7.2, No second execution),
     // `Failed` too: no money moved, and none will (`RailOutcome::Failed`).
     Rule {
-        handoffs: EITHER,
-        calls: &[PayCall::PastFlight],
+        calls: &[(EITHER, PayCall::PastFlight)],
         listed: A_RECORD,
-        asked_for: AskedFor::Maker,
         own_answer: None,
         history: HistoryAnswer::Counts,
         again: PayAgain::NotCalled,
@@ -221,50 +232,43 @@ const RULES: &[Rule] = &[
     // left to give. A paid attempt is never paid again (Paykit spec 7.1, No new attempt once
     // paid).
     Rule {
-        handoffs: EITHER,
-        calls: &[PayCall::AnsweredInTime(PayAnswer::Paid)],
+        calls: &[(EITHER, PayCall::AnsweredInTime(PayAnswer::Paid))],
         listed: &[Listed::Paid],
-        asked_for: AskedFor::Maker,
         own_answer: None,
         history: HistoryAnswer::Counts,
         again: PayAgain::NotHandedOff,
     },
-    // As above, for a failure. It ends the attempt, and the history is still asked for a payment
+    // As above, for a failure, and for the refusal of a first handoff: no payment started
+    // (`RailError::Refused`). Each ends the attempt, and the history is still asked for a payment
     // completed after all (Paykit spec 7.2, What a payment method declares).
     Rule {
-        handoffs: EITHER,
-        calls: &[PayCall::AnsweredInTime(PayAnswer::Failed)],
+        calls: &[
+            (EITHER, PayCall::AnsweredInTime(PayAnswer::Failed)),
+            (FIRST, PayCall::AnsweredInTime(PayAnswer::Refused)),
+        ],
         listed: ANYTHING,
-        asked_for: AskedFor::Maker,
         own_answer: None,
         history: HistoryAnswer::Counts,
         again: PayAgain::NotHandedOff,
     },
-    // As above, for the refusal of a first handoff: no payment started (`RailError::Refused`).
-    Rule {
-        handoffs: FIRST,
-        calls: &[PayCall::AnsweredInTime(PayAnswer::Refused)],
-        listed: ANYTHING,
-        asked_for: AskedFor::Maker,
-        own_answer: None,
-        history: HistoryAnswer::Counts,
-        again: PayAgain::NotHandedOff,
-    },
-    // Neither answer ends the attempt, in time or late. `Unavailable` is no answer
+    // None of these ends the attempt, in time or late. `Unavailable` is no answer
     // (`Rail::handoff_answer`). `Pending` is the call's answer only while it runs
     // (`Rail::handoff_running`): given after that, it would stand over every later `Failed` of
-    // the history. So the history decides, and where it lists nothing the SDK may repeat the
-    // handoff on an idempotent method (Paykit spec 7.2, What a payment method declares).
+    // the history. The refusal of a repeat is never given as the method's own answer: it says
+    // nothing of the handoff before it, which may have paid (`Rail::handoff_answer`), and the
+    // attempt stays as it was before the repeat. So the history decides, and where it lists
+    // nothing the SDK may repeat the handoff on an idempotent method (Paykit spec 7.2, What a
+    // payment method declares).
     Rule {
-        handoffs: EITHER,
         calls: &[
-            PayCall::AnsweredInTime(PayAnswer::Pending),
-            PayCall::AnsweredInTime(PayAnswer::Unavailable),
-            PayCall::AnsweredLate(PayAnswer::Pending),
-            PayCall::AnsweredLate(PayAnswer::Unavailable),
+            (EITHER, PayCall::AnsweredInTime(PayAnswer::Pending)),
+            (EITHER, PayCall::AnsweredInTime(PayAnswer::Unavailable)),
+            (EITHER, PayCall::AnsweredLate(PayAnswer::Pending)),
+            (EITHER, PayCall::AnsweredLate(PayAnswer::Unavailable)),
+            (REPEAT, PayCall::AnsweredInTime(PayAnswer::Refused)),
+            (REPEAT, PayCall::AnsweredLate(PayAnswer::Refused)),
         ],
         listed: NOTHING,
-        asked_for: AskedFor::Maker,
         own_answer: None,
         history: HistoryAnswer::Counts,
         again: PayAgain::Called,
@@ -272,43 +276,15 @@ const RULES: &[Rule] = &[
     // As above, where the history shows a record: the attempt is resolved from it and never
     // carried out again, idempotent or not (Paykit spec 7.2, No second execution).
     Rule {
-        handoffs: EITHER,
         calls: &[
-            PayCall::AnsweredInTime(PayAnswer::Pending),
-            PayCall::AnsweredInTime(PayAnswer::Unavailable),
-            PayCall::AnsweredLate(PayAnswer::Pending),
-            PayCall::AnsweredLate(PayAnswer::Unavailable),
+            (EITHER, PayCall::AnsweredInTime(PayAnswer::Pending)),
+            (EITHER, PayCall::AnsweredInTime(PayAnswer::Unavailable)),
+            (EITHER, PayCall::AnsweredLate(PayAnswer::Pending)),
+            (EITHER, PayCall::AnsweredLate(PayAnswer::Unavailable)),
+            (REPEAT, PayCall::AnsweredInTime(PayAnswer::Refused)),
+            (REPEAT, PayCall::AnsweredLate(PayAnswer::Refused)),
         ],
         listed: A_RECORD,
-        asked_for: AskedFor::Maker,
-        own_answer: None,
-        history: HistoryAnswer::Counts,
-        again: PayAgain::NotHandedOff,
-    },
-    // The refusal of a repeat is never given as the method's own answer: it says nothing of the
-    // handoff before it, which may have paid (`Rail::handoff_answer`). So the attempt stays as
-    // it was before the repeat.
-    Rule {
-        handoffs: REPEAT,
-        calls: &[
-            PayCall::AnsweredInTime(PayAnswer::Refused),
-            PayCall::AnsweredLate(PayAnswer::Refused),
-        ],
-        listed: NOTHING,
-        asked_for: AskedFor::Maker,
-        own_answer: None,
-        history: HistoryAnswer::Counts,
-        again: PayAgain::Called,
-    },
-    // As above, where the history shows a record (Paykit spec 7.2, No second execution).
-    Rule {
-        handoffs: REPEAT,
-        calls: &[
-            PayCall::AnsweredInTime(PayAnswer::Refused),
-            PayCall::AnsweredLate(PayAnswer::Refused),
-        ],
-        listed: A_RECORD,
-        asked_for: AskedFor::Maker,
         own_answer: None,
         history: HistoryAnswer::Counts,
         again: PayAgain::NotHandedOff,
@@ -318,26 +294,22 @@ const RULES: &[Rule] = &[
     // evidence against it, and the payment is never made again (Paykit spec 7.1, No new attempt
     // once paid).
     Rule {
-        handoffs: EITHER,
         calls: &[
-            PayCall::AnsweredLate(PayAnswer::Paid),
-            PayCall::AnsweredDuringRead(PayAnswer::Paid),
+            (EITHER, PayCall::AnsweredLate(PayAnswer::Paid)),
+            (EITHER, PayCall::AnsweredDuringRead(PayAnswer::Paid)),
         ],
         listed: NOT_PAID,
-        asked_for: AskedFor::Maker,
         own_answer: Some(PayAnswer::Paid),
         history: HistoryAnswer::DoesNotCount,
         again: PayAgain::NotCalled,
     },
     // As above, where the history doesn't speak against the payment.
     Rule {
-        handoffs: EITHER,
         calls: &[
-            PayCall::AnsweredLate(PayAnswer::Paid),
-            PayCall::AnsweredDuringRead(PayAnswer::Paid),
+            (EITHER, PayCall::AnsweredLate(PayAnswer::Paid)),
+            (EITHER, PayCall::AnsweredDuringRead(PayAnswer::Paid)),
         ],
         listed: MAYBE_PAID,
-        asked_for: AskedFor::Maker,
         own_answer: Some(PayAnswer::Paid),
         history: HistoryAnswer::Counts,
         again: PayAgain::NotCalled,
@@ -346,10 +318,8 @@ const RULES: &[Rule] = &[
     // of the one call. The history is still asked, as a payment completed or running since is
     // the stronger answer (`Rail::handoff_answer`; Paykit spec 7.1, 7.2).
     Rule {
-        handoffs: EITHER,
-        calls: &[PayCall::AnsweredLate(PayAnswer::Failed)],
+        calls: &[(EITHER, PayCall::AnsweredLate(PayAnswer::Failed))],
         listed: ANYTHING,
-        asked_for: AskedFor::Maker,
         own_answer: Some(PayAnswer::Failed),
         history: HistoryAnswer::Counts,
         again: PayAgain::NotHandedOff,
@@ -357,10 +327,8 @@ const RULES: &[Rule] = &[
     // A late refusal of the first handoff says that no payment started, as one in time does
     // (`Rail::handoff_answer`).
     Rule {
-        handoffs: FIRST,
-        calls: &[PayCall::AnsweredLate(PayAnswer::Refused)],
+        calls: &[(FIRST, PayCall::AnsweredLate(PayAnswer::Refused))],
         listed: ANYTHING,
-        asked_for: AskedFor::Maker,
         own_answer: Some(PayAnswer::Refused),
         history: HistoryAnswer::Counts,
         again: PayAgain::NotHandedOff,
@@ -369,19 +337,15 @@ const RULES: &[Rule] = &[
     // came: where that read lacks the attempt or shows it failed, it doesn't count, and a later
     // step finds the answer (`Rail::handoff_answer`).
     Rule {
-        handoffs: EITHER,
-        calls: &[PayCall::AnsweredDuringRead(PayAnswer::Failed)],
+        calls: &[(EITHER, PayCall::AnsweredDuringRead(PayAnswer::Failed))],
         listed: NOT_PAID,
-        asked_for: AskedFor::Maker,
         own_answer: Some(PayAnswer::Failed),
         history: HistoryAnswer::DoesNotCount,
         again: PayAgain::NotHandedOff,
     },
     Rule {
-        handoffs: FIRST,
-        calls: &[PayCall::AnsweredDuringRead(PayAnswer::Refused)],
+        calls: &[(FIRST, PayCall::AnsweredDuringRead(PayAnswer::Refused))],
         listed: NOT_PAID,
-        asked_for: AskedFor::Maker,
         own_answer: Some(PayAnswer::Refused),
         history: HistoryAnswer::DoesNotCount,
         again: PayAgain::NotHandedOff,
@@ -389,43 +353,30 @@ const RULES: &[Rule] = &[
     // As above, where the read shows the payment made or running: the stronger answer stands
     // (`Rail::handoff_answer`).
     Rule {
-        handoffs: EITHER,
-        calls: &[PayCall::AnsweredDuringRead(PayAnswer::Failed)],
+        calls: &[(EITHER, PayCall::AnsweredDuringRead(PayAnswer::Failed))],
         listed: MAYBE_PAID,
-        asked_for: AskedFor::Maker,
         own_answer: Some(PayAnswer::Failed),
         history: HistoryAnswer::Counts,
         again: PayAgain::NotHandedOff,
     },
     Rule {
-        handoffs: FIRST,
-        calls: &[PayCall::AnsweredDuringRead(PayAnswer::Refused)],
+        calls: &[(FIRST, PayCall::AnsweredDuringRead(PayAnswer::Refused))],
         listed: MAYBE_PAID,
-        asked_for: AskedFor::Maker,
         own_answer: Some(PayAnswer::Refused),
         history: HistoryAnswer::Counts,
         again: PayAgain::NotHandedOff,
     },
     // The read began while the call could still submit the payment, so its silence is no word
     // that the payment was never made, as beside a call that still runs
-    // (`Rail::handoff_answer`).
+    // (`Rail::handoff_answer`). The refusal of a repeat says nothing of the handoff before it
+    // either, so it is no answer.
     Rule {
-        handoffs: EITHER,
         calls: &[
-            PayCall::AnsweredDuringRead(PayAnswer::Pending),
-            PayCall::AnsweredDuringRead(PayAnswer::Unavailable),
+            (EITHER, PayCall::AnsweredDuringRead(PayAnswer::Pending)),
+            (EITHER, PayCall::AnsweredDuringRead(PayAnswer::Unavailable)),
+            (REPEAT, PayCall::AnsweredDuringRead(PayAnswer::Refused)),
         ],
         listed: NOTHING,
-        asked_for: AskedFor::Maker,
-        own_answer: None,
-        history: HistoryAnswer::DoesNotCount,
-        again: PayAgain::Called,
-    },
-    Rule {
-        handoffs: REPEAT,
-        calls: &[PayCall::AnsweredDuringRead(PayAnswer::Refused)],
-        listed: NOTHING,
-        asked_for: AskedFor::Maker,
         own_answer: None,
         history: HistoryAnswer::DoesNotCount,
         again: PayAgain::Called,
@@ -433,10 +384,8 @@ const RULES: &[Rule] = &[
     // `Pending` says that the payment runs, and is newer than the failure read: an ambiguous
     // result keeps the attempt open (Paykit spec 7.2, Failed means definitively not paid).
     Rule {
-        handoffs: EITHER,
-        calls: &[PayCall::AnsweredDuringRead(PayAnswer::Pending)],
+        calls: &[(EITHER, PayCall::AnsweredDuringRead(PayAnswer::Pending))],
         listed: FAILED,
-        asked_for: AskedFor::Maker,
         own_answer: None,
         history: HistoryAnswer::DoesNotCount,
         again: PayAgain::NotHandedOff,
@@ -444,52 +393,12 @@ const RULES: &[Rule] = &[
     // A payment shown made or running resolves the attempt, whatever ended meanwhile (Paykit
     // spec 7.2, No second execution).
     Rule {
-        handoffs: EITHER,
         calls: &[
-            PayCall::AnsweredDuringRead(PayAnswer::Pending),
-            PayCall::AnsweredDuringRead(PayAnswer::Unavailable),
+            (EITHER, PayCall::AnsweredDuringRead(PayAnswer::Pending)),
+            (EITHER, PayCall::AnsweredDuringRead(PayAnswer::Unavailable)),
+            (REPEAT, PayCall::AnsweredDuringRead(PayAnswer::Refused)),
         ],
         listed: MAYBE_PAID,
-        asked_for: AskedFor::Maker,
-        own_answer: None,
-        history: HistoryAnswer::Counts,
-        again: PayAgain::NotHandedOff,
-    },
-    Rule {
-        handoffs: REPEAT,
-        calls: &[PayCall::AnsweredDuringRead(PayAnswer::Refused)],
-        listed: MAYBE_PAID,
-        asked_for: AskedFor::Maker,
-        own_answer: None,
-        history: HistoryAnswer::Counts,
-        again: PayAgain::NotHandedOff,
-    },
-    // The own answer is one to the handoff that `maker` made, so none is given for another app
-    // (`Rail::handoff_answer`). The rest doesn't change with who asks: the payment made under
-    // the attempt's ID stays made (Paykit spec 7.1, No new attempt once paid).
-    Rule {
-        handoffs: EITHER,
-        calls: &[PayCall::AnsweredLate(PayAnswer::Paid)],
-        listed: NOTHING,
-        asked_for: AskedFor::AnotherApp,
-        own_answer: None,
-        history: HistoryAnswer::DoesNotCount,
-        again: PayAgain::NotCalled,
-    },
-    Rule {
-        handoffs: EITHER,
-        calls: &[PayCall::AnsweredLate(PayAnswer::Failed)],
-        listed: NOTHING,
-        asked_for: AskedFor::AnotherApp,
-        own_answer: None,
-        history: HistoryAnswer::Counts,
-        again: PayAgain::NotHandedOff,
-    },
-    Rule {
-        handoffs: FIRST,
-        calls: &[PayCall::AnsweredLate(PayAnswer::Refused)],
-        listed: NOTHING,
-        asked_for: AskedFor::AnotherApp,
         own_answer: None,
         history: HistoryAnswer::Counts,
         again: PayAgain::NotHandedOff,
@@ -531,40 +440,13 @@ mod tests {
         for call in calls {
             for &handoff in EITHER {
                 for &listed in ANYTHING {
-                    let of_maker = cases.iter().filter(|case| {
+                    let held = cases.iter().filter(|case| {
                         (case.handoff, case.call, case.listed) == (handoff, call, listed)
-                            && case.asked_for == AskedFor::Maker
                     });
                     let expected = usize::from(!left_out(handoff, call, listed));
-                    assert_eq!(
-                        of_maker.count(),
-                        expected,
-                        "{handoff:?} {call:?} {listed:?}"
-                    );
+                    assert_eq!(held.count(), expected, "{handoff:?} {call:?} {listed:?}");
                 }
             }
-        }
-    }
-
-    #[test]
-    fn test_rail_handoff_cases_for_another_app_differ_in_the_own_answer_alone() {
-        let cases = handoff_cases();
-        let (of_maker, of_another): (Vec<_>, Vec<_>) = cases
-            .into_iter()
-            .partition(|case| case.asked_for == AskedFor::Maker);
-        assert!(!of_another.is_empty());
-        for (index, case) in of_another.iter().enumerate() {
-            assert_eq!(case.own_answer, None, "{case:?}");
-            assert!(!of_another[..index].contains(case), "{case:?} twice");
-            let asked_by_maker = of_maker.iter().any(|other| {
-                let same = HandoffCase {
-                    asked_for: AskedFor::AnotherApp,
-                    own_answer: None,
-                    ..*other
-                };
-                other.own_answer.is_some() && same == *case
-            });
-            assert!(asked_by_maker, "{case:?}");
         }
     }
 }

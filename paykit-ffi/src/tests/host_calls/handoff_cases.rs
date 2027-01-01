@@ -8,7 +8,7 @@ use crate::{
 };
 use paykit_sdk::{
     rail::handoff_cases::{
-        handoff_cases, AskedFor, HandoffCase, HandoffKind, HistoryAnswer, Listed, PayAgain,
+        handoff_cases, payment, HandoffCase, HandoffKind, HistoryAnswer, Listed, PayAgain,
         PayAnswer, PayCall,
     },
     RailOutcome,
@@ -50,13 +50,6 @@ fn assert_unavailable<T: std::fmt::Debug>(answer: Result<T, RailError>, case: &H
     );
 }
 
-/// Let every task run until all of them wait, with no time passed.
-async fn settled() {
-    for _ in 0..100 {
-        tokio::task::yield_now().await;
-    }
-}
-
 /// One attempt of `WALLET`, paid at a scripted host.
 struct Attempt {
     id: AttemptId,
@@ -82,28 +75,11 @@ impl Attempt {
 
     /// Start a handoff as a command of the wallet.
     async fn hand_off(&self, handoff: HandoffKind) -> JoinHandle<Result<RailOutcome, RailError>> {
-        let payment = MethodPayment {
-            payer: PAYER.into(),
-            payee: vec![5; 32],
-            endpoint: "btc-lightning-bolt11".into(),
-            payload: "lnbc1".into(),
-            amount: Amount {
-                asset: "btc".into(),
-                value: "1".into(),
-            },
-            attempt_id: self.id.to_text(),
-            payment_reference: None,
-            user_started: true,
-            allowance_record_key: None,
-        };
-        let rail = self.rail.clone();
-        let first = match handoff {
-            HandoffKind::First => true,
-            HandoffKind::Repeat => false,
-        };
-        let call = tokio::spawn(as_command_of(WALLET, async move {
-            rail.hand_off(payment, PAYER, first).await
-        }));
+        let (rail, payment) = (self.rail.clone(), payment(self.id, handoff));
+        let call = tokio::spawn(as_command_of(
+            WALLET,
+            async move { rail.pay(payment).await },
+        ));
         settled().await;
         call
     }
@@ -172,13 +148,12 @@ async fn test_host_calls_rail_answers_every_handoff_case() {
         let lookups = host.lookups.load(Ordering::SeqCst);
         assert_eq!(lookups, usize::from(!not_asked), "{case:?}");
 
-        let app = match case.asked_for {
-            AskedFor::Maker => WALLET,
-            AskedFor::AnotherApp => [2; 16],
-        };
-        let own = rail.handoff_answer(attempt.id, app);
+        let own = rail.handoff_answer(attempt.id, WALLET);
         let expected = case.own_answer.map(|own| told(answer(own)));
         assert_eq!(own, expected, "{case:?}");
+        if case.call != PayCall::InFlight {
+            assert_eq!(rail.handoff_answer(attempt.id, [2; 16]), None, "{case:?}");
+        }
 
         let calls = host.pays();
         let called = match case.again {

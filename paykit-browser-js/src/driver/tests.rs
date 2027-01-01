@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::runtime::PAY_LIMIT_MS;
-use crate::testing::{paid, TestHost, TestMethod, TestRuntime};
+use crate::testing::{self, paid, TestHost, TestMethod, TestRuntime};
 use paykit_sdk::RailError;
 use std::collections::HashMap;
 use tokio::task::JoinHandle;
@@ -430,11 +430,15 @@ async fn test_driver_pay_without_a_handoff_tells_no_other_attempts_outcome() {
     // At once, and with its own answer.
     assert!(paying.is_finished());
     assert_eq!(paying.await.unwrap().unwrap(), None);
+    // The refusal of a first handoff is kept, whichever call made it.
+    w.host.answer(Err(testing::refused())).await;
+    assert_eq!(w.kept(), 1);
 }
 
 #[tokio::test]
-async fn test_driver_pay_that_repeats_a_handoff_waits_only_in_the_wallet() {
+async fn test_driver_pay_that_repeats_a_handoff_waits_outside_the_wallet_too() {
     let w = World::new();
+    w.resumes_to(Some(OPEN));
     let method = Arc::clone(&w.host.method);
     let pay = move || method.start(AttemptId::from_bytes(ATTEMPT));
     let paying = tokio::spawn(w.pay_with(false, pay));
@@ -442,8 +446,15 @@ async fn test_driver_pay_that_repeats_a_handoff_waits_only_in_the_wallet() {
     assert!(!paying.is_finished());
     w.note("call").await.unwrap().unwrap();
     w.host.runtime.settled().await;
-    assert!(paying.is_finished());
-    assert_eq!(paying.await.unwrap().unwrap(), Told::Open);
+    assert!(!paying.is_finished());
+    w.host.answer(Err(testing::refused())).await;
+    let told = Told::Later {
+        entry: Some(OPEN),
+        paid: false,
+    };
+    assert_eq!(paying.await.unwrap().unwrap(), told);
+    // The refusal says nothing of the handoff before it (Paykit spec 7.2).
+    assert_eq!(w.kept(), 0);
 }
 
 #[tokio::test]

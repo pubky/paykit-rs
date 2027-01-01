@@ -146,9 +146,8 @@ impl Flights {
     /// Run `pay` for `app`'s attempt, which pays for `payer`, as its own task and wait for it at
     /// most `limit`, and only until another command waits for the wallet
     /// ([`crate::wallet::called`]). A `Paid` kept for `app`'s attempt already answers it: then
-    /// `pay` is not run. `first` says that nothing was handed off for the attempt before
-    /// ([`paykit_sdk::RailPayment::first_handoff`]): only then is a late refusal kept, since one of
-    /// a repeat says nothing of the handoff before it (Paykit spec 7.2).
+    /// `pay` is not run. `first` is [`paykit_sdk::RailPayment::first_handoff`]: only then is a late
+    /// refusal kept (Paykit spec 7.2).
     pub(crate) async fn handoff<F>(
         &self,
         attempt: String,

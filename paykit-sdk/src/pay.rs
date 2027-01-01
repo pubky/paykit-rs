@@ -15874,15 +15874,14 @@ mod method_answer_table {
     #[test]
     fn test_method_answer_table_agrees_with_the_handoff_cases_of_a_rail() {
         use crate::rail::handoff_cases::{
-            handoff_cases, AskedFor, HistoryAnswer, Listed, PayAgain, PayAnswer, PayCall,
+            handoff_cases, HistoryAnswer, Listed, PayAgain, PayAnswer, PayCall,
         };
         let declaration = declared(true, true);
         let mut repeated = 0;
         for case in handoff_cases() {
             // An outcome given in time is journaled, and the running call's own `Pending` is
             // the row of `combined` for a history not asked.
-            if case.asked_for == AskedFor::AnotherApp
-                || matches!(case.call, PayCall::AnsweredInTime(_))
+            if matches!(case.call, PayCall::AnsweredInTime(_))
                 || case.history == HistoryAnswer::NotAsked
             {
                 continue;

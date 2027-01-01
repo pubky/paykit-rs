@@ -6,7 +6,8 @@ use super::*;
 use crate::flights::IN_FLIGHT_MS;
 use crate::runtime::PAY_LIMIT_MS;
 use crate::test_world::BOLT11;
-use crate::testing::{paid, TestHost, TestMethod, TestRuntime, ONCHAIN};
+use crate::testing::{paid, refused, TestHost, TestMethod, TestRuntime, ONCHAIN};
+use paykit_sdk::rail::handoff_cases::{payment, HandoffKind};
 use std::future::Future;
 use std::sync::atomic::Ordering;
 use tokio::task::JoinHandle;
@@ -31,11 +32,22 @@ impl World {
 
     /// Start a handoff of `attempt`: its first one, unless it was handed off before.
     async fn pay(&self, attempt: AttemptId) -> JoinHandle<Result<RailOutcome, RailError>> {
-        let (rail, method) = (Arc::clone(&self.rail), Arc::clone(&self.host.method));
-        let first = !method.paid_for().contains(&attempt);
-        let pay = move || method.start(attempt);
-        self.started(async move { rail.hand_off(attempt, first, pay).await })
-            .await
+        let handoff = if self.host.method.paid_for().contains(&attempt) {
+            HandoffKind::Repeat
+        } else {
+            HandoffKind::First
+        };
+        self.hand_off(attempt, handoff).await
+    }
+
+    /// Start the `handoff` of `attempt`.
+    async fn hand_off(
+        &self,
+        attempt: AttemptId,
+        handoff: HandoffKind,
+    ) -> JoinHandle<Result<RailOutcome, RailError>> {
+        let (rail, payment) = (Arc::clone(&self.rail), payment(attempt, handoff));
+        self.started(async move { rail.pay(payment).await }).await
     }
 
     /// Start a lookup of `attempt` in the history.
@@ -77,10 +89,6 @@ fn assert_unavailable<T: std::fmt::Debug>(answer: &Result<T, RailError>) {
         matches!(answer, Err(RailError::Unavailable(_))),
         "{answer:?}"
     );
-}
-
-fn refused() -> RailError {
-    RailError::Refused("not sent".into())
 }
 
 #[tokio::test]

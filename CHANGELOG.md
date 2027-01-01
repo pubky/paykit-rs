@@ -12,8 +12,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - In Rust, `RailPayment::first_handoff` tells a payment method whether a call of `pay` is the
   attempt's first or a repeat on a resume. A late refusal of the first means that no payment
   started, and one of a repeat says nothing of the call before it.
-- In Rust, `rail::handoff_cases` lists what a rail over a host's payment method must answer about a
-  handoff in each situation, for its tests. It needs the feature `test-support`.
+- In Rust, the module `rail::handoff_cases` is for the tests of a rail over a host's payment method.
+  `handoff_cases` lists what the rail must answer about a handoff in each situation, and `payment`
+  makes the `RailPayment` to call its `pay` with. It needs the feature `test-support`.
 
 ## [0.2.0-rc23] - 2027-01-01
 

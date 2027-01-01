@@ -130,6 +130,13 @@ async fn within<T>(call: impl Future<Output = T>) -> T {
         .expect("the call answered within its limit")
 }
 
+/// Let every task run until all of them wait, with no time passed.
+async fn settled() {
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn test_host_calls_lookup_past_its_limit_is_not_now() {
     let rail = stalled_rail();
@@ -224,9 +231,8 @@ async fn test_host_calls_running_pay_stops_counting_as_in_flight() {
     let limit = std::time::Duration::from_secs(1);
     let rail = stalled_rail().with_own_flights();
     let id = AttemptId::from_bytes([8; 16]);
-    // The rail's `pay` hands the host's call to its flights as this does; the SDK's payment
-    // record can't be built outside it. The host's `pay` never answers: past its limit the
-    // wallet stops waiting, possibly sent.
+    // The rail's `pay` hands the host's call to its flights as this does. The host's `pay` never
+    // answers: past its limit the wallet stops waiting, possibly sent.
     let never = std::future::pending::<Result<MethodOutcome, MethodError>>();
     let waited = within(
         rail.flights()
@@ -635,9 +641,7 @@ async fn kept_after_limit(
         within(flights.handoff("late-attempt".into(), app, PAYER, pay, limit, first)).await;
     assert!(matches!(waited, Waited::StillRunning));
     let _ = answered.send(answer);
-    for _ in 0..100 {
-        tokio::task::yield_now().await;
-    }
+    settled().await;
     flights.late("late-attempt")
 }
 
@@ -869,9 +873,7 @@ async fn rail_with_kept(attempt: AttemptId, answer: MethodOutcome) -> (Arc<Scrip
         .await;
     assert!(matches!(waited, Waited::StillRunning));
     let _ = answered.send(answer);
-    for _ in 0..100 {
-        tokio::task::yield_now().await;
-    }
+    settled().await;
     assert!(rail.flights().late(&attempt.to_text()).is_some());
     (host, rail)
 }
@@ -1292,9 +1294,7 @@ async fn handed_off_again(
             .handoff(attempt.to_text(), app, PAYER, again, limit, false),
     )
     .await;
-    for _ in 0..100 {
-        tokio::task::yield_now().await;
-    }
+    settled().await;
     (waited, ran.load(std::sync::atomic::Ordering::SeqCst))
 }
 
@@ -1377,9 +1377,7 @@ async fn test_host_calls_attempt_never_holds_two_answers() {
 
     let second = paid_at(&text, 1_000);
     assert!(answered.send(second.clone()).is_ok());
-    for _ in 0..100 {
-        tokio::task::yield_now().await;
-    }
+    settled().await;
     let kept = rail.flights().own_late(&text, &WALLET).unwrap().unwrap();
     assert_eq!(proof_and_time(&kept), proof_and_time(&second));
 }

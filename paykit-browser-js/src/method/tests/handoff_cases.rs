@@ -2,8 +2,7 @@
 
 use super::*;
 use paykit_sdk::rail::handoff_cases::{
-    handoff_cases, AskedFor, HandoffCase, HandoffKind, HistoryAnswer, Listed, PayAgain, PayAnswer,
-    PayCall,
+    handoff_cases, HandoffCase, HistoryAnswer, Listed, PayAgain, PayAnswer, PayCall,
 };
 use paykit_sdk::RailPaid;
 
@@ -37,13 +36,13 @@ async fn read_history(
     match case.handoff {
         HandoffKind::First => {}
         HandoffKind::Repeat => {
-            let earlier = w.pay(attempt).await;
+            let earlier = w.hand_off(attempt, HandoffKind::First).await;
             w.host.answer(answer(PayAnswer::Unavailable)).await;
             assert_unavailable(&earlier.await.unwrap());
         }
     }
     *w.host.method.history.lock().unwrap() = outcome(case.listed);
-    let call = w.pay(attempt).await;
+    let call = w.hand_off(attempt, case.handoff).await;
     if let PayCall::AnsweredInTime(in_time) = case.call {
         w.host.answer(answer(in_time)).await;
         assert_eq!(call.await.unwrap(), answer(in_time), "{case:?}");
@@ -86,12 +85,12 @@ async fn test_method_answers_every_handoff_case() {
         assert_eq!(w.rail.handoff_running(attempt), not_asked, "{case:?}");
         assert_eq!(w.lookups(), usize::from(!not_asked), "{case:?}");
 
-        let app = match case.asked_for {
-            AskedFor::Maker => WALLET,
-            AskedFor::AnotherApp => OTHER_WALLET,
-        };
-        let own = w.rail.handoff_answer(attempt, app);
+        let own = w.rail.handoff_answer(attempt, WALLET);
         assert_eq!(own, case.own_answer.map(answer), "{case:?}");
+        if case.call != PayCall::InFlight {
+            let others = w.rail.handoff_answer(attempt, OTHER_WALLET);
+            assert_eq!(others, None, "{case:?}");
+        }
 
         let calls = w.host.method.paid_for().len();
         let called = match case.again {
@@ -99,7 +98,7 @@ async fn test_method_answers_every_handoff_case() {
             PayAgain::NotCalled => 0,
             PayAgain::NotHandedOff => continue,
         };
-        w.pay(attempt).await;
+        w.hand_off(attempt, HandoffKind::Repeat).await;
         assert_eq!(w.host.method.paid_for().len(), calls + called, "{case:?}");
     }
 }
