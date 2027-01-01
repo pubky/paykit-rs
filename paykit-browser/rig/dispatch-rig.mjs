@@ -471,6 +471,12 @@ function endToEndHeaders(raw) {
   return pairs.filter(([name]) => !dropped.has(name.toLowerCase()));
 }
 
+// The service's own headers, without its CORS headers: it allows every origin (Dispatch wire
+// 7.1), and a browser refuses an answer with two access-control-allow-origin headers.
+function serviceHeaders(raw) {
+  return endToEndHeaders(raw).filter(([name]) => !/^access-control-/i.test(name));
+}
+
 // Destroys the browser's connection, as the rig's own doing rather than the client's.
 function cut(res) {
   cutByRig.add(res);
@@ -1061,7 +1067,7 @@ function forward(req, res, methodHits, lose = false, body = undefined) {
       reply.resume();
       return finished(reply, () => cut(res));
     }
-    const head = [...endToEndHeaders(reply.rawHeaders), ...corsHeaders(req)];
+    const head = [...serviceHeaders(reply.rawHeaders), ...corsHeaders(req)];
     res.writeHead(reply.statusCode, reply.statusMessage, head.flat());
     reply.once("error", () => {
       upstreamBroke = !clientClosed;
