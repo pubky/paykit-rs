@@ -244,6 +244,10 @@ jobs:
     needs: [version, package]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # npm's trusted publisher is bound to this environment. npm doesn't check
+    # the branch or tag: the environment's deployment rule is what limits
+    # publishing to `v*` tags.
+    environment: npm
     permissions:
       contents: read
       # npm trusted publishing and the provenance attestation.

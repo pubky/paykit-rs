@@ -117,6 +117,7 @@ describe('Package version', () => {
 describe('npm publish workflow', () => {
   type Job = {
     needs?: string | string[];
+    environment?: string;
     permissions?: Record<string, string>;
     steps: { uses?: string; with?: Record<string, unknown>; run?: string }[];
   };
@@ -151,6 +152,9 @@ describe('npm publish workflow', () => {
     );
     expect(setupNode).toBeDefined();
     expect(setupNode!.with).not.toHaveProperty('registry-url');
+    // npm's trusted publisher names this environment, whose deployment rule
+    // limits publishing to release tags.
+    expect(publish.environment).toBe('npm');
   });
 
   test('test_package_job_checks_contents_before_packing', () => {

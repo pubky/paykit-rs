@@ -25,20 +25,25 @@ run of Gradle Package publishes; a manual run of npm Package is a dry run.
   publisher to a package that already exists, so a maintainer with publish
   rights on the `@synonymdev` scope publishes the first version by hand:
   1. Download the `react-native-package` artifact of the npm Package run for the
-     latest release, and extract the tarball. The run builds and checks it before
-     the publish job starts, so it is there even if only that job failed.
+     latest release, and unzip the download to get the package's `.tgz`. Don't
+     unpack the `.tgz`: npm publishes it as it is. The run builds and checks it
+     before the publish job starts, so it is there even if only that job failed.
   2. Log in with `npm login`, then run
-     `npm publish <tarball> --ignore-scripts --access public --tag next`. A version
+     `npm publish <file>.tgz --ignore-scripts --access public --tag next`. A version
      published by hand has no provenance.
-  3. In the package's settings on npmjs.com, add the trusted publisher: GitHub
+  3. A repository administrator creates the `npm` environment in the repository
+     settings and limits its deployments to `v*` tags, with required reviewers if
+     wanted. npm doesn't check the branch or tag, so without that limit anyone who
+     can push a branch can publish.
+  4. In the package's settings on npmjs.com, add the trusted publisher: GitHub
      Actions, organization `pubky`, repository `paykit-rs`, workflow filename
-     `npm-publish.yml`, no environment. Allow direct `npm publish`; by default npm
-     allows only staged publishing.
-  4. Publish the next release within 2 days: npm expires a new trusted publisher
+     `npm-publish.yml`, environment `npm`. Allow direct `npm publish`; by default
+     npm allows only staged publishing.
+  5. Publish the next release within 2 days: npm expires a new trusted publisher
      unless a publish through it succeeds in that time. If it expired, delete it
      and add it again. The release needs a new version, because npm refuses a
      version that is already published.
-  5. Once that release is on npm, set the package's publishing access to require
+  6. Once that release is on npm, set the package's publishing access to require
      two-factor authentication and disallow tokens.
 - The `Package.swift` at the repository root is written by a release build, with
   that release's tag and archive checksum, and the release commit carries it with
@@ -188,9 +193,11 @@ minification. An app that minifies should run its own build against the AAR.
    npm trusted publishing and provenance. An alpha or candidate goes to the
    `next` dist-tag, so `latest` stays on the last final release. A manual run
    with the version or tag builds the same way but only runs
-   `npm publish --dry-run`. If a release run fails, re-run its failed jobs. An
-   `ENEEDAUTH` failure in the publish job means npm did not accept the run as the
-   package's trusted publisher: it is missing, expired or doesn't match (see
+   `npm publish --dry-run`. Start it from the release tag: its publish job also
+   runs in the `npm` environment, which refuses a run from a branch. If a release
+   run fails, re-run its failed jobs. An `ENEEDAUTH` failure in the publish job
+   means npm did not accept the run as the package's trusted publisher: it is
+   missing, expired or doesn't match (see
    [Before the first release](#before-the-first-release)).
 
 Never reuse a published tag or replace its artifacts. A correction needs
