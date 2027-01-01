@@ -7,6 +7,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc23] - 2027-01-01
+
+Twenty-third published build of Paykit v0.2, for integration work. It is not the launch build.
+
 ### The wallet
 
 - Removing many contacts in one call takes fewer requests when some of them aren't on the Dispatch's
