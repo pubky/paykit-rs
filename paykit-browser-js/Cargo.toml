@@ -28,6 +28,9 @@ futures-channel = "0.3.34"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# Wipes the sign-in secret and the buffer an enrollment's record is read into when they are
+# dropped. Already in the graph through paykit-browser and pubky-dispatch-core.
+zeroize = "1.9.1"
 
 # What `src/host.rs` calls the host's JavaScript with. `web-sys` for the type of the store's
 # wrapping key only.

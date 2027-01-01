@@ -26,6 +26,7 @@ use pubky_dispatch_core::records::{
 };
 use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::WalletError;
 
@@ -54,12 +55,18 @@ pub struct EnrollmentRequest {
     pub signed_request: Vec<u8>,
 }
 
-/// The app request, with the secret of the sign-in it is bound to.
+/// The app request, with the secret of the sign-in it is bound to, which is wiped on drop.
 #[derive(Serialize, Deserialize)]
 struct PendingRequest {
     signed: SignedDoc,
     #[serde(with = "serde_b64")]
     secret: [u8; 32],
+}
+
+impl Drop for PendingRequest {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
 }
 
 /// Where an enrollment is. It holds the app's keys, so it has no `Debug`.
@@ -96,7 +103,8 @@ impl State {
     }
 
     async fn read(store: &OwnedStoreHandle) -> Result<Option<Self>, WalletError> {
-        let Some(record) = store.get(RECORD_KEY).await? else {
+        // It holds the keys and the secret as text.
+        let Some(record) = store.get(RECORD_KEY).await?.map(Zeroizing::new) else {
             return Ok(None);
         };
         Ok(Some(
@@ -104,8 +112,23 @@ impl State {
         ))
     }
 
+    /// The most bytes the record takes: its texts of any length, and room for the member names
+    /// and the keys, secret, IDs and hashes of fixed length.
+    fn max_record_len(&self) -> usize {
+        let (request, claim) = match self {
+            Self::Pending { request, .. } => (request.as_ref(), &[][..]),
+            Self::Approved { request, claim, .. } => (Some(request), &claim[..]),
+            Self::Joined { .. } => (None, &[][..]),
+        };
+        let signed = request.map_or(0, |r| r.signed.body.len() + r.signed.sig.len());
+        512 + signed + claim.len().div_ceil(3) * 4
+    }
+
     async fn save(&self, store: &mut OwnedStoreHandle) -> Result<(), WalletError> {
-        let record = serde_json::to_vec(self).map_err(|_| StoreError::Corrupt)?;
+        // A buffer that grows leaves copies of the keys behind, so it has its full size from the
+        // start. The batch and the store own it from `put` on: this copy isn't wiped here.
+        let mut record = Vec::with_capacity(self.max_record_len());
+        serde_json::to_writer(&mut record, self).map_err(|_| StoreError::Corrupt)?;
         let mut batch = WriteBatch::new();
         batch
             .put(store.namespace(), RECORD_KEY, record)

@@ -493,6 +493,26 @@ async fn test_enrollment_is_over_once_joined() {
 }
 
 #[tokio::test]
+async fn test_enrollment_record_fits_the_buffer_it_is_written_to() {
+    async fn assert_fits(world: &World, state: &str) {
+        assert_eq!(world.state().await, state);
+        let len = world.record().await.len();
+        let store = world.page().open(REFERENCE).await.unwrap();
+        let max = State::read(&store).await.unwrap().unwrap().max_record_len();
+        assert!(len <= max, "{state}: {len} bytes, {max} at most");
+    }
+    let world = World::new();
+    world.page().begin(REFERENCE, wallet()).await.unwrap();
+    assert_fits(&world, "begun").await;
+    world.prepared().await;
+    assert_fits(&world, "prepared").await;
+    world.approved().await;
+    assert_fits(&world, "approved").await;
+    world.complete().await.unwrap();
+    assert_fits(&world, "joined").await;
+}
+
+#[tokio::test]
 async fn test_enrollment_unreadable_record_is_corrupt_and_kept() {
     let world = World::new();
     world.put_record(b"{}").await;
