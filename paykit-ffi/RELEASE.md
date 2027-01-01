@@ -30,11 +30,15 @@ run of Gradle Package publishes; a manual run of npm Package is a dry run.
      before the publish job starts, so it is there even if only that job failed.
   2. Log in with `npm login`, then run
      `npm publish <file>.tgz --ignore-scripts --access public --tag next`. A version
-     published by hand has no provenance.
+     published by hand has no provenance. npm also gives the first version of a
+     package the `latest` tag, so until the first final release `latest` names
+     this candidate and users should install `@next`.
   3. A repository administrator creates the `npm` environment in the repository
      settings and limits its deployments to `v*` tags, with required reviewers if
      wanted. npm doesn't check the branch or tag, so without that limit anyone who
-     can push a branch can publish.
+     can push a branch can publish. GitHub creates the environment without rules
+     if a run used it first, so check that the `v*` rule is there before adding
+     the trusted publisher.
   4. In the package's settings on npmjs.com, add the trusted publisher: GitHub
      Actions, organization `pubky`, repository `paykit-rs`, workflow filename
      `npm-publish.yml`, environment `npm`. Allow direct `npm publish`; by default
@@ -191,13 +195,14 @@ minification. An app that minifies should run its own build against the AAR.
    Android libraries and bindings with the production `ubrn.config.yaml`, runs
    `npm run pack:check` and publishes `@synonymdev/react-native-paykit` with
    npm trusted publishing and provenance. An alpha or candidate goes to the
-   `next` dist-tag, so `latest` stays on the last final release. A manual run
+   `next` dist-tag; `latest` moves only with a final release. A manual run
    with the version or tag builds the same way but only runs
    `npm publish --dry-run`. Start it from the release tag: its publish job also
-   runs in the `npm` environment, which refuses a run from a branch. If a release
-   run fails, re-run its failed jobs. An `ENEEDAUTH` failure in the publish job
-   means npm did not accept the run as the package's trusted publisher: it is
-   missing, expired or doesn't match (see
+   runs in the `npm` environment, which refuses a run from a branch. The run uses
+   the workflow file in that tag, so a change to the publish job can't be dry-run
+   before it is in a release tag. If a release run fails, re-run its failed jobs.
+   An `ENEEDAUTH` failure in the publish job means npm did not accept the run as
+   the package's trusted publisher: it is missing, expired or doesn't match (see
    [Before the first release](#before-the-first-release)).
 
 Never reuse a published tag or replace its artifacts. A correction needs
