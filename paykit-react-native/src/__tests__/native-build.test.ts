@@ -117,8 +117,9 @@ describe('Package version', () => {
 describe('npm publish workflow', () => {
   type Job = {
     needs?: string | string[];
+    environment?: string;
     permissions?: Record<string, string>;
-    steps: { uses?: string; run?: string }[];
+    steps: { uses?: string; with?: Record<string, unknown>; run?: string }[];
   };
   const workflow = load(
     read(repoRoot, '.github/workflows/npm-publish.yml')
@@ -139,6 +140,32 @@ describe('npm publish workflow', () => {
         expect(run ?? '').not.toMatch(/\bnpm (?:ci|install|i|run|pack)\b/);
       }
     }
+  });
+
+  test('test_publish_job_uses_trusted_publishing_only', () => {
+    // With a registry-url, setup-node writes a token placeholder that npm sends
+    // when no trusted publisher matches, which hides the missing login.
+    const publish = workflow.jobs.publish!;
+    expect(JSON.stringify(publish)).not.toMatch(
+      /\bsecrets\b|NODE_AUTH_TOKEN|NPM_TOKEN|NPM_CONFIG_/
+    );
+    const setupNode = publish.steps.find(({ uses }) =>
+      uses?.startsWith('actions/setup-node@')
+    );
+    expect(setupNode).toBeDefined();
+    expect(setupNode!.with).not.toHaveProperty('registry-url');
+    // npm's trusted publisher names this environment, whose deployment rule
+    // limits publishing to release tags.
+    expect(publish.environment).toBe('npm');
+  });
+
+  test('test_node_version_ships_npm_with_trusted_publishing', () => {
+    // Trusted publishing needs npm 11.5.1, first shipped with Node 24.5.0. The
+    // publish job takes its Node version from .nvmrc through the package job.
+    const version = read(packageDir, '.nvmrc').trim();
+    expect(version).toMatch(/^\d+\.\d+\.\d+$/);
+    const [major, minor] = version.split('.').map(Number);
+    expect(major! > 24 || (major === 24 && minor! >= 5)).toBe(true);
   });
 
   test('test_package_job_checks_contents_before_packing', () => {
