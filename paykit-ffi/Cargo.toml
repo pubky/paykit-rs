@@ -14,6 +14,9 @@ crate-type = ["lib", "cdylib", "staticlib"]
 
 [features]
 bindgen = ["uniffi/cli"]
+# For local development only: a wallet host that sends to a Dispatch on the developer's own machine
+# over plain HTTP (`WalletHost::new_local_development`). No published build enables it.
+local-dispatch = []
 test-wallet = ["dep:pubky-dispatch-harness"]
 
 [[bin]]
