@@ -43,10 +43,41 @@ JavaScript host, and do not get them.
   `FetchTransport::allowing_localhost_for_loopback_tests` also allows those names, for tests
   against a service on the local machine only; it exists only with the crate's test-only
   feature `test-support`, which no production build enables. The type's docs list what it
-  does and what it cannot do.
+  does and what it cannot do. For a Dispatch on your own machine, see
+  [Local development](#local-development).
 - `store::OpfsStore`: the Dispatch client's `StateStore` on the browser's Origin Private File
   System, with every snapshot sealed. See [Durable store](#durable-store) for what sealing
   protects and what it does not.
+
+### Local development
+
+`FetchTransport::for_local_development(config, origin, listener_port)` sends to a Dispatch on
+your own machine, with no TLS in front of it. It exists only with the crate's feature
+`local-dispatch`, which is off by default. Never ship a build that has it.
+
+`origin` is the origin the Dispatch is configured with, `https://localhost` or
+`https://localhost:<port>`. Requests are signed for it and sent to
+`http://127.0.0.1:<listener_port>`. Requests to any other Dispatch are
+`TransportError::Refused` before anything is sent.
+[The `paykit-ffi` README](../paykit-ffi/README.md#run-against-a-dispatch-on-your-own-machine)
+gives the Dispatch's settings.
+
+The page and the Dispatch need this:
+
+- **The page is served over plain HTTP from a loopback address,** such as
+  `http://127.0.0.1:<port>`. A browser may block plain HTTP requests from an `https` page.
+- **The Dispatch answers CORS.** It has to answer the preflight of the page's origin, and expose
+  `Dispatch-Service-Signature`, `Dispatch-Server-Time`, `Dispatch-Head` and `Retry-After` with
+  `Access-Control-Expose-Headers`. Check that your Dispatch does, or put a local proxy that does
+  in front of it and give the proxy's port as `listener_port`. Only a page opened at exactly
+  `http://127.0.0.1:<listener_port>` needs no CORS: to a browser,
+  `http://localhost:<listener_port>` is another origin.
+- **A Content Security Policy allows the listener.** If the page has one, its `connect-src`
+  lists `http://127.0.0.1:<listener_port>`, not the `https://localhost` origin.
+
+`FetchTransport::allowing_localhost_for_loopback_tests` is not for this. It still sends over
+`https`, so the local service needs a certificate the browser accepts, and it also reaches
+public Dispatches. It is for this repository's test rigs.
 
 ## Durable store
 
@@ -585,8 +616,10 @@ There are fifteen test targets, and the library has unit tests. Five of the targ
 `tests/fetch_transport/`, `tests/dispatch_flow/`, `tests/transport_faults/`,
 `tests/dispatch_faults/` and `tests/dispatch_http/`, are network targets: they need a real Dispatch
 service, and run only as [Run the network tests](#run-the-network-tests) describes. The others
-need no network, no database and no service. The hosted harness in `rig/harness/` is not a
-test target: see [Hosting](#hosting) and [Run the hosted harness](#run-the-hosted-harness).
+need no database, no service and no network beyond the local machine: one test in `tests/host/`
+sends a request to the test runner's own server, which serves the page. The hosted harness in
+`rig/harness/` is not a test target: see [Hosting](#hosting) and
+[Run the hosted harness](#run-the-hosted-harness).
 
 The tests in `tests/vectors/` check every file of Paykit's normative vectors,
 `specs/v0.2/vectors/`, with paykit-lib's own vector checks: the target compiles the sources of
@@ -694,8 +727,11 @@ In a browser they check that:
   one label, a name that is or ends in `local`, `internal`, `home.arpa`, `lan`, `home`,
   `corp`, `private` or `intranet`, and a request `fetch` would not send as signed. The
   loopback test transport allows the local machine names, but only over `https`, on allowed
-  ports, and never a private address literal or another local network name. No request in
-  these tests reaches the network.
+  ports, and never a private address literal or another local network name;
+- the transport for local development takes only an `https://localhost` origin and a listener
+  port other than 0, refuses every other origin before it calls `fetch`, and reaches its
+  listener over plain HTTP. That one request goes to the test runner's own server; no other
+  request in these tests is sent.
 
 The test in `tests/panic_report.rs` checks that `install_panic_hook` writes a panic, with its
 message and source location, to `console.error`, and then runs the panic hook installed before

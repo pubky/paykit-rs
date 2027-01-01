@@ -1,5 +1,5 @@
 //! What the host tests share: the browser's monotonic clock, polling by hand, waiting for the
-//! event loop, and a spy on `setTimeout`.
+//! event loop, the port of the server the page came from, and a spy on `setTimeout`.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -46,6 +46,21 @@ pub async fn next_task() {
             .unwrap();
     });
     JsFuture::from(promise).await.unwrap();
+}
+
+/// The port of the test runner's server, which serves this page or worker over plain HTTP on
+/// 127.0.0.1. It comes from the location's origin, which a worker started from a `blob:` URL
+/// also has.
+pub fn page_server_port() -> u16 {
+    let location = Reflect::get(&js_sys::global(), &"location".into()).unwrap();
+    let origin = Reflect::get(&location, &"origin".into())
+        .unwrap()
+        .as_string()
+        .unwrap();
+    origin
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_else(|| panic!("the page is served from {origin}"))
 }
 
 /// Replaces the global `setTimeout` and `clearTimeout`, and returns an object with

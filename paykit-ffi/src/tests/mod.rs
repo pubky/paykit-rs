@@ -18,6 +18,8 @@ mod host_calls;
 mod late_answer;
 mod leave;
 mod lists;
+#[cfg(feature = "local-dispatch")]
+mod local_dispatch;
 mod lookups;
 mod method;
 mod opaque;
