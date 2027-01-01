@@ -42,8 +42,9 @@ use crate::method::{EndpointSupport, HostRail, PaymentMethod};
 /// - `verify(proof)`: the payment's verified time in Unix milliseconds, or null;
 /// - `paidBy(proof, sender)`: true or false. Needed only for an endpoint with `statesPayer`.
 ///
-/// The first three answer at once, never with a promise. The wallet waits 30 seconds for `pay`,
-/// which goes on after that, and 10 for the others.
+/// The first three answer at once, never with a promise. The call that pays waits 30 seconds for
+/// `pay`, which goes on after that. No other call of the wallet waits for `pay`, so its promise may
+/// itself await one. The wallet waits 10 seconds for the others, and no longer once it closes.
 ///
 /// An error with the `code` `"NotSubmitted"` says that nothing was and nothing will be submitted,
 /// and one with `"InvalidSelection"` that the endpoints can't be chosen from. Every other error,

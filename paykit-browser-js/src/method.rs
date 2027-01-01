@@ -7,7 +7,10 @@
 //! ([`Rail::payment`]).
 
 use std::collections::BTreeSet;
+use std::future::{poll_fn, Future};
+use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::Poll;
 
 use paykit_lib::amount::MAX_FRACTION_DIGITS;
 use paykit_sdk::rail::ProofCheck;
@@ -20,8 +23,8 @@ use pubky_dispatch_client::transport::BoxFuture;
 use serde_json::{Map, Value};
 
 use crate::error::WalletError;
-use crate::flights::{AppId, Flights, Handoff, Waited};
-use crate::runtime::{in_callback, within, Runtime, HOST_CALL_LIMIT_MS};
+use crate::flights::{AppId, Flights, Handoff, StillPaying, Waited};
+use crate::runtime::{in_callback, within, Runtime, Signal, HOST_CALL_LIMIT_MS};
 
 /// The host's payment method. What it declares and the endpoints it pays are given to
 /// [`HostRail::new`], once.
@@ -56,7 +59,8 @@ pub trait PaymentMethod: Send + Sync {
     ) -> Result<Option<PaymentAmount>, RailError>;
 
     /// Pay, with the attempt ID as the idempotency key ([`Rail::pay`]). The call runs to its end,
-    /// however long the wallet waits for it.
+    /// however long the wallet waits for it: at most 30 seconds, and only while no other call
+    /// waits for the wallet. So it may itself await a wallet call, once this has returned.
     fn pay(&self, payment: RailPayment) -> BoxFuture<'static, Result<RailOutcome, RailError>>;
 
     /// The payment made under `attempt`, `None` only when `pay` was never called with it: that
@@ -131,6 +135,8 @@ struct Payer {
     app: AppId,
     /// Whether a call that pays runs. Any other call only repeats a handoff.
     pays: bool,
+    /// The `pay` that call left running, as another call waited for the wallet.
+    left: Option<StillPaying>,
 }
 
 /// The [`Rail`] of a wallet, on the host's [`PaymentMethod`]. It pays only while the
@@ -142,6 +148,10 @@ pub struct HostRail {
     runtime: Arc<dyn Runtime>,
     flights: Flights,
     payer: Mutex<Option<Payer>>,
+    /// Set while another call waits for the wallet.
+    called: Signal,
+    /// Set once the wallet has closed.
+    closed: Signal,
 }
 
 impl HostRail {
@@ -167,6 +177,8 @@ impl HostRail {
             runtime,
             flights: Flights::of_worker(),
             payer: Mutex::new(None),
+            called: Signal::default(),
+            closed: Signal::default(),
         })
     }
 
@@ -191,7 +203,18 @@ impl HostRail {
 
     /// Pay for the wallet `app` from now on.
     pub(crate) fn opened(&self, app: AppId) {
-        *self.payer() = Some(Payer { app, pays: false });
+        self.called.set(false);
+        self.closed.set(false);
+        *self.payer() = Some(Payer {
+            app,
+            pays: false,
+            left: None,
+        });
+    }
+
+    /// Say whether another call waits for the wallet, which ends the wait for a `pay`.
+    pub(crate) fn set_called(&self, called: bool) {
+        self.called.set(called);
     }
 
     /// Say whether the wallet's call from now on is one that pays.
@@ -201,8 +224,14 @@ impl HostRail {
         }
     }
 
-    /// Start no payment any more, and end the wait for one that runs.
+    /// Take the `pay` that the wallet's call, one that pays, left running.
+    pub(crate) fn left_paying(&self) -> Option<StillPaying> {
+        self.payer().as_mut()?.left.take()
+    }
+
+    /// Start no payment and no lookup any more, and end the wait for those that run.
     pub(crate) fn closed(&self) {
+        self.closed.set(true);
         if let Some(payer) = self.payer().take() {
             self.flights.stop_waiting(&payer.app);
         }
@@ -225,30 +254,51 @@ impl HostRail {
                 "the payment method can't look up a payment by its attempt ID".into(),
             ));
         }
-        let handoff = self.payer().as_ref().map(|payer| Handoff {
-            attempt,
-            app: payer.app,
-            first: payer.pays,
+        let handoff = self.payer().as_mut().map(|payer| {
+            // One that an earlier handoff of the same call left isn't the payment it answers.
+            payer.left = None;
+            Handoff {
+                attempt,
+                app: payer.app,
+                first: payer.pays,
+            }
         });
         let Some(handoff) = handoff else {
             return Err(unavailable("the wallet is closed"));
         };
         let pay = || in_callback(pay);
-        match self.flights.handoff(&self.runtime, handoff, pay).await {
-            Waited::Answered(answer) => answer,
-            Waited::AlreadyRunning => Ok(RailOutcome::Pending),
-            Waited::StillRunning => Err(unavailable(
-                "the payment method still pays; its answer is recorded when it comes",
-            )),
+        let flights = &self.flights;
+        let waited = flights.handoff(&self.runtime, handoff, &self.called, pay);
+        match waited.await {
+            Waited::Answered(answer) => return answer,
+            Waited::AlreadyRunning => return Ok(RailOutcome::Pending),
+            Waited::Called(paying) => {
+                // A payment that is only resumed has no call that waits for it.
+                if let Some(payer) = self.payer().as_mut().filter(|payer| payer.pays) {
+                    payer.left = Some(paying);
+                }
+            }
+            Waited::StillRunning => {}
         }
+        Err(unavailable(
+            "the payment method still pays; its answer is recorded when it comes",
+        ))
     }
 
-    /// Wait for a lookup at the host, which makes no payment.
+    /// Make a lookup at the host, which makes no payment, and wait for it. Once the wallet closes
+    /// it has no answer, which is never one that there is no such payment, and no other is made.
     async fn lookup<T>(
         &self,
-        call: BoxFuture<'static, Result<T, RailError>>,
+        call: impl FnOnce() -> BoxFuture<'static, Result<T, RailError>>,
     ) -> Result<T, RailError> {
-        within(&*self.runtime, HOST_CALL_LIMIT_MS, call)
+        let mut answer = pin!(async { in_callback(call).await });
+        let answer = poll_fn(|cx| {
+            if self.closed.poll(cx).is_ready() {
+                return Poll::Ready(Err(unavailable("the wallet is closed")));
+            }
+            answer.as_mut().poll(cx)
+        });
+        within(&*self.runtime, HOST_CALL_LIMIT_MS, answer)
             .await
             .unwrap_or_else(|| Err(unavailable("the payment method did not answer in time")))
     }
@@ -308,8 +358,7 @@ impl Rail for HostRail {
                 return Err(unavailable("the payment method still pays"));
             }
             let before = self.flights.standing(&idempotency_key);
-            let call = in_callback(|| self.method.payment(idempotency_key));
-            let listed = self.lookup(call).await?;
+            let listed = self.lookup(|| self.method.payment(idempotency_key)).await?;
             // The wallet may have recorded a `Paid` meanwhile, so one kept before counts too.
             let after = self.flights.standing(&idempotency_key);
             let answered = before.paid || after.paid || (before.running && !after.running);
@@ -341,7 +390,7 @@ impl Rail for HostRail {
     }
 
     fn verify(&self, check: ProofCheck) -> BoxFuture<'_, Result<Option<u64>, RailError>> {
-        Box::pin(async move { self.lookup(in_callback(|| self.method.verify(check))).await })
+        Box::pin(self.lookup(|| self.method.verify(check)))
     }
 
     fn settlement_id(
@@ -377,10 +426,7 @@ impl Rail for HostRail {
         check: ProofCheck,
         sender: [u8; 32],
     ) -> BoxFuture<'_, Result<bool, RailError>> {
-        Box::pin(async move {
-            let call = in_callback(|| self.method.paid_by(check, sender));
-            self.lookup(call).await
-        })
+        Box::pin(self.lookup(move || self.method.paid_by(check, sender)))
     }
 }
 

@@ -8,16 +8,22 @@
 //! random, so one record serves every wallet of the worker, also one closed and opened again
 //! while a `pay` runs.
 //!
+//! The wallet waits for a `pay` only while no other call waits for the wallet. From then on the
+//! attempt is as one past the limit, and the call that pays waits outside ([`StillPaying`]).
+//!
 //! Everything here is in memory. After the worker ends, the method's history alone answers.
 
 use std::collections::HashMap;
+use std::future::{poll_fn, Future};
+use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::task::Poll;
 
 use futures_channel::oneshot;
 use paykit_sdk::{AttemptId, RailError, RailOutcome};
 use pubky_dispatch_client::transport::BoxFuture;
 
-use crate::runtime::{within, Runtime, PAY_LIMIT_MS};
+use crate::runtime::{before, within, Runtime, Signal, PAY_LIMIT_MS};
 
 /// What the method's `pay` answered.
 pub(crate) type Answer = Result<RailOutcome, RailError>;
@@ -48,6 +54,8 @@ struct Running {
     in_flight: bool,
     /// The wallet, while it still waits for the answer.
     waiting: Option<oneshot::Sender<Answer>>,
+    /// The call that pays, while it waits outside the wallet ([`StillPaying::ended`]).
+    outside: Option<oneshot::Sender<bool>>,
 }
 
 /// An answer kept until the journal of its wallet holds it: `Paid`, `Failed`, or the refusal of
@@ -87,8 +95,28 @@ pub(crate) enum Waited {
     Answered(Answer),
     /// The payment may have been sent. A late answer will be kept.
     StillRunning,
+    /// As [`Self::StillRunning`], before the limit: another call waits for the wallet.
+    Called(StillPaying),
     /// The attempt's `pay` runs already, and wasn't called again.
     AlreadyRunning,
+}
+
+/// A `pay` that runs on after its wallet went on to another call.
+pub(crate) struct StillPaying {
+    pub(crate) attempt: AttemptId,
+    /// The wallet's own limit for it, which goes on.
+    limit: BoxFuture<'static, ()>,
+    ended: oneshot::Receiver<bool>,
+}
+
+impl StillPaying {
+    /// Wait for the `pay` to end, until the limit: `None` when it still runs then. Otherwise
+    /// whether it paid. The settle that records its answer is in the wallet's queue by then. A
+    /// wallet that closes ends the wait as a `pay` without an answer does.
+    pub(crate) async fn ended(mut self) -> Option<bool> {
+        let ended = before(&mut self.limit, self.ended).await?;
+        Some(ended.unwrap_or(false))
+    }
 }
 
 /// What this worker knows of one attempt's `pay`.
@@ -111,12 +139,14 @@ impl Flights {
     }
 
     /// Make `handoff` with `pay`, as its own task, and wait for it at most [`PAY_LIMIT_MS`], or
-    /// until [`Self::stop_waiting`]. A `Paid` kept for the same wallet's attempt already answers
-    /// it, and `pay` isn't called (Paykit spec 7.1, No new attempt once paid).
+    /// until `called` is set or [`Self::stop_waiting`]. A `Paid` kept for the same wallet's
+    /// attempt already answers it, and `pay` isn't called (Paykit spec 7.1, No new attempt once
+    /// paid).
     pub(crate) async fn handoff(
         &self,
         runtime: &Arc<dyn Runtime>,
         handoff: Handoff,
+        called: &Signal,
         pay: impl FnOnce() -> BoxFuture<'static, Answer>,
     ) -> Waited {
         let attempt = handoff.attempt;
@@ -141,6 +171,7 @@ impl Flights {
                 handoff,
                 in_flight: true,
                 waiting: Some(waiting),
+                outside: None,
             };
             state.running.insert(attempt, running);
         }
@@ -162,29 +193,46 @@ impl Flights {
             // Told as `flight` is dropped.
             flight.answer.replace(answer);
         }));
-        match within(&**runtime, PAY_LIMIT_MS, &mut answered).await {
-            Some(Ok(answer)) => return Waited::Answered(answer),
+        let mut limit = runtime.sleep(PAY_LIMIT_MS);
+        let answer_or_call = poll_fn(|cx| match Pin::new(&mut answered).poll(cx) {
+            Poll::Ready(answer) => Poll::Ready(Some(answer)),
+            Poll::Pending => called.poll(cx).map(|()| None),
+        });
+        let called = match before(&mut limit, answer_or_call).await {
+            Some(Some(Ok(answer))) => return Waited::Answered(answer),
             // Nobody answers this wait any more.
-            Some(Err(oneshot::Canceled)) => return Waited::StillRunning,
-            None => {}
-        }
+            Some(Some(Err(oneshot::Canceled))) => return Waited::StillRunning,
+            Some(None) => true,
+            None => false,
+        };
         let mut state = self.state();
-        if let Some(running) = state.running.get_mut(&attempt) {
-            running.waiting = None;
+        let Some(running) = state.running.get_mut(&attempt) else {
+            // It answered meanwhile.
+            return match answered.try_recv() {
+                Ok(Some(answer)) => Waited::Answered(answer),
+                _ => Waited::StillRunning,
+            };
+        };
+        running.waiting = None;
+        if !called {
             return Waited::StillRunning;
         }
-        // It answered meanwhile.
-        match answered.try_recv() {
-            Ok(Some(answer)) => Waited::Answered(answer),
-            _ => Waited::StillRunning,
-        }
+        let (outside, ended) = oneshot::channel();
+        running.outside = Some(outside);
+        Waited::Called(StillPaying {
+            attempt,
+            limit,
+            ended,
+        })
     }
 
-    /// End the waits for the running `pay` calls of `app`. The calls go on.
+    /// End the waits for the running `pay` calls of `app`, also those outside the wallet. The
+    /// calls go on.
     pub(crate) fn stop_waiting(&self, app: &AppId) {
         for running in self.state().running.values_mut() {
             if running.handoff.app == *app {
                 running.waiting = None;
+                running.outside = None;
             }
         }
     }
@@ -241,7 +289,8 @@ impl Flights {
     }
 
     /// The `pay` of `attempt` ended, with no answer when its task was dropped. Its answer goes to
-    /// the wallet that waits, or is kept if it decides, and that wallet settles.
+    /// the wallet that waits, or is kept if it decides, and that wallet settles. A call that waits
+    /// outside is told last, so what it asks the wallet then goes behind that settle.
     fn ended(&self, attempt: &AttemptId, answer: Option<Answer>) {
         let mut state = self.state();
         let Some(running) = state.running.remove(attempt) else {
@@ -261,6 +310,7 @@ impl Flights {
             Some(Err(RailError::Refused(_))) => first,
             _ => false,
         };
+        let paid = matches!(late, Some(Ok(RailOutcome::Paid(_))));
         if let Some(answer) = late.filter(|_| decides) {
             state.late.insert(*attempt, Late { app, answer });
         }
@@ -268,6 +318,9 @@ impl Flights {
         drop(state);
         if let Some(wake) = wake {
             wake();
+        }
+        if let Some(outside) = running.outside {
+            let _ = outside.send(paid);
         }
     }
 }

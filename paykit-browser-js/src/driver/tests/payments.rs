@@ -5,6 +5,7 @@ use super::*;
 use crate::flights::IN_FLIGHT_MS;
 use crate::test_world::World as Requested;
 use paykit_sdk::{PayOptions, PayOutcome, PaykitConfig, RequestStatus};
+use std::sync::atomic::Ordering;
 
 /// A wallet with a request to pay, and its payment method.
 struct Payer {
@@ -45,12 +46,17 @@ impl Payer {
     /// Start to pay the request.
     async fn pay(&self) -> JoinHandle<Result<PayOutcome, WalletError>> {
         let request = self.world.request;
-        let call = self.driver.pay(move |wallet| {
-            Box::pin(async move {
-                let paid = wallet.pay_request(&request, PayOptions::default()).await;
-                Ok(paid.outcome?)
-            })
-        });
+        let call = self.driver.pay(
+            move |wallet| {
+                Box::pin(async move {
+                    let paid = wallet.pay_request(&request, PayOptions::default()).await;
+                    Ok(paid.outcome?)
+                })
+            },
+            |wallet, attempt, _| {
+                Box::pin(async move { wallet.payment_outcome(&attempt).await.ok().flatten() })
+            },
+        );
         let call = tokio::spawn(call);
         self.host.runtime.settled().await;
         call
@@ -93,6 +99,26 @@ async fn test_driver_payment_answered_in_time_is_paid() {
     let outcome = call.await.unwrap().unwrap();
     assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
     assert_eq!(p.status().await, RequestStatus::Paid);
+}
+
+#[tokio::test]
+async fn test_driver_payment_that_gave_way_is_made_once_and_told_paid() {
+    let p = Payer::new().await;
+    let call = p.pay().await;
+    // No time passes here. Neither a resume nor another payment of the request pays again.
+    assert_eq!(p.status().await, RequestStatus::BeingPaidHere);
+    p.resume().await;
+    let again = p.pay().await.await.unwrap();
+    assert!(!matches!(again, Ok(PayOutcome::Paid { .. })), "{again:?}");
+    assert!(!call.is_finished());
+    p.host.answer(Ok(paid())).await;
+    let outcome = call.await.unwrap().unwrap();
+    let PayOutcome::Paid { attempt_id, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(p.status().await, RequestStatus::Paid);
+    assert_eq!(p.host.method.paid_for(), [attempt_id]);
+    assert_eq!(p.host.flights.late_of(&p.app), []);
 }
 
 #[tokio::test]
@@ -150,5 +176,24 @@ async fn test_driver_payment_left_by_a_closed_wallet_is_recorded_once_it_is_open
     assert_eq!(p.journaled(attempt).await, Some(OPEN));
     p.host.answer(Ok(paid())).await;
     assert_eq!(p.journaled(attempt).await, Some(PAID));
+    assert_eq!(p.host.method.paid_for(), [attempt]);
+}
+
+#[tokio::test]
+async fn test_driver_close_ends_a_resume_that_looks_a_payment_up() {
+    let mut p = Payer::new().await;
+    let attempt = p.left_paying().await;
+    p.host.runtime.pass(IN_FLIGHT_MS).await;
+    let (_never, gate) = oneshot::channel();
+    *p.host.method.lookup_gate.lock().unwrap() = Some(gate);
+    let resume = p.driver.call(|wallet| Wallet::resume_payments(wallet));
+    let resume = tokio::spawn(resume);
+    p.host.runtime.settled().await;
+    assert_eq!(p.host.method.lookups.load(Ordering::SeqCst), 1);
+    assert!(!resume.is_finished());
+    // No time passes here. A lookup without an answer isn't one that there is no such payment.
+    p.reopen().await;
+    resume.await.unwrap().unwrap();
+    assert_eq!(p.journaled(attempt).await, Some(OPEN));
     assert_eq!(p.host.method.paid_for(), [attempt]);
 }

@@ -51,10 +51,16 @@ identity secret.
 
 - Calls run one after the other, in the order they were made. A read of the feed ends early when
   another call waits, and the next read goes on from there.
+- The wallet waits for the payment method's `pay` only while no other call waits. Then it goes on,
+  and the call that pays waits outside the wallet for the rest of the 30 seconds. If the method
+  answers in that time, the call reads the outcome once the wallet had its turn to record it.
+  Otherwise the payment stays pending, as after any `pay` that takes longer.
 - A call made before a host callback has returned is refused as `Reentrant`: the wallet waits
-  for that callback.
-- Closing answers every waiting call with `Closed`. The call under way ends first, and then the
-  store is released.
+  for that callback. What the callback goes on with later is an ordinary call, which waits for its
+  turn. So the promise of `pay` may await one, but that of another callback may not: the wallet
+  waits for it up to its limit.
+- Closing answers every waiting call with `Closed`. The call under way ends first, without waiting
+  for the payment method, and then the store is released.
 
 The driver doesn't yet make the requests that the SDK leaves to its host (`Paykit::work_due`), so
 messages a call queues aren't sent, and senders a received message waits for aren't looked up.
@@ -86,8 +92,9 @@ the method's history has nothing of it, so:
   last loaded. If it can't tell, it throws.
 - While a `pay` may still submit, its attempt isn't handed off again, and a history that has
   nothing of it counts as no answer.
-- An answer that comes after the 30 seconds is the method's answer to that handoff, never its
-  history. The driver records it in its turn, and keeps it until the wallet's journal holds it.
+- An answer that comes after the wallet stopped waiting is the method's answer to that handoff,
+  never its history. The driver records it in its turn, and keeps it until the wallet's journal
+  holds it.
 
 The record of running calls is in the worker's memory. After the worker ends, the method's history
 alone answers.

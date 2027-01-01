@@ -1,9 +1,9 @@
 //! The one owner of a wallet in its worker ([`Driver`]).
 //!
 //! The SDK's `Paykit` takes one call at a time. The driver holds it, and runs the page's calls in
-//! the order they were made. A read of the feed ends early when another call waits. When the
-//! payment method's `pay` answers after the wallet stopped waiting for it, the answer is recorded
-//! through the same queue, in its turn (Paykit spec 7.2).
+//! the order they were made. A read of the feed ends early when another call waits, and so does
+//! the wait for the payment method's `pay`. When that answers after the wallet stopped waiting for
+//! it, the answer is recorded through the same queue, in its turn (Paykit spec 7.2).
 
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
@@ -137,6 +137,7 @@ impl<W> Shared<W> {
             return Err(WalletError::Closed);
         }
         state.queue.push_back((command, waiting));
+        self.rail.set_called(true);
         if let Some(worker) = state.worker.take() {
             worker.wake();
         }
@@ -180,6 +181,7 @@ impl<W> Shared<W> {
                     return Poll::Ready(None);
                 }
                 if let Some((command, _)) = state.queue.pop_front() {
+                    self.rail.set_called(!state.queue.is_empty());
                     return Poll::Ready(Some(command));
                 }
                 state.worker = Some(cx.waker().clone());
@@ -190,6 +192,38 @@ impl<W> Shared<W> {
             }
         })
         .await
+    }
+}
+
+impl<W: Wallet> Shared<W> {
+    /// Queue `call`, and give its answer.
+    fn queue<T, F>(
+        &self,
+        call: F,
+        pays: bool,
+        waiting: Option<WaitingCall>,
+    ) -> impl Future<Output = Result<T, WalletError>> + Send
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+    {
+        let (answer, answered) = oneshot::channel();
+        let job: Job<W> = Box::new(|wallet| {
+            Box::pin(async move {
+                // The caller may have gone.
+                let _ = answer.send(call(wallet).await);
+            })
+        });
+        let admitted = if pays && !self.rail.declaration().history {
+            Err(WalletError::PaymentMethodWithoutLookup)
+        } else {
+            refuse_reentry()
+        };
+        let queued = admitted.and_then(|()| self.push(Command::Call { job, pays }, waiting));
+        async move {
+            queued?;
+            answered.await.map_err(|_| WalletError::Closed)?
+        }
     }
 }
 
@@ -252,22 +286,68 @@ impl<W: Wallet> Driver<W> {
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
-        self.queue(call, false, Some(self.shared.waiting.add()))
+        let waiting = self.shared.waiting.add();
+        self.shared.queue(call, false, Some(waiting))
     }
 
     /// As [`Self::call`], for a call that makes a payment. A call that only resumes payments is
     /// none: the method's refusal to repeat a handoff says nothing of the handoff before it
     /// (Paykit spec 7.2).
     ///
+    /// The wallet waits for the method's `pay` only while no other call waits for the wallet. Then
+    /// it goes on, `call` answers as for a `pay` past its limit, and this waits outside the wallet
+    /// for the rest of the 30 seconds. If `pay` ends in that time, `outcome` reads in its turn what
+    /// became of the attempt it is given, after the wallet had its turn to record it, and what it
+    /// gives is the answer in place of that of `call`. Its last argument says whether the method
+    /// answered `Paid`: the journal may not show that yet, and the payment must not be told as
+    /// failed then. The answer of `call` stands when `pay` takes longer, when the wallet closes
+    /// first, and when `outcome` gives `None`. A caller that drops the future cancels neither the
+    /// payment nor its record.
+    ///
     /// # Errors
     ///
     /// As [`Self::call`], and [`WalletError::PaymentMethodWithoutLookup`].
-    pub fn pay<T, F>(&self, call: F) -> impl Future<Output = Result<T, WalletError>> + Send
+    pub fn pay<T, F, O>(
+        &self,
+        call: F,
+        outcome: O,
+    ) -> impl Future<Output = Result<T, WalletError>> + Send
     where
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+        O: for<'a> FnOnce(&'a mut W, AttemptId, bool) -> BoxFuture<'a, Option<T>> + Send + 'static,
     {
-        self.queue(call, true, Some(self.shared.waiting.add()))
+        let shared = Arc::clone(&self.shared);
+        let rail = Arc::clone(&shared.rail);
+        let told = shared.queue(
+            |wallet| {
+                Box::pin(async move {
+                    let told = call(wallet).await;
+                    Ok((told, rail.left_paying()))
+                })
+            },
+            true,
+            Some(shared.waiting.add()),
+        );
+        async move {
+            let (told, left) = told.await?;
+            let Some(left) = left else {
+                return told;
+            };
+            let attempt = left.attempt;
+            let Some(paid) = left.ended().await else {
+                return told;
+            };
+            let read = shared.queue(
+                move |wallet| Box::pin(async move { Ok(outcome(wallet, attempt, paid).await) }),
+                false,
+                Some(shared.waiting.add()),
+            );
+            match read.await {
+                Ok(Some(outcome)) => Ok(outcome),
+                _ => told,
+            }
+        }
     }
 
     /// As [`Self::call`], for a read of the feed, which has to end soon once one of the calls it
@@ -280,36 +360,8 @@ impl<W: Wallet> Driver<W> {
             + 'static,
     {
         let waiting = self.shared.waiting.clone();
-        self.queue(|wallet| call(wallet, waiting), false, None)
-    }
-
-    fn queue<T, F>(
-        &self,
-        call: F,
-        pays: bool,
-        waiting: Option<WaitingCall>,
-    ) -> impl Future<Output = Result<T, WalletError>> + Send
-    where
-        T: Send + 'static,
-        F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
-    {
-        let (answer, answered) = oneshot::channel();
-        let job: Job<W> = Box::new(|wallet| {
-            Box::pin(async move {
-                // The caller may have gone.
-                let _ = answer.send(call(wallet).await);
-            })
-        });
-        let admitted = if pays && !self.shared.rail.declaration().history {
-            Err(WalletError::PaymentMethodWithoutLookup)
-        } else {
-            refuse_reentry()
-        };
-        let queued = admitted.and_then(|()| self.shared.push(Command::Call { job, pays }, waiting));
-        async move {
-            queued?;
-            answered.await.map_err(|_| WalletError::Closed)?
-        }
+        self.shared
+            .queue(|wallet| call(wallet, waiting), false, None)
     }
 
     /// Close the wallet: every call that waits answers [`WalletError::Closed`], and the call under

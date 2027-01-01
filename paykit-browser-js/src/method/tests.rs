@@ -260,6 +260,24 @@ async fn test_method_lookups_end_at_their_limit() {
 }
 
 #[tokio::test]
+async fn test_method_lookups_of_a_closed_wallet_have_no_answer() {
+    let w = World::new();
+    let attempt = AttemptId::generate().unwrap();
+    let (_never, gate) = futures_channel::oneshot::channel();
+    *w.host.method.lookup_gate.lock().unwrap() = Some(gate);
+    let lookup = w.look_up(attempt).await;
+    w.rail.closed();
+    // No time passes here.
+    assert_unavailable(&lookup.await.unwrap());
+    assert_eq!(w.lookups(), 1);
+    // The next one doesn't ask the host, whose history has nothing.
+    assert_unavailable(&w.rail.payment(attempt).await);
+    assert_eq!(w.lookups(), 1);
+    w.rail.opened(WALLET);
+    assert_eq!(w.rail.payment(attempt).await, Ok(None));
+}
+
+#[tokio::test]
 async fn test_method_pays_only_for_an_open_wallet_and_with_a_history() {
     let w = World::new();
     let attempt = AttemptId::generate().unwrap();

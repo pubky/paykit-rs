@@ -4,15 +4,17 @@
 use std::cell::Cell;
 use std::future::{poll_fn, Future};
 use std::pin::pin;
-use std::task::Poll;
+use std::sync::Mutex;
+use std::task::{Context, Poll, Waker};
 
 use paykit_sdk::Timer;
 use pubky_dispatch_client::transport::BoxFuture;
 
 use crate::error::WalletError;
 
-/// How long the wallet waits for the payment method's `pay`, in milliseconds. The call itself
-/// goes on, and its answer is recorded when it comes.
+/// How long a call that pays waits for the payment method's `pay`, in milliseconds: in the
+/// wallet while no other call waits for it, and then outside. The `pay` itself goes on, and its
+/// answer is recorded when it comes.
 pub const PAY_LIMIT_MS: u64 = 30_000;
 
 /// How long the wallet waits for any other asynchronous call to the host, in milliseconds.
@@ -31,8 +33,15 @@ pub(crate) async fn within<T>(
     limit_ms: u64,
     call: impl Future<Output = T>,
 ) -> Option<T> {
+    before(&mut timer.sleep(limit_ms), call).await
+}
+
+/// As [`within`], for a `limit` that runs already.
+pub(crate) async fn before<T>(
+    limit: &mut BoxFuture<'static, ()>,
+    call: impl Future<Output = T>,
+) -> Option<T> {
     let mut call = pin!(call);
-    let mut limit = timer.sleep(limit_ms);
     poll_fn(|cx| {
         if let Poll::Ready(output) = call.as_mut().poll(cx) {
             return Poll::Ready(Some(output));
@@ -40,6 +49,31 @@ pub(crate) async fn within<T>(
         limit.as_mut().poll(cx).map(|()| None)
     })
     .await
+}
+
+/// Tells the wallet's call under way of something, for as long as it is set. One task waits for
+/// it at a time, that of the call.
+#[derive(Default)]
+pub(crate) struct Signal(Mutex<(bool, Option<Waker>)>);
+
+impl Signal {
+    pub(crate) fn set(&self, set: bool) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 = set;
+        if let Some(waiting) = state.1.take_if(|_| set) {
+            waiting.wake();
+        }
+    }
+
+    /// Ready while it is set.
+    pub(crate) fn poll(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 {
+            return Poll::Ready(());
+        }
+        state.1 = Some(cx.waker().clone());
+        Poll::Pending
+    }
 }
 
 thread_local! {

@@ -70,6 +70,17 @@ impl Wallet for TestWallet {
     }
 }
 
+/// What a call that pays answers.
+#[derive(Debug, PartialEq, Eq)]
+enum Told {
+    /// The method answered while the wallet waited.
+    Answered,
+    /// The wallet went on without its answer.
+    Open,
+    /// What the journal had once the `pay` had ended, and whether the method said `Paid`.
+    Later { entry: Option<Entry>, paid: bool },
+}
+
 struct World {
     host: TestHost,
     rail: Arc<HostRail>,
@@ -134,19 +145,38 @@ impl World {
     }
 
     /// A payment of `ATTEMPT`, which the journal has as open.
-    async fn pay(&self) -> JoinHandle<Result<(), WalletError>> {
-        let attempt = AttemptId::from_bytes(ATTEMPT);
-        self.books.lock().unwrap().journal.insert(attempt, OPEN);
-        let (rail, method) = (Arc::clone(&self.rail), Arc::clone(&self.host.method));
-        let call = self.driver.pay(move |_| {
-            Box::pin(async move {
-                let _ = rail.hand_off(attempt, || method.start(attempt)).await;
-                Ok(())
-            })
-        });
+    async fn pay(&self) -> JoinHandle<Result<Told, WalletError>> {
+        let method = Arc::clone(&self.host.method);
+        let call = self.pay_with(move || method.start(AttemptId::from_bytes(ATTEMPT)));
         let call = tokio::spawn(call);
         self.host.runtime.settled().await;
         call
+    }
+
+    /// As [`Self::pay`], with the method's `pay`.
+    fn pay_with(
+        &self,
+        pay: impl FnOnce() -> BoxFuture<'static, Answer> + Send + 'static,
+    ) -> impl Future<Output = Result<Told, WalletError>> + Send {
+        let attempt = AttemptId::from_bytes(ATTEMPT);
+        self.books.lock().unwrap().journal.insert(attempt, OPEN);
+        let rail = Arc::clone(&self.rail);
+        self.driver.pay(
+            move |_| {
+                Box::pin(async move {
+                    Ok(match rail.hand_off(attempt, pay).await {
+                        Err(RailError::Unavailable(_)) => Told::Open,
+                        _ => Told::Answered,
+                    })
+                })
+            },
+            |wallet, attempt, paid| {
+                let mut books = wallet.0.lock().unwrap();
+                let entry = books.journal.get(&attempt).copied();
+                books.log.push("outcome");
+                Box::pin(async move { Some(Told::Later { entry, paid }) })
+            },
+        )
     }
 
     /// A payment whose `pay` the wallet stopped waiting for.
@@ -231,7 +261,10 @@ async fn test_driver_refuses_calls_from_inside_a_callback() {
     *w.host.method.inside.lock().unwrap() = Some(Box::new(move || {
         let driver = driver.upgrade().unwrap();
         let call = driver.call(|_| Box::pin(async { Ok(()) }));
-        let pay = driver.pay(|_| Box::pin(async { Ok(()) }));
+        let pay = driver.pay(
+            |_| Box::pin(async { Ok(()) }),
+            |_, _, _| Box::pin(async { None }),
+        );
         let read = driver.read_feed(|_, _| Box::pin(async { Ok(()) }));
         let close = driver.close();
         let told = Arc::clone(&told);
@@ -287,6 +320,142 @@ async fn test_driver_close_ends_a_feed_read_and_the_wait_for_pay() {
 }
 
 #[tokio::test]
+async fn test_driver_call_made_while_pay_runs_runs_at_once() {
+    for entry in [PAID, OPEN] {
+        let w = World::new();
+        w.resumes_to(Some(entry));
+        let paying = w.pay().await;
+        // A read of the feed that waits counts too.
+        let read = w.driver.read_feed(|_, _| Box::pin(async { Ok(()) }));
+        read.await.unwrap();
+        w.note("call").await.unwrap().unwrap();
+        assert!(!paying.is_finished());
+        // No time passes here. The outcome is read behind the settle, and tells of the payment
+        // also where the journal doesn't show it yet.
+        w.host.answer(Ok(paid())).await;
+        let told = Told::Later {
+            entry: Some(entry),
+            paid: true,
+        };
+        assert_eq!(paying.await.unwrap().unwrap(), told);
+        assert_eq!(w.log(), ["call", "settle", "outcome"]);
+        assert_eq!(w.host.method.paid_for().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_driver_pay_tells_a_late_answer_that_is_no_payment_as_none() {
+    for answer in [
+        Ok(RailOutcome::Failed),
+        Err(RailError::Unavailable("timed out".into())),
+    ] {
+        let w = World::new();
+        w.resumes_to(Some(OPEN));
+        let paying = w.pay().await;
+        w.note("call").await.unwrap().unwrap();
+        w.host.answer(answer).await;
+        let told = Told::Later {
+            entry: Some(OPEN),
+            paid: false,
+        };
+        assert_eq!(paying.await.unwrap().unwrap(), told);
+    }
+}
+
+#[tokio::test]
+async fn test_driver_pay_that_awaits_a_wallet_call_is_not_held_up() {
+    let w = World::new();
+    w.resumes_to(Some(PAID));
+    let driver = Arc::clone(&w.driver);
+    let paying = w.pay_with(move || {
+        Box::pin(async move {
+            let call = driver.call(|wallet| {
+                wallet.0.lock().unwrap().log.push("call");
+                Box::pin(async { Ok(()) })
+            });
+            call.await.unwrap();
+            Ok(paid())
+        })
+    });
+    // No time passes here.
+    let told = Told::Later {
+        entry: Some(PAID),
+        paid: true,
+    };
+    assert_eq!(paying.await.unwrap(), told);
+    assert_eq!(w.log(), ["call", "settle", "outcome"]);
+}
+
+#[tokio::test]
+async fn test_driver_resume_that_hands_off_gives_way_to_a_waiting_call() {
+    let w = World::new();
+    let attempt = AttemptId::from_bytes(ATTEMPT);
+    let (rail, method) = (Arc::clone(&w.rail), Arc::clone(&w.host.method));
+    let resume = w.driver.call(move |_| {
+        Box::pin(async move { Ok(rail.hand_off(attempt, || method.start(attempt)).await) })
+    });
+    let resume = tokio::spawn(resume);
+    w.host.runtime.settled().await;
+    assert!(!resume.is_finished());
+    w.note("call").await.unwrap().unwrap();
+    let told = resume.await.unwrap().unwrap();
+    assert!(matches!(told, Err(RailError::Unavailable(_))), "{told:?}");
+    assert!(w.rail.handoff_running(attempt));
+    w.host.answer(Ok(paid())).await;
+    assert_eq!((w.resumes(), w.kept()), (1, 1));
+}
+
+#[tokio::test]
+async fn test_driver_pay_waits_outside_the_wallet_for_the_rest_of_its_limit() {
+    let w = World::new();
+    let paying = w.pay().await;
+    w.host.runtime.pass(10_000).await;
+    w.note("call").await.unwrap().unwrap();
+    w.host.runtime.pass(PAY_LIMIT_MS - 10_000 - 1).await;
+    assert!(!paying.is_finished());
+    w.host.runtime.pass(1).await;
+    assert!(paying.is_finished());
+    assert_eq!(paying.await.unwrap().unwrap(), Told::Open);
+    // The answer is recorded all the same.
+    w.resumes_to(Some(PAID));
+    w.host.answer(Ok(paid())).await;
+    assert_eq!(w.log(), ["call", "settle"]);
+    assert_eq!(w.kept(), 0);
+}
+
+#[tokio::test]
+async fn test_driver_close_ends_the_wait_for_pay_outside_the_wallet() {
+    let w = World::new();
+    let paying = w.pay().await;
+    w.note("call").await.unwrap().unwrap();
+    assert!(!paying.is_finished());
+    // No time passes here.
+    w.driver.close().await.unwrap();
+    assert_eq!(paying.await.unwrap().unwrap(), Told::Open);
+    w.host.answer(Ok(paid())).await;
+    assert_eq!(w.kept(), 1);
+}
+
+#[tokio::test]
+async fn test_driver_pay_goes_on_when_its_caller_stops_waiting() {
+    let w = World::new();
+    w.resumes_to(Some(PAID));
+    // Before the wallet goes on, and while the call waits outside it.
+    for outside in [false, true] {
+        let paying = w.pay().await;
+        if outside {
+            w.note("call").await.unwrap().unwrap();
+        }
+        paying.abort();
+        w.note("call").await.unwrap().unwrap();
+        w.host.answer(Ok(paid())).await;
+        assert_eq!(w.kept(), 0);
+    }
+    assert_eq!(w.log(), ["call", "settle", "call", "call", "settle"]);
+    assert_eq!(w.host.method.paid_for().len(), 2);
+}
+
+#[tokio::test]
 async fn test_driver_dropped_closes_the_wallet() {
     let World {
         host,
@@ -311,7 +480,11 @@ async fn test_driver_pay_needs_a_method_that_looks_payments_up() {
     );
     let books = Arc::new(Mutex::new(Books::default()));
     let driver = Driver::start(TestWallet(Arc::clone(&books)), Arc::new(rail.unwrap()));
-    let paid = driver.pay(|_| Box::pin(async { Ok(()) })).await;
+    let paid = driver.pay(
+        |_| Box::pin(async { Ok(()) }),
+        |_, _, _| Box::pin(async { None }),
+    );
+    let paid = paid.await;
     assert_eq!(refused(paid), "PaymentMethodWithoutLookup");
     driver.call(|_| Box::pin(async { Ok(()) })).await.unwrap();
 }
