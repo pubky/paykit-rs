@@ -1,0 +1,61 @@
+[package]
+name = "paykit-browser-js"
+description = "Binding crate of the Paykit SDK for JavaScript in a browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+# The `cdylib` is the WebAssembly module a page's worker loads. The `rlib` is for this crate's
+# own tests.
+[lib]
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[dependencies]
+# Never with its `signer` feature: the identity's signer is outside the page.
+paykit-lib.workspace = true
+paykit-sdk = { path = "../paykit-sdk" }
+pubky-dispatch-client.workspace = true
+# The app request, the approval and the text encodings of IDs, which the client takes and gives.
+pubky-dispatch-core.workspace = true
+# The one-shot channels that carry an answer out of the wallet's worker task. Already in the graph
+# through paykit-browser.
+futures-channel = "0.3.34"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# Wipes the sign-in secret and the buffer an enrollment's record is read into when they are
+# dropped. Already in the graph through paykit-browser and pubky-dispatch-core.
+zeroize = "1.9.1"
+
+# What `src/host.rs` calls the host's JavaScript with. `web-sys` for the type of the store's
+# wrapping key only.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+js-sys = "0.3.107"
+# The browser host pieces, and the browser random number backends its Cargo.toml selects. Never with
+# its `test-support`.
+paykit-browser = { path = "../paykit-browser" }
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4.80"
+web-sys = { version = "0.3.107", features = ["CryptoKey"] }
+
+# The tests of `src/host.rs`, which run under Node. One pays a request with a wallet of the SDK, at
+# the Dispatch client's scripted Dispatch. Both `test-support` features are for tests only: under
+# resolver 2 no other build has them on.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
+paykit-sdk = { path = "../paykit-sdk", features = ["test-support"] }
+pubky-dispatch-client = { workspace = true, features = ["test-support"] }
+wasm-bindgen-test = "0.3.80"
+
+# The tests under `tests/` run natively only. They compare this crate's errors with those of the
+# Swift and Kotlin bindings (`paykit-ffi`), which do not build for wasm32, and join a wallet at
+# the Dispatch client's scripted Dispatch with the SDK's fake payment method.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+paykit-ffi = { path = "../paykit-ffi" }
+paykit-sdk = { path = "../paykit-sdk", features = ["test-support"] }
+pubky-dispatch-client = { workspace = true, features = ["test-support"] }
+tokio = { version = "1", features = ["macros", "rt"] }

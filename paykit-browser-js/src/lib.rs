@@ -1,0 +1,46 @@
+//! # paykit-browser-js
+//!
+//! The start of Paykit's package for JavaScript in a browser: the binding crate between the
+//! SDK and a page's dedicated worker. It exports nothing to JavaScript yet. These parts need no
+//! browser, and build and are tested on every target:
+//!
+//! - [`error`]: what a failed call means for the host, by the same cases and codes as the Swift
+//!   and Kotlin bindings (`paykit-ffi`);
+//! - [`input`]: how IDs, amounts and whole numbers are written in JavaScript;
+//! - [`enrollment`]: an app's request, its approval and its join, kept in the host's store;
+//! - [`driver`]: the one owner of a wallet, which runs the page's calls in their order;
+//! - [`method`]: the host's payment method as the SDK's `Rail`, which never lets a payment that
+//!   may still be made be made again;
+//! - [`store`]: waiting for a store that another tab or worker still holds;
+//! - [`runtime`]: the worker's timer and tasks, and how long a call to the host may take.
+//!
+//! `host`, on `wasm32-unknown-unknown` only, joins them to what the host gives in JavaScript: its
+//! Homeserver reader, its payment method and its choice of wrapping key.
+//!
+//! The browser host pieces, such as the durable store and the `fetch` transport, are in
+//! `paykit-browser`. The identity's signer stays outside the page: no identity secret enters
+//! this crate.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+// The compiler checks that the SDK's nested futures are `Send`, deeper than its default limit.
+#![recursion_limit = "256"]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
+pub mod driver;
+pub mod enrollment;
+pub mod error;
+mod flights;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub mod host;
+pub mod input;
+pub mod method;
+pub mod runtime;
+pub mod store;
+#[cfg(test)]
+mod test_world;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod testing;

@@ -1,0 +1,215 @@
+//! What the native tests of several modules share.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use futures_channel::oneshot;
+use paykit_sdk::rail::ProofCheck;
+use paykit_sdk::{
+    AttemptId, EndpointSelection, PaymentAmount, PaymentEndpointCandidate,
+    PaymentEndpointIdentifier, PaymentEndpointPayload, RailDeclaration, RailError, RailOutcome,
+    RailPaid, RailPayment, Timer,
+};
+use pubky_dispatch_client::clock::TestClock;
+use pubky_dispatch_client::testing::START_MS;
+use pubky_dispatch_client::transport::BoxFuture;
+use serde_json::{Map, Value};
+
+use crate::flights::{Answer, Flights};
+use crate::method::{EndpointSupport, HostRail, PaymentMethod};
+use crate::runtime::Runtime;
+use crate::test_world::BOLT11;
+
+/// A timer whose waits are over at once.
+pub(crate) struct NoWait;
+
+impl Timer for NoWait {
+    fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// The test's own time, which passes only as [`TestRuntime::pass`] says, with tasks on the
+/// test's `tokio` runtime.
+#[derive(Clone)]
+pub(crate) struct TestRuntime(Arc<TestClock>);
+
+impl Default for TestRuntime {
+    fn default() -> Self {
+        Self(Arc::new(TestClock::new(START_MS)))
+    }
+}
+
+impl Timer for TestRuntime {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        Box::pin(Arc::clone(&self.0).sleep(ms))
+    }
+}
+
+impl Runtime for TestRuntime {
+    fn spawn(&self, task: BoxFuture<'static, ()>) {
+        tokio::spawn(task);
+    }
+}
+
+impl TestRuntime {
+    /// Let `ms` pass, and everything that waited for it run as far as it gets.
+    pub(crate) async fn pass(&self, ms: u64) {
+        self.settled().await;
+        self.0.advance_ms(ms);
+        self.settled().await;
+    }
+
+    /// Let every task run until all of them wait. They share the test's one thread.
+    pub(crate) async fn settled(&self) {
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// A payment method whose `pay` answers when the test says ([`TestMethod::answer`]).
+#[derive(Default)]
+pub(crate) struct TestMethod {
+    /// Every `pay` called, and how to answer it while it runs.
+    pays: Mutex<Vec<(AttemptId, Option<oneshot::Sender<Answer>>)>>,
+    /// What `payment` answers.
+    pub(crate) history: Mutex<Option<RailOutcome>>,
+    /// How often `payment` was called.
+    pub(crate) lookups: AtomicUsize,
+    /// What a call of `payment` waits for after it read the history.
+    pub(crate) lookup_gate: Mutex<Option<oneshot::Receiver<()>>>,
+    /// Called from inside each synchronous callback.
+    pub(crate) inside: Mutex<Option<Box<dyn Fn() + Send>>>,
+}
+
+impl TestMethod {
+    /// The attempts `pay` was called for.
+    pub(crate) fn paid_for(&self) -> Vec<AttemptId> {
+        let pays = self.pays.lock().unwrap();
+        pays.iter().map(|(attempt, _)| *attempt).collect()
+    }
+
+    /// Have the latest `pay` answer, which still runs.
+    pub(crate) fn answer(&self, answer: Answer) {
+        let mut pays = self.pays.lock().unwrap();
+        let (_, running) = pays.last_mut().expect("no `pay` was called");
+        let running = running.take().expect("the `pay` has answered");
+        assert!(running.send(answer).is_ok(), "the `pay` was cancelled");
+    }
+
+    /// A call of `pay` for `attempt`.
+    pub(crate) fn start(&self, attempt: AttemptId) -> BoxFuture<'static, Answer> {
+        self.inside();
+        let (answer, answered) = oneshot::channel();
+        self.pays.lock().unwrap().push((attempt, Some(answer)));
+        Box::pin(async move { answered.await.expect("the test ended") })
+    }
+
+    fn inside(&self) {
+        if let Some(inside) = &*self.inside.lock().unwrap() {
+            inside();
+        }
+    }
+}
+
+impl PaymentMethod for TestMethod {
+    fn select_endpoints(
+        &self,
+        candidates: &[PaymentEndpointCandidate],
+        _: Option<&PaymentAmount>,
+    ) -> Result<EndpointSelection, RailError> {
+        self.inside();
+        Ok(EndpointSelection::new(
+            candidates.iter().map(|candidate| candidate.id).collect(),
+        ))
+    }
+
+    fn transfer(
+        &self,
+        _: &PaymentEndpointIdentifier,
+        _: &PaymentEndpointPayload,
+        amount: &PaymentAmount,
+    ) -> Result<Option<PaymentAmount>, RailError> {
+        self.inside();
+        Ok(Some(amount.clone()))
+    }
+
+    fn pay(&self, payment: RailPayment) -> BoxFuture<'static, Answer> {
+        self.start(payment.idempotency_key)
+    }
+
+    fn payment(&self, _: AttemptId) -> BoxFuture<'static, Result<Option<RailOutcome>, RailError>> {
+        self.inside();
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        let listed = self.history.lock().unwrap().clone();
+        let gate = self.lookup_gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
+            Ok(listed)
+        })
+    }
+
+    fn verify(&self, _: ProofCheck) -> BoxFuture<'static, Result<Option<u64>, RailError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn paid_by(&self, _: ProofCheck, _: [u8; 32]) -> BoxFuture<'static, Result<bool, RailError>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn settlement_id(
+        &self,
+        _: &PaymentEndpointIdentifier,
+        proof: &Map<String, Value>,
+    ) -> Result<Option<Vec<u8>>, RailError> {
+        self.inside();
+        match proof.get("settlement") {
+            Some(Value::String(id)) => Ok(Some(id.clone().into_bytes())),
+            Some(_) => Err(RailError::Unavailable("not now".into())),
+            None => Ok(None),
+        }
+    }
+}
+
+/// The host's side of a wallet, in a worker that just started.
+#[derive(Default)]
+pub(crate) struct TestHost {
+    pub(crate) method: Arc<TestMethod>,
+    pub(crate) runtime: TestRuntime,
+    pub(crate) flights: Flights,
+}
+
+impl TestHost {
+    /// A rail for the next wallet of this worker.
+    pub(crate) fn rail(&self) -> Arc<HostRail> {
+        let declaration = RailDeclaration::new(86_400_000, 7_200_000)
+            .with_idempotent(true)
+            .with_history(true)
+            .with_history_survives_restore(true);
+        let endpoints = vec![
+            EndpointSupport::new(BOLT11, Some(11), false).unwrap(),
+            EndpointSupport::new(ONCHAIN, None, true).unwrap(),
+        ];
+        let method = Arc::clone(&self.method) as Arc<_>;
+        let runtime = Arc::new(self.runtime.clone());
+        let rail = HostRail::new(method, declaration, endpoints, runtime).unwrap();
+        Arc::new(rail.with_flights(self.flights.clone()))
+    }
+
+    /// Have the latest `pay` answer, and let the wallet act on it.
+    pub(crate) async fn answer(&self, answer: Answer) {
+        self.method.answer(answer);
+        self.runtime.settled().await;
+    }
+}
+
+pub(crate) const ONCHAIN: &str = "btc-onchain";
+
+/// The method's answer that the payment was made.
+pub(crate) fn paid() -> RailOutcome {
+    let proof = Map::from_iter([("preimage".to_owned(), "00".into())]);
+    RailOutcome::Paid(RailPaid::new(proof).with_paid_at_ms(START_MS))
+}

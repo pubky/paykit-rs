@@ -35,19 +35,35 @@ jobs:
       # too, by a second command with the same settings.
       - run: |
           test -f "$CLIPPY_CONF_DIR/clippy.toml"
-          cargo clippy --locked --target wasm32-unknown-unknown -p paykit-browser --all-targets -- -D warnings
+          cargo clippy --locked --target wasm32-unknown-unknown -p paykit-browser -p paykit-browser-js --all-targets -- -D warnings
           cargo clippy --locked --target wasm32-unknown-unknown -p paykit-browser-harness --all-targets -- -D warnings
         env:
           CLIPPY_CONF_DIR: ${{ github.workspace }}/paykit-browser/rig/wasm-clippy
-      # The library alone: `--all-targets` above also turns on the test-only features of the
-      # dev-dependencies, which the library must build without.
-      - run: cargo check --locked --target wasm32-unknown-unknown -p paykit-browser --lib
+      # The libraries alone: `--all-targets` above also turns on the test-only features of the
+      # dev-dependencies, which the libraries must build without.
+      - run: cargo check --locked --target wasm32-unknown-unknown -p paykit-browser -p paykit-browser-js --lib
       # The host pieces exist only on wasm32, so the native docs job never builds their docs.
-      - run: cargo doc --locked --no-deps --target wasm32-unknown-unknown -p paykit-browser
+      - run: cargo doc --locked --no-deps --target wasm32-unknown-unknown -p paykit-browser -p paykit-browser-js
         env:
           RUSTDOCFLAGS: -D warnings
       - name: No native-only networking or TLS crates in the wasm32 graph
         run: paykit-browser/rig/check-wasm-deps.sh
+
+  # What crosses between the host's JavaScript and the wallet: promises, values, errors and time
+  # limits. Node has all it needs. The crate's other tests run natively, in the CI workflow.
+  binding-tests:
+    name: Binding tests (Node)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/wasm-setup
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - run: cargo test --locked --target wasm32-unknown-unknown -p paykit-browser-js --lib
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
 
   browser-tests:
     name: Tests (${{ matrix.engine }})
