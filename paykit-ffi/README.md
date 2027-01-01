@@ -335,6 +335,59 @@ Add the resulting local package to Xcode and import `Paykit`. The generated UniF
 
 The native enrollment cases use the actual signer, SQLite-backed device storage, Scripted and PostgreSQL. Set the Dispatch harness PostgreSQL environment to require the service case.
 
+### Run against a Dispatch on your own machine
+
+A wallet sends its Dispatch requests over public HTTPS only. To develop against a Dispatch on your own machine, which has no public name or TLS certificate, build the bindings with the `local-dispatch` feature. It is off by default and adds one constructor, `WalletHost.newLocalDevelopment`, which sends over plain HTTP. Never ship a build that has it. `build_ios.sh` and `build_android.sh` refuse one.
+
+Configure the Dispatch with a `localhost` origin, and have it listen on the loopback address. Nothing has to terminate TLS:
+
+```toml
+[server]
+origin = "https://localhost"
+listen = "127.0.0.1:<port>"
+```
+
+The origin has no port, whatever port the Dispatch listens on. It is the name identities give the Dispatch and requests are signed for, so spell it the same everywhere, also as the `dispatchOrigin` of `approveOwnEnrollment` and `dispatchAuthUrl`. Leave `allow_insecure_origin` off: the origin stays `https://`.
+
+An origin with a port, such as `https://localhost:8080`, works for everything but sign-in links, which take no port other than 443. With such an origin, leave it out of the link: give `dispatchAuthUrl` no `dispatchOrigin` (`null` in Kotlin, `nil` in Swift).
+
+Use the commands above with the feature added, for the generator and for every target:
+
+- Generator: `--features bindgen,local-dispatch`.
+- Android and Apple libraries: `--features local-dispatch`.
+
+Then create the host with the new constructor. It takes the arguments of `WalletHost`, the Dispatch's origin and the port it listens on. In Swift:
+
+```swift
+let host = try WalletHost.newLocalDevelopment(
+    store: store, homeserver: homeserver, method: method,
+    declaration: declaration, endpoints: endpoints,
+    dispatchOrigin: "https://localhost", listenerPort: 8080)
+```
+
+In Kotlin:
+
+```kotlin
+val host = WalletHost.newLocalDevelopment(
+    store, homeserver, method, declaration, endpoints,
+    dispatchOrigin = "https://localhost", listenerPort = 8080u,
+)
+```
+
+An origin other than `https://localhost`, with or without a port, is `InvalidInput` with field `dispatch origin`. Port 0 is `InvalidInput` with field `dispatch listener port`.
+
+What such a host reaches:
+
+- **Its one local Dispatch.** Requests to any other Dispatch are refused before anything is sent, so every contact has to be on the same local Dispatch. Requests to a push relay on any other origin are refused too.
+- **Public HTTPS only, as always,** for the relays of sign-in links and the providers of swap quotes. They can't be on your machine.
+- **The Homeserver the host gives it.** `WalletHomeserver` is the host's own, so the host chooses where that runs.
+
+The wallet connects to `127.0.0.1` on the device the app runs on:
+
+- An iOS simulator shares that address with its Mac, so it needs no set-up.
+- An Android emulator, or an Android device on USB, needs `adb reverse tcp:<port> tcp:<port>` first.
+- A physical iPhone is not supported: it can't reach the Dispatch on your machine.
+
 ### Run the generated-language consumers
 
 The test issuer and enrolled checkout use Scripted by default. Set `PUBKY_DISPATCH_REQUIRE_DB=1` and `PUBKY_DISPATCH_TEST_DATABASE_URL` to run the signer, checkout, paid-wallet and recovery fixtures against the PostgreSQL-backed service.

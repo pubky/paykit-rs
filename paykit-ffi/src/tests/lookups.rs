@@ -44,7 +44,7 @@ use tokio::{
 mod after_try;
 mod ended;
 mod own_writes;
-mod payee;
+pub(super) mod payee;
 mod resume;
 mod silent;
 mod stall;
@@ -260,7 +260,7 @@ fn flush(wallet: &Arc<NativeWallet>) -> JoinHandle<Result<(), WalletError>> {
 }
 
 /// A shop that sells to the wallet.
-async fn shop(
+pub(super) async fn shop(
     world: &World,
     host: &crate::WalletHost,
     wallet: &NativeWallet,

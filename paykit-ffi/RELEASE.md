@@ -129,6 +129,9 @@ with stripped native libraries; matching unstripped DWARF debug symbols are
 written to `paykit-ffi/dist/android/native-debug-symbols.zip`.
 For local debugging, run `paykit-ffi/build_ios.sh` or `paykit-ffi/build_android.sh`.
 
+Both scripts refuse a library or generated source built with the `local-dispatch`
+feature, which is for local development only and is never published.
+
 The consumer ProGuard rules in `bindings/android/lib/consumer-rules.pro` are not
 exercised by any check here: the packages workflow compiles its consumer without
 minification. An app that minifies should run its own build against the AAR.
@@ -146,8 +149,8 @@ minification. An app that minifies should run its own build against the AAR.
 | JDK 17 | `.github/workflows/packages.yml`, `.github/workflows/gradle-publish.yml`, `.github/workflows/ci.yml` |
 | iOS 15 | `build_ios.sh` (`IPHONEOS_DEPLOYMENT_TARGET`), `swift/Package.release.swift`, `swift/Package.swift`, `tests/Package.swift`, `.github/workflows/packages.yml`, `README.md` |
 | Swift tools 5.9 | `swift/Package.release.swift`, `swift/Package.swift`, `.github/workflows/packages.yml` |
-| React Native minSdk 28 | `paykit-react-native/ubrn.config.yaml` and `ubrn.test-wallet.config.yaml` (`apiLevel`), `paykit-react-native/android/gradle.properties`, `paykit-react-native/example/android/build.gradle` |
-| React Native iOS 15 | `paykit-react-native/package.json` (`build:ios:xcframework`, `build:ios:test-wallet`) |
+| React Native minSdk 28 | `paykit-react-native/ubrn.config.yaml`, `ubrn.test-wallet.config.yaml` and `ubrn.local-dispatch.config.yaml` (`apiLevel`), `paykit-react-native/android/gradle.properties`, `paykit-react-native/example/android/build.gradle` |
+| React Native iOS 15 | `paykit-react-native/package.json` (`build:ios:xcframework`, `build:ios:test-wallet`, `build:ios:local-dispatch`) |
 | React Native NDK r28c | `paykit-react-native/android/gradle.properties`, `paykit-react-native/example/android/build.gradle`, `.github/actions/rn-android-setup/action.yml` |
 | cargo-ndk 3.5.4, for ubrn | `.github/actions/rn-android-setup/action.yml`, `paykit-react-native/README.md` |
 

@@ -1,18 +1,20 @@
-//! Dependencies point one way, and test-only features and the Dispatch harness stay out of
-//! every production build.
+//! Dependencies point one way, and test-only and development-only features and the Dispatch
+//! harness stay out of every production build.
 
 #[path = "support/packages.rs"]
 mod support;
 
 use support::{packages, Package};
 
-/// The test-only features, by the crate that declares them. No normal or build dependency and
-/// no other feature turns one on.
+/// The features for tests and for local development only, by the crate that declares them. No
+/// normal or build dependency and no other feature turns one on.
 const TEST_ONLY_FEATURES: &[(&str, &str)] = &[
     ("paykit-lib", "test-vectors"),
     ("paykit-sdk", "test-support"),
     ("paykit-ffi", "test-wallet"),
+    ("paykit-ffi", "local-dispatch"),
     ("paykit-browser", "test-support"),
+    ("paykit-browser", "local-dispatch"),
     ("pubky-dispatch", "test-util"),
     ("pubky-dispatch-core", "test-vectors"),
     ("pubky-dispatch-client", "test-support"),
@@ -166,6 +168,7 @@ fn test_workspace_checks_find_test_code_in_production() {
         serde_json::json!({
             "default": ["sdk/test-support"],
             "weak": ["sdk?/test-support"],
+            "development": ["local-dispatch"],
             "own": ["test-wallet"],
             "tools": ["dep:pubky-dispatch-harness"],
             "test-extra": [],
@@ -177,6 +180,7 @@ fn test_workspace_checks_find_test_code_in_production() {
             "a dependency turns on tokio/test-util",
             "every build depends on pubky-dispatch-harness",
             "feature default turns on sdk/test-support",
+            "feature development turns on local-dispatch",
             "feature own turns on test-wallet",
             "feature tools turns on dep:pubky-dispatch-harness",
             "feature weak turns on sdk?/test-support",
@@ -186,7 +190,8 @@ fn test_workspace_checks_find_test_code_in_production() {
         inventory_problems(&found),
         [
             "test-extra is not in TEST_ONLY_FEATURES",
-            "test-wallet is no longer declared"
+            "test-wallet is no longer declared",
+            "local-dispatch is no longer declared",
         ]
     );
 }

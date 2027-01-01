@@ -11,7 +11,7 @@ use pubky_dispatch_client::app::Publication;
 use pubky_dispatch_signer::UserConfirmed;
 
 /// `seller` offers a public endpoint.
-async fn offers_publicly(seller: &mut Paykit) -> TestResult {
+pub(in crate::tests) async fn offers_publicly(seller: &mut Paykit) -> TestResult {
     let identifier = PaymentEndpointIdentifier::new("btc-lightning-bolt11")?;
     let payload = PaymentEndpointPayload::new("lnbc1public")?;
     let published = Box::pin(seller.set_public_endpoint(identifier, payload)).await?;

@@ -56,6 +56,9 @@ PLIST
     fail "Unexpected XCFramework libraries: $declared"
 check_slice ios-arm64 arm64 2
 check_slice ios-arm64_x86_64-simulator "arm64 x86_64" 7
+refuse_local_dispatch "$work/package/Sources/Paykit/Paykit.swift" \
+    "$work/package/$framework/ios-arm64/libpaykit.a" \
+    "$work/package/$framework/ios-arm64_x86_64-simulator/libpaykit.a"
 (
     cd "$work/package"
     export TZ=UTC

@@ -15,6 +15,10 @@ publish = false
 doctest = false
 
 [features]
+# For local development only: a transport that sends to a Dispatch on the developer's own machine
+# over plain HTTP (`fetch::FetchTransport::for_local_development`). No published build enables it;
+# this crate's own tests turn it on through the dev-dependency below.
+local-dispatch = []
 # Test-only: `fetch::FetchTransport::allowing_localhost_for_loopback_tests`, for test rigs that
 # run a Dispatch on the local machine, and `timer::testing`, the steps of a sleep for the tests
 # in `tests/host/`. No production build enables it; this crate's own tests turn it on through
@@ -149,6 +153,6 @@ wasm-bindgen-test = "0.3.80"
 # when a target that needs them, such as this crate's tests, is built.
 paykit-sdk = { path = "../paykit-sdk", features = ["test-support"] }
 pubky-dispatch-client = { workspace = true, features = ["test-support"] }
-# This crate's own test-only feature: the tests use `FetchTransport`'s loopback test constructor
-# and the timer's steps.
-paykit-browser = { path = ".", features = ["test-support"] }
+# This crate's own features for tests and for local development: the tests use `FetchTransport`'s
+# loopback test and local development constructors, and the timer's steps.
+paykit-browser = { path = ".", features = ["local-dispatch", "test-support"] }

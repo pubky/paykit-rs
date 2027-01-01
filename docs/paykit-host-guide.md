@@ -49,6 +49,8 @@ cannot preserve unanswered writes or payments across a restart.
 - Before the first call: Rust hosts read
   [Thread stack for a Rust host](#thread-stack-for-a-rust-host); hosts of the wallet
   bindings read [Calls into the host that take too long](#calls-into-the-host-that-take-too-long).
+  To develop against a Dispatch on your own machine, see the
+  [`paykit-ffi` README](../paykit-ffi/README.md#run-against-a-dispatch-on-your-own-machine).
 
 Paykit's terms, such as Billing Period, Allowance and Private Payment List, are defined in
 [THESAURUS.md](../THESAURUS.md).

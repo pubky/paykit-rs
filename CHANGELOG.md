@@ -7,6 +7,14 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+### Local development
+
+- A wallet under development can use a Dispatch on the developer's own machine, over plain HTTP.
+  Built with the new `local-dispatch` feature, the Kotlin, Swift and React Native bindings have
+  `WalletHost.newLocalDevelopment`, and `paykit-browser` has
+  `FetchTransport::for_local_development`. Both reach that one Dispatch and refuse every other.
+  The feature is off by default, no published package has it, and the package builds refuse it.
+
 ## [0.2.0-rc23] - 2027-01-01
 
 Twenty-third published build of Paykit v0.2, for integration work. It is not the launch build.

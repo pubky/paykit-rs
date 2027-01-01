@@ -22,6 +22,7 @@ OTHER_SOURCES += [
     "paykit-ffi/.cargo/config",
     "paykit-react-native/ubrn.config.yaml",
     "paykit-react-native/ubrn.test-wallet.config.yaml",
+    "paykit-react-native/ubrn.local-dispatch.config.yaml",
     "paykit-react-native/package.json",
     ".github/actions/rn-android-setup/action.yml",
 ]
