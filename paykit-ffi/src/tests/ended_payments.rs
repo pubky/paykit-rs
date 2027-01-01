@@ -196,6 +196,16 @@ pub(super) async fn queued(wallet: &NativeWallet) {
     .await;
 }
 
+/// Ends once the wallet took the answer of every look-up of a payee that a payment left running.
+async fn looked_up(wallet: &NativeWallet) {
+    soon(async {
+        while wallet.senders.look_ups_left.load(Ordering::SeqCst) > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+}
+
 /// Ended while it reads, each payment answers so at once and leaves nothing; ended while its
 /// attempt is written, it goes on and pays once.
 async fn ends_until_its_attempt(world: &World) -> TestResult {
@@ -474,6 +484,10 @@ async fn made_while_the_dispatch_is_silent(world: &World) -> TestResult {
     for what in BY_HAND {
         let request = Box::pin(what.target(&p, world)).await?;
         soon(p.payer.flush()).await?;
+        // The payment before left a look-up of the payee running, and its answer takes a turn in
+        // the wallet. If that came while the method pays, the wallet would go on without waiting
+        // for the method, and the payment would be told as `PaidUnreported`.
+        looked_up(&p.payer).await;
         p.account.park.store(true, Ordering::SeqCst);
         let call = held_at_the_method(&p.account, what.pay(&p, &request)?).await;
         p.payer.stop_waiting_for_dispatch();

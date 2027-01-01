@@ -137,6 +137,10 @@ pub(crate) struct Senders {
     /// How many turns the tasks asked for so far.
     #[cfg(test)]
     pub(crate) turns_asked: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many look-ups of a payee that no flush waits for are still to end, each with the turn
+    /// that takes its answer.
+    #[cfg(test)]
+    pub(crate) look_ups_left: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -232,6 +236,8 @@ impl Senders {
             open: Arc::default(),
             #[cfg(test)]
             turns_asked: Arc::default(),
+            #[cfg(test)]
+            look_ups_left: Arc::default(),
         };
         let turns = Turns {
             queue,
@@ -248,6 +254,9 @@ impl Senders {
     pub(crate) async fn start(&self, app: &mut Paykit) {
         for look_up in app.take_look_ups() {
             let senders = self.clone();
+            #[cfg(test)]
+            self.look_ups_left
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             // No flush waits for it.
             let _ = self.run(async move {
                 // Its answer counts for the next payment also when nobody waits for it now.
@@ -255,6 +264,10 @@ impl Senders {
                 let turn = senders
                     .turn(|app| Box::pin(async move { Ok(app.look_up_answered(look_up).await?) }));
                 let _ = turn.await;
+                #[cfg(test)]
+                senders
+                    .look_ups_left
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             });
         }
         for work in app.work_due() {
