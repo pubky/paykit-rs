@@ -431,6 +431,35 @@ npm run pack:check         # lists what npm would publish, with sizes
 `npm run android:assemble` uses the standalone Gradle build in
 `android-check/` and the Gradle wrapper from React Native's Gradle plugin.
 
+### Build for a Dispatch on your own machine
+
+To develop an app against a Dispatch on your own machine, build the package
+with the `paykit-ffi` `local-dispatch` feature. It adds
+`WalletHost.newLocalDevelopment`, which sends to that Dispatch over plain
+HTTP:
+
+```sh
+npm run build:ios:local-dispatch       # and/or build:android:local-dispatch
+npm pack
+```
+
+Then install the tarball in your app:
+
+```sh
+npm install <path to paykit-react-native>/synonymdev-react-native-paykit-<version>.tgz
+cd ios && pod install
+```
+
+The [`paykit-ffi` README](../paykit-ffi/README.md#run-against-a-dispatch-on-your-own-machine)
+gives the Dispatch's settings, what the wallet then refuses, and how a
+simulator, an emulator or a device reaches it.
+
+These builds use `ubrn.local-dispatch.config.yaml`, which is
+`ubrn.config.yaml` with the feature added, and run the same post steps as the
+production builds. Never publish one or ship an app with it:
+`npm run pack:check` refuses it. Run `npm run build:native` before packing for
+anything else.
+
 ## Example
 
 [`example/`](example/) is a bare React Native app that runs a smoke test of
