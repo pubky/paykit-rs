@@ -608,6 +608,35 @@ async fn test_driver_records_a_late_answer_in_its_turn() {
 }
 
 #[tokio::test]
+async fn test_driver_records_late_answers_that_wait_together_in_one_settle() {
+    let w = World::new();
+    let attempts = [ATTEMPT, [8; 16]].map(AttemptId::from_bytes);
+    for attempt in attempts {
+        w.books.lock().unwrap().journal.insert(attempt, OPEN);
+        let (rail, method) = (Arc::clone(&w.rail), Arc::clone(&w.host.method));
+        let call = w.driver.call(move |_| {
+            let pay = move || method.start(attempt);
+            Box::pin(async move { Ok(rail.hand_off(attempt, true, pay).await) })
+        });
+        let call = tokio::spawn(call);
+        w.host.runtime.pass(PAY_LIMIT_MS).await;
+        let told = call.await.unwrap().unwrap();
+        assert!(matches!(told, Err(RailError::Unavailable(_))), "{told:?}");
+    }
+    w.books.lock().unwrap().resumed = Some(attempts.map(|attempt| (attempt, PAID)).into());
+    let (release, held) = w.hold();
+    w.host.runtime.settled().await;
+    for _ in attempts {
+        w.host.answer(Ok(paid())).await;
+    }
+    assert_eq!((w.resumes(), w.kept()), (0, 2));
+    release.send(()).unwrap();
+    held.await.unwrap().unwrap();
+    w.host.runtime.settled().await;
+    assert_eq!((w.resumes(), w.kept()), (1, 0));
+}
+
+#[tokio::test]
 async fn test_driver_keeps_a_late_answer_until_the_journal_holds_it() {
     let w = World::new();
     w.left_paying().await;

@@ -90,11 +90,14 @@ impl TestMethod {
         pays.iter().map(|(attempt, _)| *attempt).collect()
     }
 
-    /// Have the latest `pay` answer, which still runs.
+    /// Have the latest `pay` that still runs answer.
     pub(crate) fn answer(&self, answer: Answer) {
         let mut pays = self.pays.lock().unwrap();
-        let (_, running) = pays.last_mut().expect("no `pay` was called");
-        let running = running.take().expect("the `pay` has answered");
+        let running = pays
+            .iter_mut()
+            .rev()
+            .find_map(|(_, running)| running.take());
+        let running = running.expect("no `pay` runs");
         assert!(running.send(answer).is_ok(), "the `pay` was cancelled");
     }
 
