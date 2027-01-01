@@ -127,10 +127,16 @@ impl<W> Shared<W> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Queue `command`, or leave it out if it is a settle and one is queued. One that isn't queued
+    /// is dropped after the lock is released: what a job holds may close a wallet as it goes.
     fn push(&self, command: Command<W>, waiting: Option<WaitingCall>) -> Result<(), WalletError> {
+        let settles = |command: &Command<W>| matches!(command, Command::Settle);
         let mut state = self.state();
         if state.closing.is_some() {
             return Err(WalletError::Closed);
+        }
+        if settles(&command) && state.queue.iter().any(|(queued, _)| settles(queued)) {
+            return Ok(());
         }
         state.queue.push_back((command, waiting));
         self.rail.set_called(true);
@@ -142,12 +148,8 @@ impl<W> Shared<W> {
 
     /// Queue a settle, unless one is queued.
     fn settle(&self) {
-        let settles = |(command, _): &Queued<W>| matches!(command, Command::Settle);
-        let queued = self.state().queue.iter().any(settles);
-        if !queued {
-            // A wallet that has closed settles when it is opened again.
-            let _ = self.push(Command::Settle, Some(self.waiting.add()));
-        }
+        // A wallet that has closed settles when it is opened again.
+        let _ = self.push(Command::Settle, Some(self.waiting.add()));
     }
 
     /// Take no further call, and answer those that wait. The call under way goes on.
@@ -237,6 +239,9 @@ pub struct Driver<W: Wallet = Paykit> {
 impl<W: Wallet> Driver<W> {
     /// Own `wallet`, whose payment method is `rail`. Late answers kept from an earlier opening in
     /// this worker are recorded before the first call.
+    ///
+    /// `rail` must serve no other driver until this one has closed ([`HostRail`] says what goes
+    /// wrong otherwise). Nothing here checks it.
     pub fn start(wallet: W, rail: Arc<HostRail>) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {

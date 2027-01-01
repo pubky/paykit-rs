@@ -140,6 +140,15 @@ struct Payer {
 
 /// The [`Rail`] of a wallet, on the host's [`PaymentMethod`]. It pays only while the
 /// [`Driver`](crate::driver::Driver) it was given to is open.
+///
+/// It serves one driver at a time, as it holds the state of one open wallet. Give it to another
+/// only once [`Driver::close`](crate::driver::Driver::close) of the one before has ended. With two
+/// at a time:
+///
+/// - a payment of either counts as one of the wallet opened last, so the other wallet never gets
+///   its late answer;
+/// - a call that waits for one wallet can end the other's wait for `pay`, or fail to end its own;
+/// - once either wallet closes, neither can start a payment or a lookup.
 pub struct HostRail {
     method: Arc<dyn PaymentMethod>,
     declaration: RailDeclaration,
