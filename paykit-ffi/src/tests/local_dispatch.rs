@@ -2,23 +2,21 @@
 //! what is refused before anything is sent.
 
 use super::{
-    lookups::soon,
+    ended_payments::{btc, decided},
+    lookups::{payee::offers_publicly, shop, soon},
     method::Account,
     payee::invalid,
     periods::{receive, ENDPOINT},
     slow_pay::recorded,
     storage::DeviceStore,
-    wallet::{configured_shop_seller, enrolled_wallet, run, Home},
+    wallet::{enrolled_wallet, run, Home},
     TestResult,
 };
 use crate::{
-    local_dispatch::LocalDispatch, relay::Relays, Amount, PaymentDecision, PaymentOptions,
-    PaymentOutcome, WalletError, WalletHost, WalletScopes,
+    local_dispatch::LocalDispatch, relay::Relays, PaymentOptions, PaymentOutcome, WalletError,
+    WalletHost, WalletScopes,
 };
-use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
-use paykit_sdk::PaykitConfig;
 use pubky_dispatch_client::{
-    app::AppConfig,
     clock::SystemClock,
     testing::TestHomeserver,
     transport::{
@@ -354,40 +352,24 @@ async fn sends_before_a_deadline(world: &World) -> TestResult {
     };
     let payer = host.load(app_id).await?;
 
-    let publishing = PaykitConfig::default().with_app(AppConfig {
-        publishes_record: true,
-        ..AppConfig::default()
-    });
-    let (shop, mut seller) = Box::pin(configured_shop_seller(world, &host, publishing)).await?;
-    Box::pin(seller.receive(None)).await?;
-    let buyer = world.identity("buyer")?.public();
-    seller.app_mut().allow_connect(&buyer).await?;
-    payer.allow_connect(shop.public().into()).await?;
-    let offer = PaymentEndpointPayload::new("lnbc1public")?;
-    Box::pin(seller.set_public_endpoint(PaymentEndpointIdentifier::new(ENDPOINT)?, offer)).await?;
+    let mut seller = Box::pin(shop(world, &host, &payer)).await?;
+    Box::pin(offers_publicly(&mut seller)).await?;
+    let payee = world.identity("shop")?.public();
     soon(receive(&payer)).await?;
     soon(payer.flush()).await?;
 
     world.lose_answer("GET", "/claims");
-    let amount = Amount {
-        asset: "btc".into(),
-        value: "1".into(),
-    };
     let options = PaymentOptions {
         endpoint: Some(ENDPOINT.into()),
         public_endpoints_confirmed: true,
         ..PaymentOptions::default()
     };
-    let paid = soon(payer.pay_without_request(shop.public().into(), amount, options)).await?;
-    let attempt = match paid.decision {
-        PaymentDecision::Outcome {
-            outcome:
-                PaymentOutcome::Paid { attempt_id, .. }
-                | PaymentOutcome::PaidOutcomeUnwritten { attempt_id }
-                | PaymentOutcome::PaidUnreported { attempt_id },
-        } => attempt_id,
-        PaymentDecision::Outcome { .. } => return Err("the payment was not made".into()),
-        PaymentDecision::Error { error } => return Err(error.into()),
+    let paid = soon(payer.pay_without_request(payee.into(), btc(), options)).await?;
+    let attempt = match decided(paid)? {
+        PaymentOutcome::Paid { attempt_id, .. }
+        | PaymentOutcome::PaidOutcomeUnwritten { attempt_id }
+        | PaymentOutcome::PaidUnreported { attempt_id } => attempt_id,
+        _ => return Err("the payment was not made".into()),
     };
     soon(payer.resume_payments()).await?;
     recorded(&payer, &attempt).await?;

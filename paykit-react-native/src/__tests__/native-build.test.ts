@@ -288,13 +288,13 @@ describe('Test wallet build', () => {
     expect(builds('ios')).toEqual(['npm run build:ios']);
   });
 
-  test('test_pack_check_finds_every_test_wallet_export', () => {
+  test('test_pack_check_finds_every_development_export', () => {
     // pack-check.mjs refuses generated bindings that call these.
     const script = path.join(packageDir, 'scripts', 'pack-check.mjs');
     const probe = `
       import { readFileSync } from 'node:fs';
-      import { testWalletExports } from ${JSON.stringify(script)};
-      const pattern = testWalletExports(readFileSync(process.argv[1], 'utf8'));
+      import { developmentExports } from ${JSON.stringify(script)};
+      const pattern = developmentExports(readFileSync(process.argv[1], 'utf8'));
       const names = JSON.parse(process.argv[2]);
       console.log(JSON.stringify(names.map((name) => pattern.test(name))));
     `;
@@ -305,9 +305,14 @@ describe('Test wallet build', () => {
       'uniffi_paykit_fn_func_test_outside_text_error',
       'uniffi_paykit_fn_method_checkoutfixture_host',
       'uniffi_paykit_fn_free_checkoutfixture',
+      'ubrn_uniffi_paykit_fn_constructor_wallethost_new_local_development',
+      '_uniffi_paykit_fn_constructor_wallethost_new_local_development',
+      'uniffi_paykit_checksum_constructor_wallethost_new_local_development',
       // Production names.
       'uniffi_paykit_fn_method_wallethost_complete_enrollment',
       'uniffi_paykit_fn_constructor_methodtransfer_new',
+      'uniffi_paykit_fn_constructor_wallethost_new',
+      'uniffi_paykit_checksum_constructor_wallethost_new',
     ];
     const result = spawnSync(
       process.execPath,
@@ -322,26 +327,20 @@ describe('Test wallet build', () => {
     );
     expect(result.stderr).toBe('');
     expect(JSON.parse(result.stdout)).toEqual([
-      true,
-      true,
-      true,
-      true,
-      true,
-      true,
-      false,
-      false,
+      ...Array(9).fill(true),
+      ...Array(4).fill(false),
     ]);
   });
 
-  test('test_pack_check_finds_test_wallet_exports_in_native_libraries', () => {
+  test('test_pack_check_finds_development_exports_in_native_libraries', () => {
     // pack-check.mjs also refuses a packed libpaykit.so or libpaykit.a that
     // exports one, as a test-wallet Android build next to a production iOS
     // build leaves them.
     const script = path.join(packageDir, 'scripts', 'pack-check.mjs');
     const probe = `
       import { readFileSync } from 'node:fs';
-      import { namesDevelopmentExport, testWalletExports } from ${JSON.stringify(script)};
-      const pattern = testWalletExports(readFileSync(process.argv[1], 'utf8'));
+      import { developmentExports, namesDevelopmentExport } from ${JSON.stringify(script)};
+      const pattern = developmentExports(readFileSync(process.argv[1], 'utf8'));
       const libraries = JSON.parse(process.argv[2]);
       console.log(JSON.stringify(libraries.map((names) =>
         namesDevelopmentExport(Buffer.from(names, 'latin1'), pattern)
@@ -358,6 +357,7 @@ describe('Test wallet build', () => {
       ),
       table('_uniffi_paykit_fn_method_checkoutfixture_host'),
       table('_uniffi_paykit_fn_free_checkoutfixture'),
+      table('_uniffi_paykit_fn_constructor_wallethost_new_local_development'),
       // Production names only.
       table(
         'uniffi_paykit_fn_method_wallethost_complete_enrollment',
@@ -376,45 +376,11 @@ describe('Test wallet build', () => {
       { encoding: 'utf8' }
     );
     expect(result.stderr).toBe('');
-    expect(JSON.parse(result.stdout)).toEqual([true, true, true, false]);
+    expect(JSON.parse(result.stdout)).toEqual([true, true, true, true, false]);
   });
 });
 
 describe('Local dispatch build', () => {
-  test('test_pack_check_finds_the_local_dispatch_export', () => {
-    const script = path.join(packageDir, 'scripts', 'pack-check.mjs');
-    const probe = `
-      import { LOCAL_DISPATCH_EXPORT } from ${JSON.stringify(script)};
-      const names = JSON.parse(process.argv[1]);
-      console.log(JSON.stringify(names.map((name) =>
-        LOCAL_DISPATCH_EXPORT.test(name)
-      )));
-    `;
-    const names = [
-      'ubrn_uniffi_paykit_fn_constructor_wallethost_new_local_development',
-      '_uniffi_paykit_fn_constructor_wallethost_new_local_development',
-      'uniffi_paykit_checksum_constructor_wallethost_new_local_development',
-      // Production names.
-      'uniffi_paykit_fn_constructor_wallethost_new',
-      'uniffi_paykit_checksum_constructor_wallethost_new',
-      'uniffi_paykit_fn_method_wallethost_complete_enrollment',
-    ];
-    const result = spawnSync(
-      process.execPath,
-      ['--input-type=module', '-e', probe, JSON.stringify(names)],
-      { encoding: 'utf8' }
-    );
-    expect(result.stderr).toBe('');
-    expect(JSON.parse(result.stdout)).toEqual([
-      true,
-      true,
-      true,
-      false,
-      false,
-      false,
-    ]);
-  });
-
   test('test_local_dispatch_constructor_keeps_the_name_the_checks_look_for', () => {
     // pack-check.mjs and paykit-ffi/build.sh look for the exported name, so
     // after a rename they would pass every build.

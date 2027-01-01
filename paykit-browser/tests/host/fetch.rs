@@ -189,6 +189,15 @@ async fn test_fetch_for_loopback_tests_allows_only_localhost() {
     }
 }
 
+/// Paths and queries that the browser's URL parser changes or that are never sent whole.
+const CHANGED_PATHS: [&str; 5] = [
+    "v1/x/directory",
+    "/v1/x/../y",
+    "/v1/x directory",
+    "/v1/x/feed?after=a b",
+    "/v1/x/directory#part",
+];
+
 /// A request `fetch` would not send as signed is refused before `fetch`: a path or query the
 /// URL parser changes, a fragment, a header `fetch` forbids, trims, merges or refuses, a
 /// method it refuses or upper-cases, and a body on a `GET` (Dispatch wire 7.1).
@@ -197,13 +206,7 @@ async fn test_fetch_refuses_requests_it_cant_send_as_signed() {
     let transport = FetchTransport::new(FetchConfig::default());
     let origin = "https://dispatch.invalid";
     let mut cases = Vec::new();
-    for path in [
-        "v1/x/directory",
-        "/v1/x/../y",
-        "/v1/x directory",
-        "/v1/x/feed?after=a b",
-        "/v1/x/directory#part",
-    ] {
+    for path in CHANGED_PATHS {
         let mut request = request(origin);
         request.path_and_query = path.into();
         cases.push(request);
@@ -337,22 +340,16 @@ async fn test_fetch_for_local_development_sends_only_the_signed_path() {
             matches!(&error, TransportError::InvalidRequest(what) if what.contains("header")),
             "{listener_port}: {error:?}"
         );
-        for path in [
-            "v1/x/directory",
-            "@dispatch.invalid/v1/x",
-            "/v1/x/../y",
-            "/v1/x directory",
-            "/v1/x/feed?after=a b",
-            "/v1/x/directory#part",
-        ] {
-            let mut request = request(LOCAL_ORIGIN);
-            request.path_and_query = path.into();
-            let error = transport.send(request).await.unwrap_err();
-            assert!(
-                matches!(error, TransportError::InvalidRequest(_)),
-                "{path}: {error:?}"
-            );
-        }
+    }
+    let transport = local(LOCAL_ORIGIN, LISTENER_PORT).unwrap();
+    for path in CHANGED_PATHS.into_iter().chain(["@dispatch.invalid/v1/x"]) {
+        let mut request = request(LOCAL_ORIGIN);
+        request.path_and_query = path.into();
+        let error = transport.send(request).await.unwrap_err();
+        assert!(
+            matches!(error, TransportError::InvalidRequest(_)),
+            "{path}: {error:?}"
+        );
     }
 }
 

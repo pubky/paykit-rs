@@ -64,7 +64,7 @@ const TEST_WALLET_SOURCE = path.join(
  * methods, clone and free. The TypeScript and the C++ bindings call them
  * by these names, the TypeScript with a `ubrn_` prefix.
  */
-export function testWalletExports(source) {
+function testWalletExports(source) {
   const functions = [
     ...source.matchAll(
       /^#\[uniffi::export\b[^\]]*\]\npub (?:async )?fn (\w+)/gm
@@ -88,8 +88,18 @@ export function testWalletExports(source) {
  * exports, `WalletHost::new_local_development`
  * (paykit-ffi/src/local_dispatch.rs).
  */
-export const LOCAL_DISPATCH_EXPORT =
+const LOCAL_DISPATCH_EXPORT =
   /uniffi_paykit_(?:fn|checksum)_constructor_wallethost_new_local_development/;
+
+/**
+ * A pattern for every export that only a development build has, given the
+ * source of `checkout.rs`.
+ */
+export function developmentExports(testWalletSource) {
+  return new RegExp(
+    `${testWalletExports(testWalletSource).source}|${LOCAL_DISPATCH_EXPORT.source}`
+  );
+}
 
 /**
  * Whether a native library names a development-only export. Such a name is
@@ -128,11 +138,8 @@ function checkPack() {
   const unprepared = generated
     .filter(({ source }) => !source.startsWith(`${MARKER}\n`))
     .map(({ file }) => file);
-  const testExport = testWalletExports(
+  const developmentExport = developmentExports(
     readFileSync(TEST_WALLET_SOURCE, 'utf8')
-  );
-  const developmentExport = new RegExp(
-    `${testExport.source}|${LOCAL_DISPATCH_EXPORT.source}`
   );
   const development = [
     ...generated

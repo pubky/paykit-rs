@@ -90,7 +90,7 @@ impl ByHand {
     }
 }
 
-fn btc() -> Amount {
+pub(super) fn btc() -> Amount {
     Amount {
         asset: "btc".into(),
         value: "1".into(),
@@ -107,7 +107,7 @@ fn unrequested(wallet: &Arc<NativeWallet>, p: &Wallets) -> Call {
 }
 
 /// The outcome of the payment, or why there is none.
-fn decided(result: PaymentResult) -> Result<PaymentOutcome, WalletError> {
+pub(super) fn decided(result: PaymentResult) -> Result<PaymentOutcome, WalletError> {
     match result.decision {
         PaymentDecision::Outcome { outcome } => Ok(outcome),
         PaymentDecision::Error { error } => Err(error),
