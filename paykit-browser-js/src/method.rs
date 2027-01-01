@@ -134,8 +134,8 @@ impl EndpointSupport {
 struct Payer {
     app: AppId,
     /// The `pay` that the latest handoff left running, as another call waited for the wallet.
-    /// [`Driver::pay`](crate::driver::Driver::pay) clears it before its call and takes it after:
-    /// one that any other call left is told by nobody.
+    /// [`Driver::pay`](crate::driver::Driver::pay) takes it in its own turn. One that is left as a
+    /// turn ends is told by nobody, and the driver drops it.
     left: Option<StillPaying>,
 }
 

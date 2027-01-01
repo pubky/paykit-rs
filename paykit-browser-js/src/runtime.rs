@@ -22,8 +22,8 @@ pub const HOST_CALL_LIMIT_MS: u64 = 10_000;
 
 /// The worker's timer, its background tasks and a clock to measure a wait by.
 pub trait Runtime: Timer {
-    /// The milliseconds since some fixed moment. Unlike the wall clock it never goes back, also when
-    /// the user or the system changes the time.
+    /// The milliseconds since some fixed moment. Unlike the wall clock it never goes back, also
+    /// when the user or the system changes the time.
     fn monotonic_ms(&self) -> u64;
 
     /// Run `task` to its end, apart from whoever started it.

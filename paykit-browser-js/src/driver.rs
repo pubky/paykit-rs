@@ -424,8 +424,6 @@ impl<W: Wallet> Shared<W> {
         let turn = self.queue(
             |wallet| {
                 Box::pin(async move {
-                    // One that an earlier command left isn't this call's to tell.
-                    drop(rail.left_paying());
                     let turn = if_approved(wallet, |wallet| {
                         Box::pin(async move {
                             Ok(match wallet.payee_turn(look_up, call).await {
@@ -903,6 +901,9 @@ async fn work<W: Wallet>(end: End<W>, mut wallet: W) {
                 });
             }
         }
+        // A `pay` the turn left running is told only by a `Driver::pay`, which has taken it by
+        // now. Otherwise nobody waits for it, so its limit ends here. Its answer is still recorded.
+        drop(rail.left_paying());
         // After a command that failed too. Before its answer, so that a caller who then waits for
         // what it left to send finds the tasks.
         wallet.start_peer_work(&peers).await;

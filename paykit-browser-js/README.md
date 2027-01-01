@@ -109,6 +109,9 @@ the events of `unacknowledged_events` before it acknowledges anything.
 - The browser can't read the payment records that moved to the user's Homeserver (Paykit spec 6.1),
   since the Homeserver reader has only `get`. Previews, payments and a payee's confirmation of a
   payment are judged without them.
+- While the Dispatch doesn't answer, each read that `Driver::follow_feed` tries again holds the
+  wallet until that read's own time limit, and the other calls wait. After a request without an
+  answer, `paykit-ffi` asks the Dispatch outside the wallet before it reads.
 
 ## Store
 

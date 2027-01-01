@@ -620,6 +620,29 @@ async fn test_driver_resume_that_hands_off_gives_way_to_a_waiting_call() {
 }
 
 #[tokio::test]
+async fn test_driver_resume_that_gave_way_leaves_no_wait_and_its_late_answer_is_recorded() {
+    let w = World::new();
+    let attempt = AttemptId::from_bytes(ATTEMPT);
+    w.books.lock().unwrap().journal.insert(attempt, OPEN);
+    w.resumes_to(Some(PAID));
+    let (rail, method) = (Arc::clone(&w.rail), Arc::clone(&w.host.method));
+    let resume = w.driver.call(move |_| {
+        let pay = move || method.start(attempt);
+        Box::pin(async move { Ok(rail.hand_off(attempt, false, pay).await) })
+    });
+    let resume = tokio::spawn(resume);
+    w.host.runtime.settled().await;
+    w.note("call").await.unwrap().unwrap();
+    let told = resume.await.unwrap().unwrap();
+    assert!(matches!(told, Err(RailError::Unavailable(_))), "{told:?}");
+    assert!(w.rail.handoff_running(attempt));
+    assert!(w.rail.left_paying().is_none());
+    w.host.answer(Ok(paid())).await;
+    assert_eq!(w.books.lock().unwrap().journal[&attempt], PAID);
+    assert_eq!((w.resumes(), w.kept()), (1, 0));
+}
+
+#[tokio::test]
 async fn test_driver_pay_without_a_handoff_tells_no_other_attempts_outcome() {
     let w = World::new();
     let attempt = AttemptId::from_bytes(ATTEMPT);

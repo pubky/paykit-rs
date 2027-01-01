@@ -253,6 +253,28 @@ async fn test_driver_payment_repeated_and_refused_late_stays_open() {
 }
 
 #[tokio::test]
+async fn test_driver_settle_that_gave_way_leaves_no_wait_and_its_late_answer_is_recorded() {
+    // The history forgets at once, so the settle hands the attempt off again.
+    let p = Payer::at(TestHost {
+        history_retention_ms: Some(0),
+        ..TestHost::default()
+    })
+    .await;
+    let attempt = p.left_paying().await;
+    let lost = RailError::Unavailable("the answer was lost".into());
+    p.host.answer(Err(lost)).await;
+    assert_eq!(p.host.method.paid_for(), [attempt, attempt]);
+    // No time passes here. The settle gives way to this call.
+    assert_eq!(p.status().await, RequestStatus::BeingPaidHere);
+    let rail = &p.driver.shared.rail;
+    assert!(rail.handoff_running(attempt));
+    assert!(rail.left_paying().is_none());
+    p.host.answer(Ok(paid())).await;
+    assert_eq!(p.journaled(attempt).await, Some(PAID));
+    assert_eq!(p.host.method.paid_for(), [attempt, attempt]);
+}
+
+#[tokio::test]
 async fn test_driver_payment_left_by_a_closed_wallet_is_recorded_once_it_is_open() {
     let mut p = Payer::new().await;
     let call = p.pay().await;
