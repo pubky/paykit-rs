@@ -7,6 +7,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc24] - 2027-01-01
+
+Twenty-fourth published build of Paykit v0.2, for integration work. It is not the launch build.
+
 ### The wallet
 
 - A new wallet is ready sooner. Its first `receive` reads the lists of the account up to four at a
