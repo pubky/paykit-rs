@@ -19,7 +19,7 @@
 //!
 //! Once a wallet has a driver, its messages are sent and its senders looked up with no further call.
 //! The host runs [`Driver::follow_feed`](driver::Driver::follow_feed) to receive. It stores the
-//! events of each read, and only then acknowledges them: the loop never does.
+//! events of each read, and acknowledges them when the docs there say: the loop never does.
 //!
 //! `host`, on `wasm32-unknown-unknown` only, joins them to what the host gives in JavaScript: its
 //! Homeserver reader, its payment method and its choice of wrapping key.

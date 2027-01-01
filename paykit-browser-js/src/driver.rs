@@ -617,8 +617,8 @@ impl<W: Wallet> Driver<W> {
     }
 
     /// As [`Self::read`], for a call that changes only what this device holds, and nothing at the
-    /// Dispatch: listing the events that wait for an acknowledgement, and acknowledging them. A
-    /// removed app still stores and acknowledges its events.
+    /// Dispatch: listing the events that wait for an acknowledgement, and acknowledging them when
+    /// [`Paykit::receive`] allows it. A removed app still stores and acknowledges its events.
     ///
     /// # Errors
     ///

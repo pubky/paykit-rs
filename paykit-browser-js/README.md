@@ -89,20 +89,28 @@ When the method answered `Paid` and the wallet couldn't record it yet, the outco
 
 `Driver::follow_feed` reads the feed, and then again each time it shows something, until the host's
 stop signal or the wallet's closing ends it. It waits on the feed without the wallet, so the calls go
-on meanwhile. One such loop runs at a time, and a second one ends at once. For each read it hands
-over, the host:
+on meanwhile. One such loop runs at a time, and a second one ends at once. For each read that
+succeeded, the host:
 
 1. stores what the events say;
-2. then acknowledges them, with `ack_events_for("paykit", id)` in a `Driver::tidy`. That covers every
-   event up to `id`, so acknowledge none before those ahead of it are stored;
+2. then acknowledges up to the last duty event that this read's report shows, and no further, with
+   `ack_events_for("paykit", id)` in a `Driver::tidy`. That covers every event up to `id`, so
+   acknowledge none before those ahead of it are stored;
 3. answers `true`, for the next read.
 
 The loop acknowledges nothing itself. A host that couldn't take a read answers `false`, which ends the
-loop. A failed read is handed over too, and tried again after a pause. The loop ends with
-`app_removed` once the app was removed.
+loop. A failed read is handed over too, and after `true` it is tried again once a pause is over. The
+loop ends with `app_removed` once the app was removed.
 
-After a read that failed or that it didn't take, and each time it opens the wallet, the host stores
-the events of `unacknowledged_events` before it acknowledges anything.
+After a read that failed or that it didn't take, and each time it opens the wallet, the host:
+
+1. stores what the events of `unacknowledged_events` say;
+2. then waits for the next read that succeeds before it acknowledges, again only up to the last duty
+   event of that read's report. The SDK takes what it needs from the events during that read, and
+   only from those not acknowledged yet.
+
+A `StoredEntryDropped` event for `WaitingReason::Admission` may have to wait longer, as the
+[host guide](../docs/paykit-host-guide.md#notices-and-errors) says.
 
 ## What is missing
 

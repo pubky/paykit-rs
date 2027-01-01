@@ -40,9 +40,11 @@ impl Driver<Paykit> {
     ///
     /// Each read is one [`Driver::receive`]. The next begins once the host took that one, which it
     /// says with `true`. A failed read is handed over too, and is tried again after a pause that
-    /// grows from a second to a minute. The loop acknowledges nothing: the host does, once it has
-    /// kept what an event says, and until then [`Paykit::unacknowledged_events`] lists the event.
-    /// That is also how the host finds the events of a read it didn't take.
+    /// grows from a second to a minute. The loop acknowledges nothing: the host does, as
+    /// [`Paykit::receive`] says under "Acknowledging duty events", and until then
+    /// [`Paykit::unacknowledged_events`] lists the events. That is also how the host finds those of a
+    /// read that failed or that it didn't take, which it acknowledges only after a later read that
+    /// succeeded.
     ///
     /// `stop` ends a wait or a pause at once, and so does closing the wallet. A read under way ends
     /// first, and is still handed over, but the loop then no longer waits for the host to take it.
