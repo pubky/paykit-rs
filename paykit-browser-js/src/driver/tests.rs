@@ -34,6 +34,10 @@ struct Books {
     /// Whether the signer removed the app, and whether the wallet knows.
     removed: bool,
     removal_known: bool,
+    /// How many writes its calls saved, each of which takes a `send_kept`, and whether the
+    /// Dispatch answers none.
+    kept: usize,
+    unanswered: bool,
 }
 
 struct TestWallet(Arc<Mutex<Books>>);
@@ -85,6 +89,28 @@ impl Wallet for TestWallet {
     fn journaled(&self, attempt: AttemptId) -> BoxFuture<'_, Result<Option<Entry>, WalletError>> {
         let entry = self.0.lock().unwrap().journal.get(&attempt).copied();
         Box::pin(async move { Ok(entry) })
+    }
+
+    /// It has nobody to ask. `peer_work` tests the tasks with the SDK's wallet.
+    fn start_peer_work<'a>(&'a mut self, _: &'a Peers<Self>) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn kept_to_send(&self) -> bool {
+        self.0.lock().unwrap().kept > 0
+    }
+
+    fn send_kept(&mut self) -> BoxFuture<'_, ()> {
+        let books = Arc::clone(&self.0);
+        books.lock().unwrap().log.push("send kept");
+        Box::pin(async move {
+            if books.lock().unwrap().unanswered {
+                std::future::pending::<()>().await;
+            }
+            let mut books = books.lock().unwrap();
+            books.kept -= 1;
+            books.log.push("sent");
+        })
     }
 }
 
@@ -146,6 +172,15 @@ impl World {
             })
         });
         (release, tokio::spawn(call))
+    }
+
+    /// A turn of a peer task, which notes that it ran.
+    fn turn(&self, name: &'static str) -> JoinHandle<Result<(), WalletError>> {
+        let turn = self.driver.shared.turn(move |wallet| {
+            wallet.0.lock().unwrap().log.push(name);
+            Box::pin(async { Ok(()) })
+        });
+        tokio::spawn(turn)
     }
 
     /// A read of the feed that ends only as a call waits.
@@ -273,6 +308,106 @@ async fn test_driver_feed_read_ends_for_a_call_but_not_for_another_read() {
 }
 
 #[tokio::test]
+async fn test_driver_peer_turns_that_wait_go_before_a_feed_read_and_later_ones_after_the_calls() {
+    let w = World::new();
+    let (release, _held) = w.hold();
+    let read = w.read();
+    let shared = Arc::clone(&w.driver.shared);
+    // While this one runs, another comes.
+    let first = w.driver.shared.turn(move |wallet| {
+        wallet.0.lock().unwrap().log.push("first");
+        let later = shared.turn(|wallet| {
+            wallet.0.lock().unwrap().log.push("later");
+            Box::pin(async { Ok(()) })
+        });
+        tokio::spawn(later);
+        Box::pin(async { Ok(()) })
+    });
+    let turns = [tokio::spawn(first), w.turn("second")];
+    let call = w.note("call");
+    w.host.runtime.settled().await;
+    assert!(w.log().is_empty());
+    release.send(()).unwrap();
+    w.host.runtime.settled().await;
+    assert_eq!(w.log(), ["first", "second", "read", "call", "later"]);
+    for done in turns.into_iter().chain([read, call]) {
+        done.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn test_driver_peer_turn_goes_behind_the_calls_and_ends_a_feed_read() {
+    let w = World::new();
+    let (release, _held) = w.hold();
+    let _turn = w.turn("turn");
+    let _calls = [w.note("one"), w.note("two")];
+    release.send(()).unwrap();
+    w.host.runtime.settled().await;
+    assert_eq!(w.log(), ["one", "two", "turn"]);
+    let read = w.read();
+    w.host.runtime.settled().await;
+    assert!(!read.is_finished());
+    w.turn("turn").await.unwrap().unwrap();
+    read.await.unwrap().unwrap();
+    assert_eq!(w.log()[3..], ["read", "turn"]);
+}
+
+#[tokio::test]
+async fn test_driver_peer_turn_made_while_pay_runs_runs_at_once() {
+    let w = World::new();
+    w.resumes_to(Some(PAID));
+    let paying = w.pay().await;
+    // No time passes here.
+    w.turn("turn").await.unwrap().unwrap();
+    assert!(!paying.is_finished());
+    w.host.answer(Ok(paid())).await;
+    let told = Told::Later {
+        entry: Some(PAID),
+        paid: true,
+    };
+    assert_eq!(paying.await.unwrap().unwrap(), told);
+    assert_eq!(w.log(), ["turn", "settle", "outcome"]);
+}
+
+#[tokio::test]
+async fn test_driver_sends_what_was_saved_until_nothing_is_left() {
+    let w = World::new();
+    let saves = w.driver.call(|wallet| {
+        wallet.0.lock().unwrap().kept = 2;
+        Box::pin(async { Ok(()) })
+    });
+    saves.await.unwrap();
+    w.host.runtime.settled().await;
+    assert_eq!(w.log(), ["send kept", "sent", "send kept", "sent"]);
+}
+
+#[tokio::test]
+async fn test_driver_drops_the_sending_of_what_was_saved_for_whatever_comes() {
+    let w = World::new();
+    w.books.lock().unwrap().kept = 1;
+    w.books.lock().unwrap().unanswered = true;
+    for (name, queued) in [("call", w.note("call")), ("turn", w.turn("turn"))] {
+        // No time passes here.
+        queued.await.unwrap().unwrap();
+        w.host.runtime.settled().await;
+        // It begins again after that.
+        let log = w.log();
+        assert_eq!(log[log.len() - 1], "send kept", "{name}: {log:?}");
+    }
+    assert!(!w.log().contains(&"sent"));
+    w.books.lock().unwrap().unanswered = false;
+    w.note("after").await.unwrap().unwrap();
+    w.host.runtime.settled().await;
+    assert_eq!(w.log()[w.log().len() - 3..], ["after", "send kept", "sent"]);
+
+    w.books.lock().unwrap().kept = 1;
+    w.books.lock().unwrap().unanswered = true;
+    w.note("again").await.unwrap().unwrap();
+    w.driver.close().await.unwrap();
+    assert_eq!(w.log().last(), Some(&"dropped"));
+}
+
+#[tokio::test]
 async fn test_driver_refuses_calls_from_inside_a_callback() {
     let w = World::new();
     let answers = Arc::new(Mutex::new(Vec::new()));
@@ -305,7 +440,7 @@ async fn test_driver_refuses_calls_from_inside_a_callback() {
 async fn test_driver_close_answers_every_waiting_call() {
     let w = World::new();
     let (release, held) = w.hold();
-    let waiting = [w.note("one"), w.note("two"), w.read()];
+    let waiting = [w.note("one"), w.note("two"), w.read(), w.turn("turn")];
     w.host.runtime.settled().await;
     let closed = tokio::spawn(w.driver.close());
     w.host.runtime.settled().await;

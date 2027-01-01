@@ -20,7 +20,7 @@ use super::*;
 use crate::driver::Driver;
 use crate::input::{self, pubky_id_text};
 use crate::method::HostRail;
-use crate::test_world::{World, BOLT11, PAYLOAD};
+use crate::test_world::{received, World, BOLT11, PAYLOAD};
 
 /// The value of a JavaScript expression.
 fn js(expression: &str) -> JsValue {
@@ -530,6 +530,27 @@ async fn test_host_method_throwing_from_pay_leaves_the_payment_open() {
     let outcome = pay(&world, &driver).await;
     assert_no_host_text(&outcome);
     assert!(matches!(outcome, PayOutcome::Pending { .. }), "{outcome:?}");
+}
+
+#[wasm_bindgen_test]
+async fn test_host_worker_sends_a_message_with_no_further_call() {
+    let rail = Arc::new(rail("{}"));
+    let (mut world, mut wallet) =
+        World::new(Arc::clone(&rail) as Arc<_>, Arc::new(WorkerRuntime)).await;
+    wallet.send_apart(true);
+    let driver = Driver::start(wallet, rail);
+    let request = world.request;
+    let call = driver.call(move |wallet| {
+        Box::pin(async move { Ok(wallet.reject_request(&request, None).await?) })
+    });
+    call.await.unwrap();
+    for _ in 0..100 {
+        WorkerRuntime.sleep(1).await;
+        if received(&mut world.shop).await == ["paykit.payment_request_rejection"] {
+            return;
+        }
+    }
+    panic!("nothing was sent");
 }
 
 #[wasm_bindgen_test]

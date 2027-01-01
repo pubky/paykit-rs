@@ -5,23 +5,30 @@
 //! the wait for the payment method's `pay`. When that answers after the wallet stopped waiting for
 //! it, the answer is recorded through the same queue, in its turn (Paykit spec 7.2).
 //!
+//! What a call leaves to ask of other people's servers is asked by tasks beside the calls
+//! ([`peer_work`](crate::peer_work)). They take their turns in the wallet while no call waits, and
+//! before a read of the feed.
+//!
 //! Once the identity's signer removed the app, a call that needs its approval answers
 //! `app_removed`, and the wallet can still be read ([`Driver::read`], [`Driver::tidy`]).
 
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
+use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Poll, Waker};
 
 use futures_channel::oneshot;
 use paykit_sdk::{
-    AttemptId, Paykit, Rail, RailOutcome, ReceiveSummary, Stage, WaitingCall, WaitingCalls,
+    AttemptId, MessageDelivery, Paykit, Rail, RailOutcome, ReceiveSummary, Stage, WaitingCall,
+    WaitingCalls,
 };
 use pubky_dispatch_client::transport::BoxFuture;
 
 use crate::error::WalletError;
 use crate::flights::{Answer, AppId, Flights, Wake};
 use crate::method::HostRail;
+use crate::peer_work::{Peers, Tasks};
 use crate::runtime::refuse_reentry;
 
 /// The first wait before a late answer that couldn't be recorded is tried again, in
@@ -55,6 +62,19 @@ pub trait Wallet: Send + 'static {
 
     /// What the journal holds of an attempt, `None` when it doesn't hold the attempt.
     fn journaled(&self, attempt: AttemptId) -> BoxFuture<'_, Result<Option<Entry>, WalletError>>;
+
+    /// Start a task for each request to other people's servers that is due and has none, and tell
+    /// whoever waits for a message that was tried. It makes no request itself.
+    fn start_peer_work<'a>(&'a mut self, peers: &'a Peers<Self>) -> BoxFuture<'a, ()>
+    where
+        Self: Sized;
+
+    /// Whether a call saved a write that [`Self::send_kept`] can send now
+    /// ([`Paykit::kept_to_send`]).
+    fn kept_to_send(&self) -> bool;
+
+    /// Send some of what calls saved ([`Paykit::send_kept`]). It can be dropped at any point.
+    fn send_kept(&mut self) -> BoxFuture<'_, ()>;
 }
 
 /// What the journal says of an attempt.
@@ -115,13 +135,56 @@ impl Wallet for Paykit {
             }))
         })
     }
+
+    fn start_peer_work<'a>(&'a mut self, peers: &'a Peers<Self>) -> BoxFuture<'a, ()> {
+        Box::pin(peers.start(self))
+    }
+
+    fn kept_to_send(&self) -> bool {
+        Paykit::kept_to_send(self)
+    }
+
+    fn send_kept(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            // A failure is no call's: what stops the wallet is the next call's answer, and the
+            // rest goes with a receive.
+            let _ = Paykit::send_kept(self).await;
+        })
+    }
 }
 
-/// A call as the worker runs it. It answers its caller itself.
-type Job<W> = Box<dyn for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, ()> + Send>;
+/// A call as the worker runs it. What it gives answers the caller.
+type Job<W> = Box<dyn for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Tell> + Send>;
+
+type Tell = Box<dyn FnOnce() + Send>;
+
+/// `call` as the worker runs it, and its answer.
+fn job<W, T, F>(call: F) -> (Job<W>, oneshot::Receiver<Result<T, WalletError>>)
+where
+    W: Wallet,
+    T: Send + 'static,
+    F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+{
+    let (answer, answered) = oneshot::channel();
+    let job: Job<W> = Box::new(|wallet| {
+        Box::pin(async move {
+            let told = call(wallet).await;
+            let tell: Tell = Box::new(|| {
+                // The caller may have gone.
+                let _ = answer.send(told);
+            });
+            tell
+        })
+    });
+    (job, answered)
+}
 
 enum Command<W> {
     Call(Job<W>),
+    /// A read of the feed, which ends once anything but another read waits.
+    ReadFeed(Job<W>),
+    /// A turn of a task that asks other people's servers.
+    PeerTurn(Job<W>),
     /// Record the late answers of the payment method.
     Settle,
 }
@@ -132,6 +195,10 @@ type Queued<W> = (Command<W>, Option<WaitingCall>);
 
 struct State<W> {
     queue: VecDeque<Queued<W>>,
+    /// The peer turns, which have a queue of their own: any call goes before them.
+    turns: VecDeque<Queued<W>>,
+    /// How many of them still go before the feed read whose turn came.
+    before_read: Option<usize>,
     /// Wakes the worker, which waits for a command.
     worker: Option<Waker>,
     /// Set as the wallet closes: ends the feed read under way.
@@ -140,11 +207,33 @@ struct State<W> {
     closed: Option<Vec<oneshot::Sender<()>>>,
 }
 
-struct Shared<W> {
+impl<W> State<W> {
+    /// The next command but a peer turn that no feed read waits for. Before such a read go the
+    /// turns that wait as its own comes: it would end for them, and the host's next read could
+    /// come before them each time. One that comes later stays behind the calls after the read.
+    fn next(&mut self) -> Option<Command<W>> {
+        if let Some((Command::ReadFeed(_), _)) = self.queue.front() {
+            let left = self.before_read.take().unwrap_or(self.turns.len());
+            if let Some(later) = left.checked_sub(1) {
+                self.before_read = Some(later);
+                return self.next_turn();
+            }
+        }
+        self.queue.pop_front().map(|(command, _)| command)
+    }
+
+    fn next_turn(&mut self) -> Option<Command<W>> {
+        self.turns.pop_front().map(|(turn, _)| turn)
+    }
+}
+
+/// What the driver, its worker and the peer tasks share.
+pub(crate) struct Shared<W> {
     state: Mutex<State<W>>,
-    /// The calls that wait for the wallet, except the reads of the feed.
+    /// The calls and the peer turns that wait for the wallet, but no read of the feed.
     waiting: WaitingCalls,
     rail: Arc<HostRail>,
+    pub(crate) tasks: Arc<Tasks>,
 }
 
 impl<W> Shared<W> {
@@ -154,7 +243,9 @@ impl<W> Shared<W> {
 
     /// Queue `command`, or leave it out if it is a settle and one is queued. One that isn't queued
     /// is dropped after the lock is released: what a job holds may close a wallet as it goes.
-    fn push(&self, command: Command<W>, waiting: Option<WaitingCall>) -> Result<(), WalletError> {
+    fn push(&self, command: Command<W>) -> Result<(), WalletError> {
+        let counts = !matches!(command, Command::ReadFeed(_));
+        let waiting = counts.then(|| self.waiting.add());
         let settles = |command: &Command<W>| matches!(command, Command::Settle);
         let mut state = self.state();
         if state.closing.is_some() {
@@ -163,7 +254,11 @@ impl<W> Shared<W> {
         if settles(&command) && state.queue.iter().any(|(queued, _)| settles(queued)) {
             return Ok(());
         }
-        state.queue.push_back((command, waiting));
+        let queue = match command {
+            Command::PeerTurn(_) => &mut state.turns,
+            _ => &mut state.queue,
+        };
+        queue.push_back((command, waiting));
         self.rail.set_called(true);
         if let Some(worker) = state.worker.take() {
             worker.wake();
@@ -174,10 +269,11 @@ impl<W> Shared<W> {
     /// Queue a settle, unless one is queued.
     fn settle(&self) {
         // A wallet that has closed settles when it is opened again.
-        let _ = self.push(Command::Settle, Some(self.waiting.add()));
+        let _ = self.push(Command::Settle);
     }
 
-    /// Take no further call, and answer those that wait. The call under way goes on.
+    /// Take no further call, answer those that wait, and end the tasks and whoever waits for
+    /// them. The call under way goes on.
     fn close(&self) {
         let refused = {
             let mut state = self.state();
@@ -188,29 +284,44 @@ impl<W> Shared<W> {
             if let Some(worker) = state.worker.take() {
                 worker.wake();
             }
-            std::mem::take(&mut state.queue)
+            (
+                std::mem::take(&mut state.queue),
+                std::mem::take(&mut state.turns),
+            )
         };
         // A caller whose job is dropped finds the wallet closed.
         drop(refused);
+        self.tasks.close();
         self.rail.closed();
     }
 
-    /// The next command, a settle once `retry` is over, or `None` once the wallet closes.
+    /// The next command: one of the queue, a settle once `retry` is over, or else a peer turn.
+    /// `None` once the wallet closes.
     async fn next(&self, retry: &mut Option<Retry>) -> Option<Command<W>> {
+        let take = |state: &mut State<W>, next: fn(&mut State<W>) -> Option<Command<W>>| {
+            let command = next(state)?;
+            let called = !state.queue.is_empty() || !state.turns.is_empty();
+            self.rail.set_called(called);
+            Some(command)
+        };
         poll_fn(|cx| {
             {
                 let mut state = self.state();
                 if state.closing.is_some() {
                     return Poll::Ready(None);
                 }
-                if let Some((command, _)) = state.queue.pop_front() {
-                    self.rail.set_called(!state.queue.is_empty());
+                if let Some(command) = take(&mut state, State::next) {
                     return Poll::Ready(Some(command));
                 }
                 state.worker = Some(cx.waker().clone());
             }
-            match retry {
-                Some(retry) => retry.over.as_mut().poll(cx).map(|()| Some(Command::Settle)),
+            if let Some(retry) = retry {
+                if retry.over.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Some(Command::Settle));
+                }
+            }
+            match take(&mut self.state(), State::next_turn) {
+                Some(turn) => Poll::Ready(Some(turn)),
                 None => Poll::Pending,
             }
         })
@@ -224,25 +335,34 @@ impl<W: Wallet> Shared<W> {
         &self,
         call: F,
         pays: bool,
-        waiting: Option<WaitingCall>,
+        command: fn(Job<W>) -> Command<W>,
     ) -> impl Future<Output = Result<T, WalletError>> + Send
     where
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
-        let (answer, answered) = oneshot::channel();
-        let job: Job<W> = Box::new(|wallet| {
-            Box::pin(async move {
-                // The caller may have gone.
-                let _ = answer.send(call(wallet).await);
-            })
-        });
+        let (job, answered) = job(call);
         let admitted = if pays && !self.rail.declaration().history {
             Err(WalletError::PaymentMethodWithoutLookup)
         } else {
             refuse_reentry()
         };
-        let queued = admitted.and_then(|()| self.push(Command::Call(job), waiting));
+        let queued = admitted.and_then(|()| self.push(command(job)));
+        async move {
+            queued?;
+            answered.await.map_err(|_| WalletError::Closed)?
+        }
+    }
+
+    /// Run `call` in a turn of a peer task, and give its answer. It goes behind every call that
+    /// waits, but before a read of the feed, and ends a read under way.
+    pub(crate) fn turn<T, F>(&self, call: F) -> impl Future<Output = Result<T, WalletError>> + Send
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+    {
+        let (job, answered) = job(|wallet| Box::pin(told_if_removed(wallet, call)));
+        let queued = self.push(Command::PeerTurn(job));
         async move {
             queued?;
             answered.await.map_err(|_| WalletError::Closed)?
@@ -297,12 +417,15 @@ impl<W: Wallet> Driver<W> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 queue: VecDeque::new(),
+                turns: VecDeque::new(),
+                before_read: None,
                 worker: None,
                 closing: None,
                 closed: Some(Vec::new()),
             }),
             waiting: WaitingCalls::default(),
             rail: Arc::clone(&rail),
+            tasks: Arc::new(Tasks::new(Arc::clone(rail.runtime()))),
         });
         let app = wallet.app_id();
         let weak = Arc::downgrade(&shared);
@@ -343,11 +466,10 @@ impl<W: Wallet> Driver<W> {
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
-        let waiting = self.shared.waiting.add();
         self.shared.queue(
             |wallet| Box::pin(if_approved(wallet, call)),
             false,
-            Some(waiting),
+            Command::Call,
         )
     }
 
@@ -379,11 +501,10 @@ impl<W: Wallet> Driver<W> {
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
-        let waiting = self.shared.waiting.add();
         self.shared.queue(
             |wallet| Box::pin(told_if_removed(wallet, call)),
             false,
-            Some(waiting),
+            Command::Call,
         )
     }
 
@@ -427,7 +548,7 @@ impl<W: Wallet> Driver<W> {
                 })
             },
             true,
-            Some(shared.waiting.add()),
+            Command::Call,
         );
         async move {
             let (told, left) = told.await?;
@@ -441,7 +562,7 @@ impl<W: Wallet> Driver<W> {
             let read = shared.queue(
                 move |wallet| Box::pin(async move { Ok(outcome(wallet, attempt, paid).await) }),
                 false,
-                Some(shared.waiting.add()),
+                Command::Call,
             );
             match read.await {
                 Ok(Some(outcome)) => Ok(outcome),
@@ -463,14 +584,16 @@ impl<W: Wallet> Driver<W> {
         self.shared.queue(
             |wallet| Box::pin(if_approved(wallet, |wallet| call(wallet, waiting))),
             false,
-            None,
+            Command::ReadFeed,
         )
     }
 
     /// Close the wallet: every call that waits answers [`WalletError::Closed`], and the call under
     /// way ends first, without waiting for the payment method or for more of the feed. The
-    /// wallet and its store are released when the future ends. A `pay` of the method runs on;
-    /// its answer is kept for the wallet's next opening in this worker.
+    /// wallet and its store are released when the future ends. The requests to other people's
+    /// servers end too: a message they didn't deliver stays queued, for the first
+    /// [`Driver::flush`] after the next opening. A `pay` of the method runs on; its answer is kept
+    /// for the wallet's next opening in this worker.
     ///
     /// # Errors
     ///
@@ -506,6 +629,54 @@ impl Driver<Paykit> {
             Box::pin(async move { Ok(wallet.receive_until_called(&waiting).await?) })
         })
     }
+
+    /// Have every queued message tried once ([`Paykit::flush`]), and wait until each was, every
+    /// send under way has ended, and so has every look-up of a sender whose message waits. After
+    /// 20 seconds it waits for no further look-up, only for those under way. It doesn't wait for
+    /// the message that asks a newly added contact to send again ([`Paykit::asks_new_contact`]).
+    /// The other calls go on meanwhile, and the sends also when the caller drops the future.
+    ///
+    /// A message that couldn't be delivered is no error: it stays queued, and
+    /// [`Paykit::message_delivery`] says so. Call this before the page goes away.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::call`], and [`WalletError::Closed`] when the wallet closes meanwhile.
+    pub fn flush(&self) -> impl Future<Output = Result<(), WalletError>> + Send {
+        let tasks = Arc::clone(&self.shared.tasks);
+        let waits = Arc::clone(&tasks);
+        let flushed = self.call(|wallet| {
+            Box::pin(async move {
+                wallet.flush().await?;
+                Ok(waits.tried(wallet.messages_to_send()))
+            })
+        });
+        async move {
+            // It is dropped once they were tried, or as the wallet closes.
+            let _ = flushed.await?.await;
+            tasks.finish().await;
+            if tasks.closed() {
+                return Err(WalletError::Closed);
+            }
+            Ok(())
+        }
+    }
+
+    /// Where the message `msg_id` stands ([`Paykit::message_delivery`]) once its try has ended, or
+    /// at once if none is due or under way. It has no time limit of its own. The message goes also
+    /// when the caller drops the future.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read`], and [`WalletError::Closed`] when the wallet closes meanwhile.
+    pub fn message_delivery_after_try(
+        &self,
+        msg_id: String,
+    ) -> impl Future<Output = Result<Option<MessageDelivery>, WalletError>> + Send {
+        let tasks = Arc::clone(&self.shared.tasks);
+        let told = self.read(move |_| Box::pin(async move { Ok(tasks.delivery(msg_id)) }));
+        async move { told.await?.await.map_err(|_| WalletError::Closed)? }
+    }
 }
 
 impl<W: Wallet> Drop for Driver<W> {
@@ -533,15 +704,45 @@ impl<W> Drop for End<W> {
     }
 }
 
+/// The next command ([`Shared::next`]). While there is none, the wallet sends what its calls
+/// saved. Whatever comes ends that where it is, so nothing waits for a Dispatch that doesn't
+/// answer, and it begins again after that.
+async fn next<W: Wallet>(
+    peers: &Peers<W>,
+    wallet: &mut W,
+    retry: &mut Option<Retry>,
+) -> Option<Command<W>> {
+    let mut next = pin!(peers.0.next(retry));
+    while wallet.kept_to_send() {
+        let mut sending = wallet.send_kept();
+        let came = poll_fn(|cx| match next.as_mut().poll(cx) {
+            Poll::Ready(command) => Poll::Ready(Some(command)),
+            Poll::Pending => sending.as_mut().poll(cx).map(|()| None),
+        });
+        if let Some(command) = came.await {
+            return command;
+        }
+        drop(sending);
+        wallet.start_peer_work(peers).await;
+    }
+    next.await
+}
+
 /// Run the wallet's commands in their order until it closes. The last parameter is dropped first,
 /// so the wallet has released its store when `end` tells of it.
 async fn work<W: Wallet>(end: End<W>, mut wallet: W) {
     let End { shared, app, .. } = &end;
     let rail = &shared.rail;
+    let peers = Peers(Arc::clone(shared));
     let mut retry = None;
-    while let Some(command) = shared.next(&mut retry).await {
+    // For the senders whom the load found a message of.
+    wallet.start_peer_work(&peers).await;
+    while let Some(command) = next(&peers, &mut wallet, &mut retry).await {
+        let mut tell = None;
         match command {
-            Command::Call(job) => job(&mut wallet).await,
+            Command::Call(job) | Command::ReadFeed(job) | Command::PeerTurn(job) => {
+                tell = Some(job(&mut wallet).await);
+            }
             Command::Settle => {
                 let wait_ms = retry.map_or(SETTLE_RETRY_MS, |retry: Retry| {
                     (retry.wait_ms * 2).min(SETTLE_RETRY_CAP_MS)
@@ -552,6 +753,12 @@ async fn work<W: Wallet>(end: End<W>, mut wallet: W) {
                     wait_ms,
                 });
             }
+        }
+        // After a command that failed too. Before its answer, so that a caller who then waits for
+        // what it left to send finds the tasks.
+        wallet.start_peer_work(&peers).await;
+        if let Some(tell) = tell {
+            tell();
         }
     }
 }

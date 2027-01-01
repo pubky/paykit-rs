@@ -11,8 +11,11 @@ use paykit_sdk::{
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Rail, RequestDestination,
     RequestDraft, RequestRef, Timer,
 };
+use pubky_dispatch_client::app::AppEvent;
 use pubky_dispatch_client::clock::{Clock, TestClock};
-use pubky_dispatch_client::store::{MemoryStore, StateStore};
+use pubky_dispatch_client::store::{Fault, FaultStore, MemoryStore};
+#[cfg(not(target_arch = "wasm32"))]
+use pubky_dispatch_client::testing::ScriptedDispatch;
 use pubky_dispatch_client::testing::{
     AppSpec, ProtocolSpec, Router, Seeds, TestHomeserver, TestIdentity, TestSigner, START_MS,
 };
@@ -34,76 +37,66 @@ pub(crate) fn paykit_spec() -> ProtocolSpec {
 }
 
 /// The payer, and the payee's request for 0.001 btc.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // Only native tests load a wallet again.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // Only native tests use all of it.
 pub(crate) struct World {
     payer: TestSigner,
-    router: Arc<Router>,
+    pub(crate) payee: TestSigner,
+    pub(crate) router: Arc<Router>,
     /// The wallet's store.
-    store: Arc<dyn StateStore>,
+    pub(crate) store: Arc<FaultStore>,
+    /// The payee's app, whose calls send their messages before they return.
+    pub(crate) shop: Paykit,
     pub(crate) request: RequestRef,
 }
 
 impl World {
     /// The world, and the payer's wallet on `rail`, which has received the request. Its calls
-    /// send their messages before they return.
+    /// send their messages before they return, unless it is told to [`Paykit::send_apart`].
     pub(crate) async fn new(rail: Arc<dyn Rail>, timer: Arc<dyn Timer>) -> (Self, Paykit) {
         paykit_sdk::send_before_return();
         let clock = Arc::new(TestClock::new(START_MS));
         let homeserver = Arc::new(TestHomeserver::new());
         let router = Arc::new(Router::new());
-        let signer = |name: &str| {
-            let signer = TestSigner::at(
-                TestIdentity::new(&Seeds::default(), name),
-                &format!("https://{name}-dispatch.example"),
-                Arc::clone(&clock),
-                Arc::clone(&homeserver),
-                paykit_spec(),
-            );
-            router.add_dispatch(signer.origin(), signer.dispatch());
-            signer
-        };
-        let (payer, payee) = (signer("payer"), signer("payee"));
-        let store: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
-        let env = payer.env_with(Arc::clone(&store), Arc::clone(&router) as Arc<_>);
+        let payer = signer("payer", &clock, &homeserver, &router);
+        let store = Arc::new(FaultStore::new(Arc::new(MemoryStore::new()), Fault::None));
+        let env = payer.env_with(Arc::clone(&store) as Arc<_>, Arc::clone(&router) as Arc<_>);
         let pay = AppScopes::new().pay();
         let mut wallet = join(&payer, env, pay, rail, Arc::clone(&timer)).await;
-        // The payer starts the conversation, so the payee's request is admitted (Paykit spec 1).
-        let payee_id = payee.identity().public();
-        wallet.app_mut().invite(&payee_id).await.unwrap();
 
-        let env = payee.env_with(Arc::new(MemoryStore::new()), Arc::clone(&router) as Arc<_>);
-        let rail = Arc::new(FakeRail::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
-        let mut shop = join(&payee, env, AppScopes::new().request(), rail, timer).await;
-        let endpoint = (
-            PaymentEndpointIdentifier::new(BOLT11).unwrap(),
-            PaymentEndpointPayload::new(PAYLOAD).unwrap(),
-        );
-        let draft = RequestDraft::new(
-            PaymentAmount {
-                value: Decimal::new("0.001").unwrap(),
-                asset: Asset::new("btc").unwrap(),
-            },
-            PaymentReference::new("order-1").unwrap(),
-            RequestDestination::Endpoints(BTreeMap::from([endpoint])),
-        )
-        .with_proposal_expires_at_ms(START_MS + DAY_MS);
-        let sent = Box::pin(shop.send_request(wallet.identity(), draft)).await;
-        let request = sent.unwrap().request.unwrap();
-        Box::pin(wallet.receive(None)).await.unwrap();
+        let payee = signer("payee", &clock, &homeserver, &router);
+        let mut shop = shop(&payee, &router, timer).await;
+        let request = ask_to_pay(&mut shop, &mut wallet).await;
         let world = Self {
             payer,
+            payee,
             router,
             store,
+            shop,
             request,
         };
         (world, wallet)
+    }
+
+    /// Another payee, `name`, with its app.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn another_shop(&self, name: &str, timer: Arc<dyn Timer>) -> Paykit {
+        let (clock, homeserver) = (self.payer.clock(), self.payer.homeserver());
+        let payee = signer(name, clock, homeserver, &self.router);
+        shop(&payee, &self.router, timer).await
+    }
+
+    /// The payer's Dispatch.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn own_dispatch(&self) -> &ScriptedDispatch {
+        self.payer.dispatch()
     }
 
     /// What the wallet runs on, to load it again.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn env(&self) -> AppEnv {
         let router = Arc::clone(&self.router) as Arc<_>;
-        self.payer.env_with(Arc::clone(&self.store), router)
+        self.payer
+            .env_with(Arc::clone(&self.store) as Arc<_>, router)
     }
 
     /// The Dispatch takes the payer's `app` no more, and nothing says that it was removed.
@@ -128,6 +121,74 @@ impl World {
         });
         published.unwrap();
     }
+}
+
+/// The signer of `name`, whose account has a Dispatch of its own.
+fn signer(
+    name: &str,
+    clock: &Arc<TestClock>,
+    homeserver: &Arc<TestHomeserver>,
+    router: &Router,
+) -> TestSigner {
+    let signer = TestSigner::at(
+        TestIdentity::new(&Seeds::default(), name),
+        &format!("https://{name}-dispatch.example"),
+        Arc::clone(clock),
+        Arc::clone(homeserver),
+        paykit_spec(),
+    );
+    router.add_dispatch(signer.origin(), signer.dispatch());
+    signer
+}
+
+/// The app of `payee`.
+async fn shop(payee: &TestSigner, router: &Arc<Router>, timer: Arc<dyn Timer>) -> Paykit {
+    let env = payee.env_with(Arc::new(MemoryStore::new()), Arc::clone(router) as Arc<_>);
+    let clock = Arc::clone(payee.clock()) as Arc<dyn Clock>;
+    let rail = Arc::new(FakeRail::with_clock(clock));
+    join(payee, env, AppScopes::new().request(), rail, timer).await
+}
+
+/// Have `shop` ask `wallet` for 0.001 btc, and `wallet` receive that.
+pub(crate) async fn ask_to_pay(shop: &mut Paykit, wallet: &mut Paykit) -> RequestRef {
+    // The payer starts the conversation, so the payee's request is admitted (Paykit spec 1).
+    wallet.app_mut().invite(&shop.identity()).await.unwrap();
+    let request = send_request(shop, wallet.identity()).await;
+    Box::pin(wallet.receive(None)).await.unwrap();
+    request
+}
+
+/// Have `shop` ask `payer`, who admits it, for 0.001 btc.
+pub(crate) async fn send_request(shop: &mut Paykit, payer: [u8; 32]) -> RequestRef {
+    let endpoint = (
+        PaymentEndpointIdentifier::new(BOLT11).unwrap(),
+        PaymentEndpointPayload::new(PAYLOAD).unwrap(),
+    );
+    let draft = RequestDraft::new(
+        PaymentAmount {
+            value: Decimal::new("0.001").unwrap(),
+            asset: Asset::new("btc").unwrap(),
+        },
+        PaymentReference::new("order-1").unwrap(),
+        RequestDestination::Endpoints(BTreeMap::from([endpoint])),
+    )
+    .with_proposal_expires_at_ms(START_MS + DAY_MS);
+    let sent = Box::pin(shop.send_request(payer, draft)).await;
+    sent.unwrap().request.unwrap()
+}
+
+/// The kinds of the messages `app` receives now, in their order.
+pub(crate) async fn received(app: &mut Paykit) -> Vec<String> {
+    kinds(Box::pin(app.receive(None)).await.unwrap().report.events)
+}
+
+/// The kinds of the messages among `events`.
+pub(crate) fn kinds(events: Vec<AppEvent>) -> Vec<String> {
+    let kinds = events.into_iter().filter_map(|event| match event {
+        AppEvent::MessageReceived { kind, .. } => Some(kind),
+        _ => None,
+    });
+    kinds.collect()
 }
 
 /// An app of `signer` with `scopes`, joined on `env`.
