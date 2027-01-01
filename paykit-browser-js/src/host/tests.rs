@@ -15,6 +15,7 @@ use pubky_dispatch_client::error::TransportError;
 use serde_json::{json, Map, Value};
 use wasm_bindgen_test::wasm_bindgen_test;
 
+use super::homeserver::MAX_FILE_BYTES;
 use super::*;
 use crate::driver::Driver;
 use crate::input::{self, pubky_id_text};
@@ -114,6 +115,21 @@ async fn test_host_homeserver_answer_of_another_form_is_no_absent_file() {
 }
 
 #[wasm_bindgen_test]
+async fn test_host_homeserver_file_over_the_limit_is_refused() {
+    // The size the docs of `JsHomeserver` give the host.
+    assert_eq!(MAX_FILE_BYTES, 524_288);
+    let file = read("() => new Uint8Array(524288)", None).await;
+    assert_eq!(file.unwrap().unwrap().len(), 524_288);
+    for get in [
+        "() => new Uint8Array(524289)",
+        "async () => new Uint8Array(524289)",
+    ] {
+        let file = read(get, None).await;
+        assert_eq!(file, Err(TransportError::TooLarge(MAX_FILE_BYTES)));
+    }
+}
+
+#[wasm_bindgen_test]
 async fn test_host_homeserver_error_is_known_by_its_code_alone() {
     let thrown = |error: &str| {
         [
@@ -124,6 +140,10 @@ async fn test_host_homeserver_error_is_known_by_its_code_alone() {
     let coded = |code: &str| format!("Object.assign(new Error('secret'), {{ code: '{code}' }})");
     for get in thrown(&coded("Timeout")) {
         assert_eq!(read(&get, None).await, Err(TransportError::Timeout));
+    }
+    for get in thrown(&coded("TooLarge")) {
+        let file = read(&get, None).await;
+        assert_eq!(file, Err(TransportError::TooLarge(MAX_FILE_BYTES)));
     }
     for get in thrown(&coded("Refused")) {
         let file = read(&get, None).await;
