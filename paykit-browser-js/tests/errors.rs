@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use paykit_browser_js::error::{SettlementWarningOutcome, StorageError, WalletError};
+use paykit_browser_js::error::{SettlementWarningOutcome, WalletError};
 use paykit_lib::PaymentEndpointIdentifier;
 use paykit_sdk::{
     HeldForUserReason as Held, ListingRetry, NotNowReason as Wait, PaykitError, RailError,
@@ -424,7 +424,6 @@ fn test_errors_not_joined_and_bare_store_failures_come_as_in_the_other_bindings(
         paykit::WalletError::NotJoined
     ));
 
-    use paykit::StorageError as Ffi;
     for error in [
         StoreError::InUse,
         StoreError::NotOwner,
@@ -446,20 +445,7 @@ fn test_errors_not_joined_and_bare_store_failures_come_as_in_the_other_bindings(
             let paykit::WalletError::Storage { failure: theirs } = client.into() else {
                 panic!("{error:?} isn't a storage failure there");
             };
-            let same = match ours {
-                StorageError::InUse => matches!(theirs, Ffi::InUse),
-                StorageError::NotOwner => matches!(theirs, Ffi::NotOwner),
-                StorageError::Unavailable => matches!(theirs, Ffi::Unavailable),
-                StorageError::Unknown => matches!(theirs, Ffi::Unknown),
-                StorageError::Full => matches!(theirs, Ffi::Full),
-                StorageError::Corrupt => matches!(theirs, Ffi::Corrupt),
-                StorageError::TooLarge { size: 2, cap: 1 } => {
-                    matches!(theirs, Ffi::TooLarge { size: 2, cap: 1 })
-                }
-                StorageError::TooLarge { .. } => false,
-                StorageError::Other => matches!(theirs, Ffi::Other),
-            };
-            assert!(same, "{error:?}: {ours:?} here, {theirs:?} there");
+            assert_eq!(format!("{ours:?}"), format!("{theirs:?}"), "{error:?}");
         }
     }
 }

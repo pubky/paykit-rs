@@ -158,7 +158,7 @@ impl PaymentMethod for JsMethod {
         let requested = requested_amount.map_or(JsValue::NULL, amount);
         self.select_endpoints
             .call(&[candidates.into(), requested], |given| {
-                let given = given.map_err(|thrown| failure(&thrown))?;
+                let given = given.map_err(failure)?;
                 let ids = |name| member(&given, name).as_ref().and_then(candidate_ids);
                 let (Some(payable), Some(undecided)) = (ids("payable"), ids("undecided")) else {
                     return Err(invalid_selection());
@@ -206,7 +206,7 @@ impl PaymentMethod for JsMethod {
             ),
         ]);
         self.pay.call_async(vec![payment], |given| {
-            let given = given.map_err(|thrown| failure(&thrown))?;
+            let given = given.map_err(failure)?;
             outcome(&given).ok_or_else(unknown)
         })
     }
@@ -239,7 +239,7 @@ impl PaymentMethod for JsMethod {
         };
         let arguments = vec![proof(check), pubky_id_text(&sender).into()];
         paid_by.call_async(arguments, |given| {
-            let given = given.map_err(|thrown| failure(&thrown))?;
+            let given = given.map_err(failure)?;
             given.as_bool().ok_or_else(unknown)
         })
     }
@@ -259,11 +259,11 @@ impl PaymentMethod for JsMethod {
 }
 
 /// An error of the method, by its `code` alone.
-fn failure(thrown: &JsValue) -> RailError {
-    if has_code(thrown, "NotSubmitted") {
+fn failure(thrown: JsValue) -> RailError {
+    if has_code(&thrown, "NotSubmitted") {
         return RailError::Refused("the payment method submitted nothing".into());
     }
-    if has_code(thrown, "InvalidSelection") {
+    if has_code(&thrown, "InvalidSelection") {
         return invalid_selection();
     }
     unknown()
@@ -283,7 +283,7 @@ fn nullable<T>(
     given: Given,
     read: impl FnOnce(&JsValue) -> Option<T>,
 ) -> Result<Option<T>, RailError> {
-    let given = given.map_err(|thrown| failure(&thrown))?;
+    let given = given.map_err(failure)?;
     if given.is_null() {
         return Ok(None);
     }
@@ -357,7 +357,8 @@ fn proof(check: ProofCheck) -> JsValue {
 
 /// A proof as JSON text, which keeps every digit of its numbers.
 fn proof_json(proof: &Map<String, Value>) -> JsValue {
-    Value::Object(proof.clone()).to_string().into()
+    // A JSON object always has a text.
+    serde_json::to_string(proof).unwrap_or_default().into()
 }
 
 fn amount(amount: &PaymentAmount) -> JsValue {

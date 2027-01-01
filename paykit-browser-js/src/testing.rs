@@ -2,7 +2,6 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Poll, Waker};
 
 use futures_channel::oneshot;
 use paykit_sdk::rail::ProofCheck;
@@ -11,6 +10,8 @@ use paykit_sdk::{
     PaymentEndpointIdentifier, PaymentEndpointPayload, RailDeclaration, RailError, RailOutcome,
     RailPaid, RailPayment, Timer,
 };
+use pubky_dispatch_client::clock::TestClock;
+use pubky_dispatch_client::testing::START_MS;
 use pubky_dispatch_client::transport::BoxFuture;
 use serde_json::{Map, Value};
 
@@ -30,27 +31,18 @@ impl Timer for NoWait {
 
 /// The test's own time, which passes only as [`TestRuntime::pass`] says, with tasks on the
 /// test's `tokio` runtime.
-#[derive(Clone, Default)]
-pub(crate) struct TestRuntime(Arc<Mutex<Time>>);
+#[derive(Clone)]
+pub(crate) struct TestRuntime(Arc<TestClock>);
 
-#[derive(Default)]
-struct Time {
-    now_ms: u64,
-    sleepers: Vec<Waker>,
+impl Default for TestRuntime {
+    fn default() -> Self {
+        Self(Arc::new(TestClock::new(START_MS)))
+    }
 }
 
 impl Timer for TestRuntime {
     fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
-        let time = Arc::clone(&self.0);
-        let over_ms = time.lock().unwrap().now_ms.saturating_add(ms);
-        Box::pin(std::future::poll_fn(move |cx| {
-            let mut time = time.lock().unwrap();
-            if time.now_ms >= over_ms {
-                return Poll::Ready(());
-            }
-            time.sleepers.push(cx.waker().clone());
-            Poll::Pending
-        }))
+        Box::pin(Arc::clone(&self.0).sleep(ms))
     }
 }
 
@@ -64,12 +56,7 @@ impl TestRuntime {
     /// Let `ms` pass, and everything that waited for it run as far as it gets.
     pub(crate) async fn pass(&self, ms: u64) {
         self.settled().await;
-        let sleepers = {
-            let mut time = self.0.lock().unwrap();
-            time.now_ms += ms;
-            std::mem::take(&mut time.sleepers)
-        };
-        sleepers.into_iter().for_each(Waker::wake);
+        self.0.advance_ms(ms);
         self.settled().await;
     }
 
@@ -187,22 +174,36 @@ impl PaymentMethod for TestMethod {
     }
 }
 
-/// A rail on `method` with a record of `pay` calls of its own, as a worker that just started.
-pub(crate) fn rail(method: &Arc<TestMethod>, runtime: &TestRuntime, flights: &Flights) -> HostRail {
-    HostRail::new(
-        Arc::clone(method) as Arc<_>,
-        RailDeclaration::new(86_400_000, 7_200_000)
+/// The host's side of a wallet, in a worker that just started.
+#[derive(Default)]
+pub(crate) struct TestHost {
+    pub(crate) method: Arc<TestMethod>,
+    pub(crate) runtime: TestRuntime,
+    pub(crate) flights: Flights,
+}
+
+impl TestHost {
+    /// A rail for the next wallet of this worker.
+    pub(crate) fn rail(&self) -> Arc<HostRail> {
+        let declaration = RailDeclaration::new(86_400_000, 7_200_000)
             .with_idempotent(true)
             .with_history(true)
-            .with_history_survives_restore(true),
-        vec![
+            .with_history_survives_restore(true);
+        let endpoints = vec![
             EndpointSupport::new(BOLT11, Some(11), false).unwrap(),
             EndpointSupport::new(ONCHAIN, None, true).unwrap(),
-        ],
-        Arc::new(runtime.clone()),
-    )
-    .unwrap()
-    .with_flights(flights.clone())
+        ];
+        let method = Arc::clone(&self.method) as Arc<_>;
+        let runtime = Arc::new(self.runtime.clone());
+        let rail = HostRail::new(method, declaration, endpoints, runtime).unwrap();
+        Arc::new(rail.with_flights(self.flights.clone()))
+    }
+
+    /// Have the latest `pay` answer, and let the wallet act on it.
+    pub(crate) async fn answer(&self, answer: Answer) {
+        self.method.answer(answer);
+        self.runtime.settled().await;
+    }
 }
 
 pub(crate) const ONCHAIN: &str = "btc-onchain";
@@ -210,5 +211,5 @@ pub(crate) const ONCHAIN: &str = "btc-onchain";
 /// The method's answer that the payment was made.
 pub(crate) fn paid() -> RailOutcome {
     let proof = Map::from_iter([("preimage".to_owned(), "00".into())]);
-    RailOutcome::Paid(RailPaid::new(proof).with_paid_at_ms(1_767_225_600_000))
+    RailOutcome::Paid(RailPaid::new(proof).with_paid_at_ms(START_MS))
 }

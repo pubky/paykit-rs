@@ -3,19 +3,16 @@
 
 use super::*;
 use crate::error::StorageError;
+use crate::test_world::paykit_spec;
 use crate::testing::NoWait;
-use paykit_lib::scopes::{keyed_scopes, PAYKIT_SCOPE_NAMES};
 use paykit_sdk::rail::FakeRail;
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{Fault, FaultStore, MemoryStore};
-use pubky_dispatch_client::testing::{
-    ProtocolSpec, Seeds, TestHomeserver, TestIdentity, TestSigner,
-};
+use pubky_dispatch_client::testing::{Seeds, TestHomeserver, TestIdentity, TestSigner, START_MS};
 use pubky_dispatch_core::records::{AppCertBody, ListedApp, DEFAULT_CERT_LIFETIME_MS};
 use pubky_dispatch_core::scopes::Permission;
 
 const REFERENCE: [u8; 16] = [1; 16];
-const NOW_MS: u64 = 1_767_225_600_000;
 
 /// A page's device store and the user's signer.
 struct World {
@@ -26,18 +23,14 @@ struct World {
 
 impl World {
     fn new() -> Self {
-        let clock = Arc::new(TestClock::new(NOW_MS));
-        let spec = ProtocolSpec {
-            keyed_scopes: keyed_scopes(&PAYKIT_SCOPE_NAMES.map(str::to_owned)),
-            ..ProtocolSpec::default()
-        };
+        let clock = Arc::new(TestClock::new(START_MS));
         Self {
             store: Arc::new(FaultStore::new(Arc::new(MemoryStore::new()), Fault::None)),
             signer: TestSigner::new(
                 TestIdentity::new(&Seeds::default(), "alice"),
                 Arc::clone(&clock),
                 Arc::new(TestHomeserver::new()),
-                spec,
+                paykit_spec(),
             ),
             rail: Arc::new(FakeRail::with_clock(clock as Arc<dyn Clock>)),
         }
@@ -83,8 +76,8 @@ impl World {
                 body.bundle_key,
                 scopes.scopes.clone(),
                 &scopes.permissions,
-                NOW_MS,
-                NOW_MS + DEFAULT_CERT_LIFETIME_MS,
+                START_MS,
+                START_MS + DEFAULT_CERT_LIFETIME_MS,
             ),
         )
         .unwrap();

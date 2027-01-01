@@ -14,15 +14,22 @@ use paykit_sdk::{
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{MemoryStore, StateStore};
 use pubky_dispatch_client::testing::{
-    AppSpec, ProtocolSpec, Router, Seeds, TestHomeserver, TestIdentity, TestSigner,
+    AppSpec, ProtocolSpec, Router, Seeds, TestHomeserver, TestIdentity, TestSigner, START_MS,
 };
 
-const NOW_MS: u64 = 1_767_225_600_000;
 const DAY_MS: u64 = 86_400_000;
 
 /// The endpoint the request is paid to.
 pub(crate) const BOLT11: &str = "btc-lightning-bolt11";
 pub(crate) const PAYLOAD: &str = "lnbc1invoice";
+
+/// What a signer knows of Paykit: the scopes an approval carries keys for.
+pub(crate) fn paykit_spec() -> ProtocolSpec {
+    ProtocolSpec {
+        keyed_scopes: keyed_scopes(&PAYKIT_SCOPE_NAMES.map(str::to_owned)),
+        ..ProtocolSpec::default()
+    }
+}
 
 /// The payer, and the payee's request for 0.001 btc.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // Only native tests load a wallet again.
@@ -39,20 +46,16 @@ impl World {
     /// send their messages before they return.
     pub(crate) async fn new(rail: Arc<dyn Rail>, timer: Arc<dyn Timer>) -> (Self, Paykit) {
         paykit_sdk::send_before_return();
-        let clock = Arc::new(TestClock::new(NOW_MS));
+        let clock = Arc::new(TestClock::new(START_MS));
         let homeserver = Arc::new(TestHomeserver::new());
         let router = Arc::new(Router::new());
         let signer = |name: &str| {
-            let spec = ProtocolSpec {
-                keyed_scopes: keyed_scopes(&PAYKIT_SCOPE_NAMES.map(str::to_owned)),
-                ..ProtocolSpec::default()
-            };
             let signer = TestSigner::at(
                 TestIdentity::new(&Seeds::default(), name),
                 &format!("https://{name}-dispatch.example"),
                 Arc::clone(&clock),
                 Arc::clone(&homeserver),
-                spec,
+                paykit_spec(),
             );
             router.add_dispatch(signer.origin(), signer.dispatch());
             signer
@@ -81,7 +84,7 @@ impl World {
             PaymentReference::new("order-1").unwrap(),
             RequestDestination::Endpoints(BTreeMap::from([endpoint])),
         )
-        .with_proposal_expires_at_ms(NOW_MS + DAY_MS);
+        .with_proposal_expires_at_ms(START_MS + DAY_MS);
         let sent = Box::pin(shop.send_request(wallet.identity(), draft)).await;
         let request = sent.unwrap().request.unwrap();
         Box::pin(wallet.receive(None)).await.unwrap();

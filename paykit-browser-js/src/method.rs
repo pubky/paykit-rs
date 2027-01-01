@@ -6,6 +6,7 @@
 //! method's own answer to the handoff ([`Rail::handoff_answer`]), never its history
 //! ([`Rail::payment`]).
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use paykit_lib::amount::MAX_FRACTION_DIGITS;
@@ -155,11 +156,9 @@ impl HostRail {
         endpoints: Vec<EndpointSupport>,
         runtime: Arc<dyn Runtime>,
     ) -> Result<Self, WalletError> {
-        for (at, endpoint) in endpoints.iter().enumerate() {
-            let mut before = endpoints.iter().take(at);
-            if before.any(|other| other.identifier == endpoint.identifier) {
-                return Err(WalletError::InvalidInput { field: "endpoints" });
-            }
+        let known: BTreeSet<_> = endpoints.iter().map(|known| &known.identifier).collect();
+        if known.len() != endpoints.len() {
+            return Err(WalletError::InvalidInput { field: "endpoints" });
         }
         Ok(Self {
             method,

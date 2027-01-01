@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::runtime::PAY_LIMIT_MS;
-use crate::testing::{paid, rail, TestMethod, TestRuntime};
+use crate::testing::{paid, TestHost, TestMethod, TestRuntime};
 use paykit_sdk::RailError;
 use std::collections::HashMap;
 use tokio::task::JoinHandle;
@@ -71,9 +71,7 @@ impl Wallet for TestWallet {
 }
 
 struct World {
-    method: Arc<TestMethod>,
-    runtime: TestRuntime,
-    flights: Flights,
+    host: TestHost,
     rail: Arc<HostRail>,
     books: Arc<Mutex<Books>>,
     driver: Arc<Driver<TestWallet>>,
@@ -81,15 +79,12 @@ struct World {
 
 impl World {
     fn new() -> Self {
-        let method = Arc::new(TestMethod::default());
-        let (runtime, flights) = (TestRuntime::default(), Flights::default());
+        let host = TestHost::default();
         let books = Arc::new(Mutex::new(Books::default()));
-        let rail = Arc::new(rail(&method, &runtime, &flights));
+        let rail = host.rail();
         let driver = Driver::start(TestWallet(Arc::clone(&books)), Arc::clone(&rail));
         Self {
-            method,
-            runtime,
-            flights,
+            host,
             rail,
             books,
             driver: Arc::new(driver),
@@ -98,7 +93,7 @@ impl World {
 
     /// Open the wallet again in the same worker, after it closed.
     fn reopen(&mut self) {
-        self.rail = Arc::new(rail(&self.method, &self.runtime, &self.flights));
+        self.rail = self.host.rail();
         let wallet = TestWallet(Arc::clone(&self.books));
         self.driver = Arc::new(Driver::start(wallet, Arc::clone(&self.rail)));
     }
@@ -142,7 +137,7 @@ impl World {
     async fn pay(&self) -> JoinHandle<Result<(), WalletError>> {
         let attempt = AttemptId::from_bytes(ATTEMPT);
         self.books.lock().unwrap().journal.insert(attempt, OPEN);
-        let (rail, method) = (Arc::clone(&self.rail), Arc::clone(&self.method));
+        let (rail, method) = (Arc::clone(&self.rail), Arc::clone(&self.host.method));
         let call = self.driver.pay(move |_| {
             Box::pin(async move {
                 let _ = rail.hand_off(attempt, || method.start(attempt)).await;
@@ -150,20 +145,15 @@ impl World {
             })
         });
         let call = tokio::spawn(call);
-        self.runtime.settled().await;
+        self.host.runtime.settled().await;
         call
     }
 
     /// A payment whose `pay` the wallet stopped waiting for.
     async fn left_paying(&self) {
         let call = self.pay().await;
-        self.runtime.pass(PAY_LIMIT_MS).await;
+        self.host.runtime.pass(PAY_LIMIT_MS).await;
         call.await.unwrap().unwrap();
-    }
-
-    async fn answer(&self, answer: Answer) {
-        self.method.answer(answer);
-        self.runtime.settled().await;
     }
 
     /// What the next resumes make of the journal.
@@ -182,7 +172,7 @@ impl World {
     }
 
     fn kept(&self) -> usize {
-        self.flights.late_of(&APP).len()
+        self.host.flights.late_of(&APP).len()
     }
 }
 
@@ -196,7 +186,7 @@ async fn test_driver_runs_calls_one_at_a_time_in_their_order() {
     let w = World::new();
     let (release, held) = w.hold();
     let calls = [w.note("first"), w.note("second"), w.note("third")];
-    w.runtime.settled().await;
+    w.host.runtime.settled().await;
     assert!(w.log().is_empty());
     release.send(()).unwrap();
     for call in calls {
@@ -213,7 +203,7 @@ async fn test_driver_call_runs_on_when_its_caller_stops_waiting() {
         wallet.0.lock().unwrap().log.push("ran");
         Box::pin(async { Ok(()) })
     }));
-    w.runtime.settled().await;
+    w.host.runtime.settled().await;
     assert_eq!(w.log(), ["ran"]);
 }
 
@@ -221,10 +211,10 @@ async fn test_driver_call_runs_on_when_its_caller_stops_waiting() {
 async fn test_driver_feed_read_ends_for_a_call_but_not_for_another_read() {
     let w = World::new();
     let reads = [w.read(), w.read()];
-    w.runtime.settled().await;
+    w.host.runtime.settled().await;
     assert!(w.log().is_empty());
     let call = w.note("call");
-    w.runtime.settled().await;
+    w.host.runtime.settled().await;
     call.await.unwrap().unwrap();
     // The second read goes before the call, which was made after it.
     assert_eq!(w.log(), ["read", "read", "call"]);
@@ -238,7 +228,7 @@ async fn test_driver_refuses_calls_from_inside_a_callback() {
     let w = World::new();
     let answers = Arc::new(Mutex::new(Vec::new()));
     let (driver, told) = (Arc::downgrade(&w.driver), Arc::clone(&answers));
-    *w.method.inside.lock().unwrap() = Some(Box::new(move || {
+    *w.host.method.inside.lock().unwrap() = Some(Box::new(move || {
         let driver = driver.upgrade().unwrap();
         let call = driver.call(|_| Box::pin(async { Ok(()) }));
         let pay = driver.pay(|_| Box::pin(async { Ok(()) }));
@@ -254,7 +244,7 @@ async fn test_driver_refuses_calls_from_inside_a_callback() {
     let call = w.pay().await;
     assert_eq!(*answers.lock().unwrap(), ["Reentrant"; 4]);
     // Once it has returned, calls take their turn again, and the wallet is still open.
-    w.answer(Ok(paid())).await;
+    w.host.answer(Ok(paid())).await;
     call.await.unwrap().unwrap();
     w.note("after").await.unwrap().unwrap();
 }
@@ -264,9 +254,9 @@ async fn test_driver_close_answers_every_waiting_call() {
     let w = World::new();
     let (release, held) = w.hold();
     let waiting = [w.note("one"), w.note("two"), w.read()];
-    w.runtime.settled().await;
+    w.host.runtime.settled().await;
     let closed = tokio::spawn(w.driver.close());
-    w.runtime.settled().await;
+    w.host.runtime.settled().await;
     // At once, also while the call under way goes on.
     for call in waiting {
         assert_eq!(refused(call.await.unwrap()), "Closed");
@@ -285,7 +275,7 @@ async fn test_driver_close_answers_every_waiting_call() {
 async fn test_driver_close_ends_a_feed_read_and_the_wait_for_pay() {
     let w = World::new();
     let read = w.read();
-    w.runtime.settled().await;
+    w.host.runtime.settled().await;
     w.driver.close().await.unwrap();
     read.await.unwrap().unwrap();
 
@@ -299,13 +289,13 @@ async fn test_driver_close_ends_a_feed_read_and_the_wait_for_pay() {
 #[tokio::test]
 async fn test_driver_dropped_closes_the_wallet() {
     let World {
-        runtime,
+        host,
         books,
         driver,
         ..
     } = World::new();
     drop(driver);
-    runtime.settled().await;
+    host.runtime.settled().await;
     assert_eq!(books.lock().unwrap().log, ["dropped"]);
 }
 
@@ -343,10 +333,10 @@ async fn test_driver_records_a_late_answer_in_its_turn() {
         w.resumes_to(Some(entry));
         let (release, _held) = w.hold();
         let before = w.note("before");
-        w.runtime.settled().await;
-        w.answer(answer).await;
+        w.host.runtime.settled().await;
+        w.host.answer(answer).await;
         let after = w.note("after");
-        w.runtime.settled().await;
+        w.host.runtime.settled().await;
         assert_eq!((w.log().len(), w.kept()), (0, 1));
         release.send(()).unwrap();
         before.await.unwrap().unwrap();
@@ -361,12 +351,12 @@ async fn test_driver_keeps_a_late_answer_until_the_journal_holds_it() {
     let w = World::new();
     w.left_paying().await;
     // The resume fails, and then goes through but leaves the payment open.
-    w.answer(Ok(paid())).await;
+    w.host.answer(Ok(paid())).await;
     assert_eq!((w.resumes(), w.kept()), (1, 1));
-    w.runtime.pass(SETTLE_RETRY_MS - 1).await;
+    w.host.runtime.pass(SETTLE_RETRY_MS - 1).await;
     assert_eq!(w.resumes(), 1);
     w.resumes_to(Some(OPEN));
-    w.runtime.pass(1).await;
+    w.host.runtime.pass(1).await;
     assert_eq!((w.resumes(), w.kept()), (2, 1));
     // One finished by the user's word has no proof yet.
     let finished = Entry {
@@ -374,12 +364,12 @@ async fn test_driver_keeps_a_late_answer_until_the_journal_holds_it() {
         ..OPEN
     };
     w.resumes_to(Some(finished));
-    w.runtime.pass(2 * SETTLE_RETRY_MS).await;
+    w.host.runtime.pass(2 * SETTLE_RETRY_MS).await;
     assert_eq!((w.resumes(), w.kept()), (3, 1));
     w.resumes_to(Some(PAID));
-    w.runtime.pass(4 * SETTLE_RETRY_MS).await;
+    w.host.runtime.pass(4 * SETTLE_RETRY_MS).await;
     assert_eq!((w.resumes(), w.kept()), (4, 0));
-    w.runtime.pass(SETTLE_RETRY_CAP_MS).await;
+    w.host.runtime.pass(SETTLE_RETRY_CAP_MS).await;
     assert_eq!(w.resumes(), 4);
 }
 
@@ -388,7 +378,7 @@ async fn test_driver_lets_a_late_answer_go_with_its_payment() {
     let w = World::new();
     w.left_paying().await;
     w.resumes_to(None);
-    w.answer(Ok(paid())).await;
+    w.host.answer(Ok(paid())).await;
     assert_eq!((w.resumes(), w.kept()), (1, 0));
 }
 
@@ -398,8 +388,8 @@ async fn test_driver_keeps_a_late_answer_the_journal_never_had() {
     w.left_paying().await;
     w.books.lock().unwrap().journal.clear();
     w.resumes_to(None);
-    w.answer(Ok(paid())).await;
-    w.runtime.pass(SETTLE_RETRY_CAP_MS).await;
+    w.host.answer(Ok(paid())).await;
+    w.host.runtime.pass(SETTLE_RETRY_CAP_MS).await;
     // As after a restore: no resume records it, so none is tried again.
     assert_eq!((w.resumes(), w.kept()), (1, 1));
 }
@@ -409,7 +399,8 @@ async fn test_driver_settles_also_after_a_late_answer_that_says_nothing() {
     let w = World::new();
     w.left_paying().await;
     w.resumes_to(Some(OPEN));
-    w.answer(Err(RailError::Unavailable("timed out".into())))
+    w.host
+        .answer(Err(RailError::Unavailable("timed out".into())))
         .await;
     assert_eq!((w.resumes(), w.kept()), (1, 0));
 }
@@ -419,8 +410,8 @@ async fn test_driver_of_a_removed_app_records_nothing() {
     let w = World::new();
     w.left_paying().await;
     w.books.lock().unwrap().records_no_more = true;
-    w.answer(Ok(paid())).await;
-    w.runtime.pass(SETTLE_RETRY_CAP_MS).await;
+    w.host.answer(Ok(paid())).await;
+    w.host.runtime.pass(SETTLE_RETRY_CAP_MS).await;
     assert_eq!((w.resumes(), w.kept()), (0, 1));
 }
 
@@ -430,7 +421,7 @@ async fn test_driver_opened_again_settles_what_came_meanwhile_first() {
     let call = w.pay().await;
     w.driver.close().await.unwrap();
     call.await.unwrap().unwrap();
-    w.answer(Ok(paid())).await;
+    w.host.answer(Ok(paid())).await;
     assert_eq!((w.resumes(), w.kept()), (0, 1));
     w.resumes_to(Some(PAID));
     w.reopen();
@@ -446,10 +437,10 @@ async fn test_driver_opened_again_while_pay_runs_records_its_answer() {
     w.driver.close().await.unwrap();
     call.await.unwrap().unwrap();
     w.reopen();
-    w.runtime.settled().await;
+    w.host.runtime.settled().await;
     let attempt = AttemptId::from_bytes(ATTEMPT);
     assert!(w.rail.handoff_running(attempt));
     w.resumes_to(Some(PAID));
-    w.answer(Ok(paid())).await;
+    w.host.answer(Ok(paid())).await;
     assert_eq!((w.resumes(), w.kept()), (1, 0));
 }

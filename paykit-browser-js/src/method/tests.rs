@@ -6,7 +6,7 @@ use super::*;
 use crate::flights::IN_FLIGHT_MS;
 use crate::runtime::PAY_LIMIT_MS;
 use crate::test_world::BOLT11;
-use crate::testing::{paid, rail, TestMethod, TestRuntime, ONCHAIN};
+use crate::testing::{paid, TestHost, TestMethod, TestRuntime, ONCHAIN};
 use std::future::Future;
 use std::sync::atomic::Ordering;
 use tokio::task::JoinHandle;
@@ -15,31 +15,23 @@ const WALLET: AppId = [1; 16];
 const OTHER_WALLET: AppId = [2; 16];
 
 struct World {
-    method: Arc<TestMethod>,
-    runtime: TestRuntime,
-    flights: Flights,
+    host: TestHost,
     rail: Arc<HostRail>,
 }
 
 impl World {
     /// A wallet that makes its payments, rather than resuming them.
     fn new() -> Self {
-        let method = Arc::new(TestMethod::default());
-        let (runtime, flights) = (TestRuntime::default(), Flights::default());
-        let rail = Arc::new(rail(&method, &runtime, &flights));
+        let host = TestHost::default();
+        let rail = host.rail();
         rail.opened(WALLET);
         rail.set_pays(true);
-        Self {
-            method,
-            runtime,
-            flights,
-            rail,
-        }
+        Self { host, rail }
     }
 
     /// Start a handoff of `attempt`.
     async fn pay(&self, attempt: AttemptId) -> JoinHandle<Result<RailOutcome, RailError>> {
-        let (rail, method) = (Arc::clone(&self.rail), Arc::clone(&self.method));
+        let (rail, method) = (Arc::clone(&self.rail), Arc::clone(&self.host.method));
         self.started(async move { rail.hand_off(attempt, || method.start(attempt)).await })
             .await
     }
@@ -59,7 +51,7 @@ impl World {
         call: impl Future<Output = T> + Send + 'static,
     ) -> JoinHandle<T> {
         let call = tokio::spawn(call);
-        self.runtime.settled().await;
+        self.host.runtime.settled().await;
         call
     }
 
@@ -67,18 +59,13 @@ impl World {
     async fn left_paying(&self) -> AttemptId {
         let attempt = AttemptId::generate().unwrap();
         let call = self.pay(attempt).await;
-        self.runtime.pass(PAY_LIMIT_MS).await;
+        self.host.runtime.pass(PAY_LIMIT_MS).await;
         assert_unavailable(&call.await.unwrap());
         attempt
     }
 
-    async fn answer(&self, answer: Result<RailOutcome, RailError>) {
-        self.method.answer(answer);
-        self.runtime.settled().await;
-    }
-
     fn lookups(&self) -> usize {
-        self.method.lookups.load(Ordering::SeqCst)
+        self.host.method.lookups.load(Ordering::SeqCst)
     }
 }
 
@@ -105,9 +92,9 @@ async fn test_method_pay_answers_within_its_limit() {
     ] {
         let attempt = AttemptId::generate().unwrap();
         let call = w.pay(attempt).await;
-        w.runtime.pass(PAY_LIMIT_MS - 1).await;
+        w.host.runtime.pass(PAY_LIMIT_MS - 1).await;
         assert!(!call.is_finished());
-        w.answer(answer.clone()).await;
+        w.host.answer(answer.clone()).await;
         assert_eq!(call.await.unwrap(), answer);
         // The wallet has the answer, so none is kept.
         assert_eq!(w.rail.handoff_answer(attempt, WALLET), None);
@@ -134,29 +121,29 @@ async fn test_method_attempt_in_flight_is_not_paid_again() {
     let w = World::new();
     let attempt = w.left_paying().await;
     for ms in [0, IN_FLIGHT_MS] {
-        w.runtime.pass(ms).await;
+        w.host.runtime.pass(ms).await;
         let again = w.pay(attempt).await;
         assert_eq!(again.await.unwrap(), Ok(RailOutcome::Pending));
     }
-    assert_eq!(w.method.paid_for(), [attempt]);
+    assert_eq!(w.host.method.paid_for(), [attempt]);
 }
 
 #[tokio::test]
 async fn test_method_history_without_a_pay_that_may_still_submit_is_no_answer() {
     let w = World::new();
     let attempt = w.left_paying().await;
-    w.runtime.pass(IN_FLIGHT_MS - PAY_LIMIT_MS - 1).await;
+    w.host.runtime.pass(IN_FLIGHT_MS - PAY_LIMIT_MS - 1).await;
     assert!(w.rail.handoff_running(attempt));
     // No longer in flight, the history is asked. That it has nothing decides nothing: the call
     // may go on and pay.
-    w.runtime.pass(1).await;
+    w.host.runtime.pass(1).await;
     assert!(!w.rail.handoff_running(attempt));
     assert_eq!(w.rail.handoff_answer(attempt, WALLET), None);
     assert_unavailable(&w.rail.payment(attempt).await);
     assert_eq!(w.lookups(), 1);
     // What the history does have counts.
     for listed in [paid(), RailOutcome::Failed, RailOutcome::Pending] {
-        *w.method.history.lock().unwrap() = Some(listed.clone());
+        *w.host.method.history.lock().unwrap() = Some(listed.clone());
         assert_eq!(w.rail.payment(attempt).await, Ok(Some(listed)));
     }
 }
@@ -174,7 +161,7 @@ async fn test_method_late_answer_is_the_handoffs_and_never_history() {
     for answer in [Ok(paid()), Ok(RailOutcome::Failed), Err(refused())] {
         let w = World::new();
         let attempt = w.left_paying().await;
-        w.answer(answer.clone()).await;
+        w.host.answer(answer.clone()).await;
         assert!(!w.rail.handoff_running(attempt));
         // Given to who asks about the app that paid, as often as asked.
         for _ in 0..2 {
@@ -186,7 +173,7 @@ async fn test_method_late_answer_is_the_handoffs_and_never_history() {
         let listed = w.rail.payment(attempt).await;
         if answer == Ok(paid()) {
             assert_unavailable(&listed);
-            *w.method.history.lock().unwrap() = Some(RailOutcome::Failed);
+            *w.host.method.history.lock().unwrap() = Some(RailOutcome::Failed);
             assert_unavailable(&w.rail.payment(attempt).await);
         } else {
             assert_eq!(listed, Ok(None));
@@ -201,7 +188,7 @@ async fn test_method_late_answer_that_says_nothing_is_not_kept() {
     for answer in [Ok(RailOutcome::Pending), Err(unknown)] {
         let w = World::new();
         let attempt = w.left_paying().await;
-        w.answer(answer).await;
+        w.host.answer(answer).await;
         assert_eq!(w.rail.handoff_answer(attempt, WALLET), None);
         // The call is over, so the history decides.
         assert_eq!(w.rail.payment(attempt).await, Ok(None));
@@ -213,7 +200,7 @@ async fn test_method_late_refusal_of_a_repeated_handoff_is_not_kept() {
     let w = World::new();
     w.rail.set_pays(false);
     let attempt = w.left_paying().await;
-    w.answer(Err(refused())).await;
+    w.host.answer(Err(refused())).await;
     assert_eq!(w.rail.handoff_answer(attempt, WALLET), None);
 }
 
@@ -221,22 +208,22 @@ async fn test_method_late_refusal_of_a_repeated_handoff_is_not_kept() {
 async fn test_method_late_payment_answers_the_next_handoff() {
     let w = World::new();
     let attempt = w.left_paying().await;
-    w.answer(Ok(paid())).await;
+    w.host.answer(Ok(paid())).await;
     assert_eq!(w.pay(attempt).await.await.unwrap(), Ok(paid()));
-    assert_eq!(w.method.paid_for(), [attempt]);
+    assert_eq!(w.host.method.paid_for(), [attempt]);
 }
 
 #[tokio::test]
 async fn test_method_late_failure_gives_way_to_the_next_handoff() {
     let w = World::new();
     let attempt = w.left_paying().await;
-    w.answer(Ok(RailOutcome::Failed)).await;
+    w.host.answer(Ok(RailOutcome::Failed)).await;
     let call = w.pay(attempt).await;
     let running = w.rail.handoff_answer(attempt, WALLET);
     assert_eq!(running, Some(Ok(RailOutcome::Pending)));
-    w.answer(Ok(paid())).await;
+    w.host.answer(Ok(paid())).await;
     assert_eq!(call.await.unwrap(), Ok(paid()));
-    assert_eq!(w.method.paid_for(), [attempt, attempt]);
+    assert_eq!(w.host.method.paid_for(), [attempt, attempt]);
     assert_eq!(w.rail.handoff_answer(attempt, WALLET), None);
 }
 
@@ -246,14 +233,14 @@ async fn test_method_history_read_while_pay_answers_is_no_answer() {
         for listed in [None, Some(RailOutcome::Failed)] {
             let w = World::new();
             let attempt = w.left_paying().await;
-            w.runtime.pass(IN_FLIGHT_MS).await;
+            w.host.runtime.pass(IN_FLIGHT_MS).await;
             let (read, gate) = futures_channel::oneshot::channel();
-            *w.method.lookup_gate.lock().unwrap() = Some(gate);
-            *w.method.history.lock().unwrap() = listed;
+            *w.host.method.lookup_gate.lock().unwrap() = Some(gate);
+            *w.host.method.history.lock().unwrap() = listed;
             let lookup = w.look_up(attempt).await;
-            w.answer(answer.clone()).await;
+            w.host.answer(answer.clone()).await;
             // The wallet may have recorded the answer already, and nothing is kept.
-            w.flights.recorded(&attempt);
+            w.host.flights.recorded(&attempt);
             read.send(()).unwrap();
             assert_unavailable(&lookup.await.unwrap());
         }
@@ -264,11 +251,11 @@ async fn test_method_history_read_while_pay_answers_is_no_answer() {
 async fn test_method_lookups_end_at_their_limit() {
     let w = World::new();
     let (_never, gate) = futures_channel::oneshot::channel();
-    *w.method.lookup_gate.lock().unwrap() = Some(gate);
+    *w.host.method.lookup_gate.lock().unwrap() = Some(gate);
     let lookup = w.look_up(AttemptId::generate().unwrap()).await;
-    w.runtime.pass(HOST_CALL_LIMIT_MS - 1).await;
+    w.host.runtime.pass(HOST_CALL_LIMIT_MS - 1).await;
     assert!(!lookup.is_finished());
-    w.runtime.pass(1).await;
+    w.host.runtime.pass(1).await;
     assert_unavailable(&lookup.await.unwrap());
 }
 
@@ -279,16 +266,18 @@ async fn test_method_pays_only_for_an_open_wallet_and_with_a_history() {
     w.rail.closed();
     assert_unavailable(&w.pay(attempt).await.await.unwrap());
     let rail = HostRail::new(
-        Arc::clone(&w.method) as Arc<_>,
+        Arc::clone(&w.host.method) as Arc<_>,
         RailDeclaration::new(1, 1),
         vec![],
-        Arc::new(w.runtime.clone()),
+        Arc::new(w.host.runtime.clone()),
     )
     .unwrap();
     rail.opened(WALLET);
-    let answer = rail.hand_off(attempt, || w.method.start(attempt)).await;
+    let answer = rail
+        .hand_off(attempt, || w.host.method.start(attempt))
+        .await;
     assert!(matches!(answer, Err(RailError::Refused(_))), "{answer:?}");
-    assert!(w.method.paid_for().is_empty());
+    assert!(w.host.method.paid_for().is_empty());
 }
 
 #[test]

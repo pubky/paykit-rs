@@ -4,20 +4,8 @@
 [`paykit-sdk`](../paykit-sdk) and JavaScript in a browser. It is not published yet, and it
 exports nothing to JavaScript so far.
 
-These parts need no browser, and build and are tested on every target:
-
-| Module | What it is |
-| --- | --- |
-| `error` | `WalletError`: what a failed call means for the host, with the cases and codes of the Swift and Kotlin bindings. The [host guide](../docs/paykit-host-guide.md#wallet-errors) lists them. |
-| `input` | The form of each value in JavaScript (below). |
-| `enrollment` | `Enrollment`: an app's keys and signed request, the signer's approval, and the join. |
-| `driver` | `Driver`: the one owner of a wallet in its worker (below). |
-| `method` | `HostRail`: the host's payment method as the SDK's `Rail` (below). |
-| `store` | Waiting for a store that another tab or worker still holds. |
-| `runtime` | The worker's timer and tasks, and how long a call to the host may take. |
-
-`host` is on `wasm32-unknown-unknown` only. It joins them to what the host gives in JavaScript: its
-Homeserver reader, its payment method, and the choice of its store's wrapping key.
+The crate docs in [`src/lib.rs`](src/lib.rs) list its modules. Only `host`, which calls the host's
+JavaScript, is for `wasm32-unknown-unknown` alone. The rest builds and is tested on every target.
 
 The browser host pieces, such as the durable store and the `fetch` transport, are in
 [`paykit-browser`](../paykit-browser/README.md).
@@ -35,7 +23,9 @@ An input error names the field and never repeats its contents.
 
 ## Errors
 
-A failure's `context` is its code and fixed words. No text an error shows comes from the SDK, the
+`WalletError` has the cases and codes of the Swift and Kotlin bindings, which the
+[host guide](../docs/paykit-host-guide.md#wallet-errors) lists. A failure's `context` is its code
+and fixed words. No text an error shows comes from the SDK, the
 network, the payment method or the store. Of the Dispatch service, only its error code is passed
 on, as `service_code`. A failure the crate doesn't know is `OutcomeUnknown`, so a host reconciles
 before it pays again.
@@ -82,28 +72,12 @@ The host chooses a store's name and its wrapping key. Neither has a default.
 
 ## Host callbacks
 
-A callback may return a promise or a plain value, except where the table says that it answers at
+A callback may return a promise or a plain value, except where its docs say that it answers at
 once. `undefined` is never read as `null`. Of an error it throws, only the `code` is read.
 
-| Callback | Answer | Limit |
-| --- | --- | --- |
-| Homeserver `get(identity, path, limitMs)` | a `Uint8Array`, or `null` only for a file confirmed absent | 10 s |
-| `selectEndpoints(candidates, requestedAmount)` | `{ payable, undecided }`, lists of candidate IDs | at once |
-| `transfer(identifier, payload, amount)` | the amount it would send, or `null` | at once |
-| `settlementId(identifier, proofJson)` | a base64url string, or `null` | at once |
-| `pay(payment)` | an outcome | 30 s, then it goes on |
-| `payment(attemptId)` | an outcome, or `null` if `pay` was never called with this ID | 10 s |
-| `verify(proof)` | the verified payment time, or `null` | 10 s |
-| `paidBy(proof, sender)` | `true` or `false` | 10 s |
-
-An outcome is `{ status: "Paid", proofJson, paidAtMs }`, `{ status: "Failed" }` or
-`{ status: "Pending" }`. What the method declares and the endpoints it pays are read once, when the
-wallet is opened; `host_rail` in `src/host/method.rs` lists their members. A Payment Endpoint
-Payload stays the text the payee gave.
-
-The codes of a payment method are `"NotSubmitted"`, when nothing was and nothing will be submitted,
-and `"InvalidSelection"`. Any other error means that the outcome is unknown, and the payment stays
-open. The codes of the Homeserver reader are `"Refused"`, for an HTTP 403, and `"Timeout"`.
+The docs of `host_rail` in [`src/host/method.rs`](src/host/method.rs) list what a payment method
+declares, its functions, their time limits and its error codes. Those of `JsHomeserver` in
+[`src/host/homeserver.rs`](src/host/homeserver.rs) do so for the Homeserver reader.
 
 **A payment is never made twice** (Paykit spec 7.2). The wallet makes a payment again only once
 the method's history has nothing of it, so:

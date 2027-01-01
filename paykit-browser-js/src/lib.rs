@@ -30,9 +30,6 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
-// A dependency for the browser random number backends its Cargo.toml selects in a wasm32 build.
-use paykit_browser as _;
-
 pub mod driver;
 pub mod enrollment;
 pub mod error;

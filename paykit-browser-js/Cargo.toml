@@ -16,8 +16,6 @@ crate-type = ["cdylib", "rlib"]
 doctest = false
 
 [dependencies]
-# Selects the browser random number backends of a wasm32 build. Never with its `test-support`.
-paykit-browser = { path = "../paykit-browser" }
 # Never with its `signer` feature: the identity's signer is outside the page.
 paykit-lib.workspace = true
 paykit-sdk = { path = "../paykit-sdk" }
@@ -35,6 +33,9 @@ thiserror.workspace = true
 # wrapping key only.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = "0.3.107"
+# The browser host pieces, and the browser random number backends its Cargo.toml selects. Never with
+# its `test-support`.
+paykit-browser = { path = "../paykit-browser" }
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"
 web-sys = { version = "0.3.107", features = ["CryptoKey"] }

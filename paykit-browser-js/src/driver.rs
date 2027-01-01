@@ -111,8 +111,6 @@ type Queued<W> = (Command<W>, Option<WaitingCall>);
 
 struct State<W> {
     queue: VecDeque<Queued<W>>,
-    /// Whether a settle is queued.
-    settles: bool,
     /// Wakes the worker, which waits for a command.
     worker: Option<Waker>,
     /// Set as the wallet closes: ends the feed read under way.
@@ -147,7 +145,9 @@ impl<W> Shared<W> {
 
     /// Queue a settle, unless one is queued.
     fn settle(&self) {
-        if !std::mem::replace(&mut self.state().settles, true) {
+        let settles = |(command, _): &Queued<W>| matches!(command, Command::Settle);
+        let queued = self.state().queue.iter().any(settles);
+        if !queued {
             // A wallet that has closed settles when it is opened again.
             let _ = self.push(Command::Settle, Some(self.waiting.add()));
         }
@@ -180,9 +180,6 @@ impl<W> Shared<W> {
                     return Poll::Ready(None);
                 }
                 if let Some((command, _)) = state.queue.pop_front() {
-                    if matches!(command, Command::Settle) {
-                        state.settles = false;
-                    }
                     return Poll::Ready(Some(command));
                 }
                 state.worker = Some(cx.waker().clone());
@@ -214,7 +211,6 @@ impl<W: Wallet> Driver<W> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 queue: VecDeque::new(),
-                settles: false,
                 worker: None,
                 closing: None,
                 closed: Some(Vec::new()),
@@ -271,14 +267,7 @@ impl<W: Wallet> Driver<W> {
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
-        let looks_up = self.shared.rail.declaration().history;
-        let answer = looks_up.then(|| self.queue(call, true, Some(self.shared.waiting.add())));
-        async move {
-            match answer {
-                Some(answer) => answer.await,
-                None => Err(WalletError::PaymentMethodWithoutLookup),
-            }
-        }
+        self.queue(call, true, Some(self.shared.waiting.add()))
     }
 
     /// As [`Self::call`], for a read of the feed, which has to end soon once one of the calls it
@@ -311,8 +300,12 @@ impl<W: Wallet> Driver<W> {
                 let _ = answer.send(call(wallet).await);
             })
         });
-        let queued =
-            refuse_reentry().and_then(|()| self.shared.push(Command::Call { job, pays }, waiting));
+        let admitted = if pays && !self.shared.rail.declaration().history {
+            Err(WalletError::PaymentMethodWithoutLookup)
+        } else {
+            refuse_reentry()
+        };
+        let queued = admitted.and_then(|()| self.shared.push(Command::Call { job, pays }, waiting));
         async move {
             queued?;
             answered.await.map_err(|_| WalletError::Closed)?
