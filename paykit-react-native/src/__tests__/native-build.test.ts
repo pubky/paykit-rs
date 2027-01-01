@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -162,7 +163,7 @@ describe('iOS build', () => {
     const iosBuilds = Object.values<string>(scripts).filter((script) =>
       script.includes('ubrn build ios')
     );
-    expect(iosBuilds).toHaveLength(2);
+    expect(iosBuilds).toHaveLength(3);
     for (const script of iosBuilds) {
       expect(script).toContain(`IPHONEOS_DEPLOYMENT_TARGET=${expected} `);
     }
@@ -171,7 +172,11 @@ describe('iOS build', () => {
   test('test_ios_simulator_builds_are_arm64_only', () => {
     // The XCFramework has no x86_64 simulator slice, so simulator builds
     // that also build x86_64 fail to link.
-    for (const config of ['ubrn.config.yaml', 'ubrn.test-wallet.config.yaml']) {
+    for (const config of [
+      'ubrn.config.yaml',
+      'ubrn.test-wallet.config.yaml',
+      'ubrn.local-dispatch.config.yaml',
+    ]) {
       expect(read(packageDir, config)).not.toContain('x86_64-apple-ios');
     }
     expect(read(packageDir, 'example/ios/Podfile')).toMatch(
@@ -226,42 +231,43 @@ describe('example tarball install', () => {
   });
 });
 
-describe('Test wallet build', () => {
-  const FEATURE = ['--features', 'test-wallet'];
-
-  test('test_test_wallet_config_differs_only_by_the_feature', () => {
-    // The example's smoke must test the same build as the package, plus the
-    // test checkout.
+describe.each(['test-wallet', 'local-dispatch'])('%s build', (feature) => {
+  test('test_development_config_differs_only_by_the_feature', () => {
+    // What is tested against a development build must hold for the package:
+    // the same build, plus what the feature adds.
     const production = load(read(packageDir, 'ubrn.config.yaml')) as Record<
       string,
       { cargoExtras?: string[] }
     >;
-    const testWallet = load(
-      read(packageDir, 'ubrn.test-wallet.config.yaml')
+    const development = load(
+      read(packageDir, `ubrn.${feature}.config.yaml`)
     ) as typeof production;
     for (const platform of ['ios', 'android']) {
-      expect(testWallet[platform]!.cargoExtras).toEqual([
+      expect(development[platform]!.cargoExtras).toEqual([
         ...production[platform]!.cargoExtras!,
-        ...FEATURE,
+        '--features',
+        feature,
       ]);
-      testWallet[platform]!.cargoExtras = production[platform]!.cargoExtras;
+      development[platform]!.cargoExtras = production[platform]!.cargoExtras;
     }
-    expect(testWallet).toEqual(production);
+    expect(development).toEqual(production);
   });
 
-  test('test_test_wallet_builds_use_the_test_wallet_config', () => {
+  test('test_development_builds_use_the_config_of_the_feature', () => {
     const { scripts } = JSON.parse(read(packageDir, 'package.json'));
     for (const platform of ['ios', 'android']) {
-      expect(scripts[`build:${platform}:test-wallet`]).toContain(
-        `ubrn build ${platform} --config ubrn.test-wallet.config.yaml `
+      expect(scripts[`build:${platform}:${feature}`]).toContain(
+        `ubrn build ${platform} --config ubrn.${feature}.config.yaml `
       );
       // The same post steps as the production build.
-      expect(scripts[`postbuild:${platform}:test-wallet`]).toBe(
+      expect(scripts[`postbuild:${platform}:${feature}`]).toBe(
         scripts[`postbuild:${platform}`]
       );
     }
   });
+});
 
+describe('Test wallet build', () => {
   test('test_only_the_smoke_jobs_build_the_test_wallet', () => {
     // The example app runs the test checkout, which only a test-wallet build
     // exports. The package checks build what npm would publish.
@@ -334,11 +340,11 @@ describe('Test wallet build', () => {
     const script = path.join(packageDir, 'scripts', 'pack-check.mjs');
     const probe = `
       import { readFileSync } from 'node:fs';
-      import { namesTestWalletExport, testWalletExports } from ${JSON.stringify(script)};
+      import { namesDevelopmentExport, testWalletExports } from ${JSON.stringify(script)};
       const pattern = testWalletExports(readFileSync(process.argv[1], 'utf8'));
       const libraries = JSON.parse(process.argv[2]);
       console.log(JSON.stringify(libraries.map((names) =>
-        namesTestWalletExport(Buffer.from(names, 'latin1'), pattern)
+        namesDevelopmentExport(Buffer.from(names, 'latin1'), pattern)
       )));
     `;
     // Symbol string tables between binary bytes: ELF names have no prefix,
@@ -371,6 +377,65 @@ describe('Test wallet build', () => {
     );
     expect(result.stderr).toBe('');
     expect(JSON.parse(result.stdout)).toEqual([true, true, true, false]);
+  });
+});
+
+describe('Local dispatch build', () => {
+  test('test_pack_check_finds_the_local_dispatch_export', () => {
+    const script = path.join(packageDir, 'scripts', 'pack-check.mjs');
+    const probe = `
+      import { LOCAL_DISPATCH_EXPORT } from ${JSON.stringify(script)};
+      const names = JSON.parse(process.argv[1]);
+      console.log(JSON.stringify(names.map((name) =>
+        LOCAL_DISPATCH_EXPORT.test(name)
+      )));
+    `;
+    const names = [
+      'ubrn_uniffi_paykit_fn_constructor_wallethost_new_local_development',
+      '_uniffi_paykit_fn_constructor_wallethost_new_local_development',
+      'uniffi_paykit_checksum_constructor_wallethost_new_local_development',
+      // Production names.
+      'uniffi_paykit_fn_constructor_wallethost_new',
+      'uniffi_paykit_checksum_constructor_wallethost_new',
+      'uniffi_paykit_fn_method_wallethost_complete_enrollment',
+    ];
+    const result = spawnSync(
+      process.execPath,
+      ['--input-type=module', '-e', probe, JSON.stringify(names)],
+      { encoding: 'utf8' }
+    );
+    expect(result.stderr).toBe('');
+    expect(JSON.parse(result.stdout)).toEqual([
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+    ]);
+  });
+
+  test('test_local_dispatch_constructor_keeps_the_name_the_checks_look_for', () => {
+    // pack-check.mjs and paykit-ffi/build.sh look for the exported name, so
+    // after a rename they would pass every build.
+    const source = read(repoRoot, 'paykit-ffi/src/local_dispatch.rs');
+    expect(source).toMatch(/^impl WalletHost \{$/m);
+    expect(source).toMatch(/^ +pub fn new_local_development\($/m);
+  });
+
+  test('test_no_workflow_or_build_script_turns_on_local_dispatch', () => {
+    // As a cargo feature, in the config that names it or as an npm script.
+    const workflows = path.join(repoRoot, '.github/workflows');
+    const files = [
+      ...readdirSync(workflows).map((file) => path.join(workflows, file)),
+      ...['build.sh', 'build_ios.sh', 'build_android.sh'].map((file) =>
+        path.join(repoRoot, 'paykit-ffi', file)
+      ),
+    ];
+    const naming = files.filter((file) =>
+      /^(?!\s*#).*\blocal-dispatch\b/m.test(read(file))
+    );
+    expect(naming).toEqual([]);
   });
 });
 

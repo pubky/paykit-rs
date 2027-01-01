@@ -48,6 +48,7 @@ require_file "$work/kotlin/$kotlin"
 # wrappers and protects value descriptions.
 [[ $(head -n 1 "$work/kotlin/$kotlin") == "// Prepared by paykit-ffi/prepare-bindings.py" ]] ||
     fail "The generated Kotlin was not prepared by prepare-bindings.py"
+refuse_local_dispatch "$work/kotlin/$kotlin"
 abis=(arm64-v8a armeabi-v7a x86_64)
 # Only the cdylib is built: Cargo runs no LTO for a library that is also a lib (rlib), and the
 # size profile relies on LTO. Full DWARF metadata is kept here for native-debug-symbols.zip,
@@ -98,7 +99,7 @@ for abi in "${abis[@]}"; do
     unzip -tq "$aar" "jni/$abi/libpaykit.so"
     unzip -q "$aar" "jni/$abi/libpaykit.so" -d "$work/aar"
     packaged="$work/aar/jni/$abi/libpaykit.so"
-    require_file "$packaged"
+    refuse_local_dispatch "$packaged"
     if has_debug_sections "$packaged"; then
         fail "AAR library still contains .debug_* sections: jni/$abi/libpaykit.so"
     fi

@@ -25,6 +25,23 @@ generate_bindings() {
     "$ffi/generate-bindings.sh" "$host/paykit-bindgen" "$host/libpaykit.$extension" "$1"
 }
 
+# A published package must not have `WalletHost::new_local_development`, which sends over plain
+# HTTP. The name UniFFI exports it under is in the library's symbol table and in the generated
+# sources.
+refuse_local_dispatch() {
+    local file status
+    for file in "$@"; do
+        require_file "$file"
+        status=0
+        LC_ALL=C grep -aq wallethost_new_local_development "$file" || status=$?
+        case $status in
+            0) fail "Built for local development, never to be published: $file" ;;
+            1) ;;
+            *) fail "Could not search $file" ;;
+        esac
+    done
+}
+
 # The platform scripts use the same host generator and output checks.
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return; fi
 
