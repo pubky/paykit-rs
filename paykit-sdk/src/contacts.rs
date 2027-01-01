@@ -53,6 +53,10 @@ enum Change {
 /// The most batches one turn sends at the same time.
 const BATCHES_AT_ONCE: usize = 4;
 
+/// The most contacts examined in one turn, bounding local work on sparse removals so other calls
+/// waiting for the app are not held up.
+const MAX_TURN_CONTACTS: usize = BATCHES_AT_ONCE * MAX_BATCH_ENTRIES;
+
 /// The contacts of one batch.
 #[derive(Default)]
 struct Group {
@@ -230,12 +234,23 @@ impl Paykit {
             // The read was this turn's round: whatever waits for the app goes before the writes.
             return Ok(answers);
         }
-        while groups.len() < BATCHES_AT_ONCE && placed < call.left.len() {
-            let mut group = self.next_group(call, placed, listed).await?;
+        while groups.len() < BATCHES_AT_ONCE
+            && placed < call.left.len()
+            && placed < MAX_TURN_CONTACTS
+        {
+            let remaining = MAX_TURN_CONTACTS - placed;
+            let mut group = self.next_group(call, placed, remaining, listed).await?;
             let absent = std::mem::take(&mut group.absent);
             placed += group.contacts.len() + absent.len();
             answers.extend(answers_of(absent, &Ok(())));
-            groups.push(group);
+            if !group.contacts.is_empty() {
+                groups.push(group);
+            }
+        }
+        if groups.is_empty() && placed > 0 {
+            // Keep pre-write checks (Stopped, Paused, Gone, RecoveryRequired) running on
+            // all-absent turns; submit_at_once sends no network request for an empty batch.
+            groups.push(Group::default());
         }
         let batches = groups.iter_mut().map(|group| {
             let batch = std::mem::take(&mut group.batch);
@@ -298,16 +313,25 @@ impl Paykit {
     }
 
     /// The next batch of `call` after the `placed` contacts that this turn has in others: as many
-    /// contacts as it holds, or one that goes alone. `listed` says whether a removal goes by the
-    /// lists ([`Self::lists_tell`]).
-    async fn next_group(&self, call: &PeersCall, placed: usize, listed: bool) -> Result<Group> {
-        let at_once = if placed < call.alone {
+    /// contacts as fit in one batch up to `max_contacts` when `listed` tells what is there (or
+    /// [`MAX_BATCH_ENTRIES`] otherwise), or one that goes alone. `listed` says whether a removal
+    /// goes by the lists ([`Self::lists_tell`]).
+    async fn next_group(
+        &self,
+        call: &PeersCall,
+        placed: usize,
+        max_contacts: usize,
+        listed: bool,
+    ) -> Result<Group> {
+        let limit = if placed < call.alone {
             1
+        } else if listed {
+            max_contacts
         } else {
-            MAX_BATCH_ENTRIES
+            max_contacts.min(MAX_BATCH_ENTRIES)
         };
         let mut group = Group::default();
-        for contact in call.left.iter().skip(placed).take(at_once).copied() {
+        for contact in call.left.iter().skip(placed).take(limit).copied() {
             let ops = match call.change {
                 Change::Keep => {
                     // Nothing of a contact admitted already was refused.
