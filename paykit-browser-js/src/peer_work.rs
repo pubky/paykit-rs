@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{poll_fn, Future};
-use std::pin::{pin, Pin};
+use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 
@@ -41,8 +41,6 @@ pub(crate) enum TaskKind {
 
 struct Task {
     kind: TaskKind,
-    /// Dropped as the wallet closes, which ends the task.
-    _open: oneshot::Sender<()>,
     /// Dropped as the task ends.
     ended: Vec<oneshot::Sender<()>>,
 }
@@ -61,8 +59,10 @@ struct State {
     tries: Vec<(BTreeSet<String>, oneshot::Sender<()>)>,
     /// Those who wait to be told where a message stands then.
     deliveries: Vec<(String, oneshot::Sender<Delivered>)>,
-    /// Those who wait for the wallet to close.
+    /// Those who wait for the wallet to close, each task among them.
     open: Vec<oneshot::Sender<()>>,
+    /// A loop follows the feed.
+    followed: bool,
 }
 
 /// The tasks of one wallet, and whoever waits for them.
@@ -85,6 +85,15 @@ impl Drop for End {
     }
 }
 
+/// The one loop that follows the feed. Another can begin once this is dropped.
+pub(crate) struct Following(Arc<Tasks>);
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        self.0.state().followed = false;
+    }
+}
+
 impl Tasks {
     pub(crate) fn new(runtime: Arc<dyn Runtime>) -> Self {
         Self {
@@ -99,7 +108,6 @@ impl Tasks {
 
     /// Run `work` in a task of its own, until the wallet closes.
     fn spawn(self: &Arc<Self>, kind: TaskKind, work: impl Future<Output = ()> + Send + 'static) {
-        let (open, mut closed) = oneshot::channel();
         let number = {
             let mut state = self.state();
             if state.closed {
@@ -107,12 +115,8 @@ impl Tasks {
             }
             let number = state.next;
             state.next += 1;
-            let task = Task {
-                kind,
-                _open: open,
-                ended: Vec::new(),
-            };
-            state.running.insert(number, task);
+            let ended = Vec::new();
+            state.running.insert(number, Task { kind, ended });
             number
         };
         let end = End {
@@ -120,16 +124,8 @@ impl Tasks {
             number,
         };
         self.runtime.spawn(Box::pin(async move {
-            let _end = end;
-            let mut work = pin!(work);
-            poll_fn(|cx| {
-                // First, so that a closed wallet makes no further request.
-                if Pin::new(&mut closed).poll(cx).is_ready() {
-                    return Poll::Ready(());
-                }
-                work.as_mut().poll(cx)
-            })
-            .await;
+            let end = end;
+            let _ = end.tasks.unless_closed(work).await;
         }));
     }
 
@@ -163,6 +159,33 @@ impl Tasks {
         Box::pin(async move {
             let _ = closed.await;
         })
+    }
+
+    /// What `work` gives.
+    ///
+    /// # Errors
+    ///
+    /// [`WalletError::Closed`] once the wallet closes, which ends `work` where it is.
+    pub(crate) async fn unless_closed<T>(
+        &self,
+        work: impl Future<Output = T>,
+    ) -> Result<T, WalletError> {
+        let mut closed = self.until_closed();
+        let mut work = pin!(work);
+        poll_fn(|cx| {
+            // First, so that a closed wallet makes no further request.
+            if closed.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(WalletError::Closed));
+            }
+            work.as_mut().poll(cx).map(Ok)
+        })
+        .await
+    }
+
+    /// The right to follow the feed, which one loop has at a time. `None` while another has it.
+    pub(crate) fn follow(self: &Arc<Self>) -> Option<Following> {
+        let followed = std::mem::replace(&mut self.state().followed, true);
+        (!followed).then(|| Following(Arc::clone(self)))
     }
 
     /// Ends once each of `messages` was tried, or the wallet can't go on with it, or closes. For a

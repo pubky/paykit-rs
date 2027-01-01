@@ -6,16 +6,17 @@ use std::sync::{Arc, Mutex};
 use futures_channel::oneshot;
 use paykit_sdk::rail::ProofCheck;
 use paykit_sdk::{
-    AttemptId, EndpointSelection, PaymentAmount, PaymentEndpointCandidate,
-    PaymentEndpointIdentifier, PaymentEndpointPayload, RailDeclaration, RailError, RailOutcome,
-    RailPaid, RailPayment, Timer,
+    AppEnv, AttemptId, EndpointSelection, Paykit, PaykitConfig, PaymentAmount,
+    PaymentEndpointCandidate, PaymentEndpointIdentifier, PaymentEndpointPayload, RailDeclaration,
+    RailError, RailOutcome, RailPaid, RailPayment, Timer,
 };
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::testing::START_MS;
 use pubky_dispatch_client::transport::BoxFuture;
 use serde_json::{Map, Value};
 
-use crate::flights::{Answer, Flights};
+use crate::driver::Driver;
+use crate::flights::{Answer, AppId, Flights};
 use crate::method::{EndpointSupport, HostRail, PaymentMethod};
 use crate::runtime::Runtime;
 use crate::test_world::BOLT11;
@@ -215,6 +216,19 @@ impl TestHost {
         let runtime = Arc::new(self.runtime.clone());
         let rail = HostRail::new(method, declaration, endpoints, runtime).unwrap();
         Arc::new(rail.with_flights(self.flights.clone()))
+    }
+
+    /// Load the wallet of `app` from the store of `env`, and give it a driver.
+    pub(crate) async fn load(&self, env: AppEnv, app: AppId) -> Driver {
+        let rail = self.rail();
+        let loaded = Paykit::load(
+            env,
+            PaykitConfig::default(),
+            app,
+            Arc::clone(&rail) as Arc<_>,
+            Arc::new(self.runtime.clone()),
+        );
+        Driver::start(Box::pin(loaded).await.unwrap(), rail)
     }
 
     /// Have the latest `pay` answer, and let the wallet act on it.

@@ -27,12 +27,16 @@ pub enum FeedEnd {
     Stopped,
     /// The host didn't take what a read gave.
     NotTaken,
+    /// Another loop follows the feed already, and this one read nothing. Each read goes to one loop
+    /// only, and an acknowledgement covers every event before it, so with two the one could
+    /// acknowledge what the other hasn't kept yet.
+    AlreadyFollowed,
 }
 
 impl Driver<Paykit> {
     /// Read the feed now and then each time it shows something, and give what each read gave to
-    /// `hand_over`, until `stop` ends. The other calls go on between the reads. A host runs one
-    /// such loop at a time.
+    /// `hand_over`, until `stop` ends. The other calls go on between the reads. One such loop runs
+    /// at a time ([`FeedEnd::AlreadyFollowed`]), until its future has ended or is dropped.
     ///
     /// Each read is one [`Driver::receive`]. The next begins once the host took that one, which it
     /// says with `true`. A failed read is handed over too, and is tried again after a pause that
@@ -73,6 +77,9 @@ where
     T: Future<Output = bool> + Send + 'static,
 {
     let tasks = &shared.tasks;
+    let Some(_following) = tasks.follow() else {
+        return Ok(FeedEnd::AlreadyFollowed);
+    };
     let mut closed = tasks.until_closed();
     let mut over: BoxFuture<'static, ()> = Box::pin(async move {
         before(&mut closed, stop).await;

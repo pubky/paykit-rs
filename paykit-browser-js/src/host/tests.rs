@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use paykit_browser::store::WrappingKey;
 use paykit_sdk::{
-    AttemptId, CandidateId, EndpointSource, PaidFor, PayOptions, PayOutcome, PaymentAmount,
+    AttemptId, CandidateId, EndpointSource, PaidFor, PayOutcome, PaymentAmount,
     PaymentEndpointCandidate, PaymentEndpointIdentifier, PaymentEndpointPayload, Rail, RailError,
     RailOutcome, RequestStatus, SettlementAnswer,
 };
@@ -22,7 +22,7 @@ use crate::driver::Driver;
 use crate::feed::FeedEnd;
 use crate::input::{self, pubky_id_text};
 use crate::method::HostRail;
-use crate::test_world::{received, World, BOLT11, PAYLOAD};
+use crate::test_world::{self, received, World, BOLT11, PAYLOAD};
 
 /// The value of a JavaScript expression.
 fn js(expression: &str) -> JsValue {
@@ -473,14 +473,8 @@ async fn payer(members: &str) -> (World, Driver) {
 }
 
 async fn pay(world: &World, driver: &Driver) -> PayOutcome {
-    let request = world.request;
-    let paid = driver.pay(move |wallet| {
-        Box::pin(async move {
-            let paid = wallet.pay_request(&request, PayOptions::default()).await;
-            Ok(paid.into())
-        })
-    });
-    paid.await.unwrap().outcome.unwrap()
+    let paid = test_world::pay(driver, world.request).await;
+    paid.unwrap().outcome.unwrap()
 }
 
 #[wasm_bindgen_test]
@@ -536,14 +530,10 @@ async fn test_host_worker_sends_a_message_with_no_further_call() {
         World::new(Arc::clone(&rail) as Arc<_>, Arc::new(WorkerRuntime)).await;
     wallet.send_apart(true);
     let driver = Driver::start(wallet, rail);
-    let request = world.request;
-    let call = driver.call(move |wallet| {
-        Box::pin(async move { Ok(wallet.reject_request(&request, None).await?) })
-    });
-    call.await.unwrap();
+    test_world::reject(&driver, world.request).await.unwrap();
     for _ in 0..100 {
         WorkerRuntime.sleep(1).await;
-        if received(&mut world.shop).await == ["paykit.payment_request_rejection"] {
+        if received(&mut world.shop).await == [test_world::REJECTION] {
             return;
         }
     }

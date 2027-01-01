@@ -8,8 +8,8 @@
 //!   and Kotlin bindings (`paykit-ffi`);
 //! - [`input`]: how IDs, amounts and whole numbers are written in JavaScript;
 //! - [`enrollment`]: an app's request, its approval and its join, kept in the host's store;
-//! - [`driver`]: the one owner of a wallet, which runs the page's calls in their order;
-//! - [`peer_work`]: the wallet's requests to other people's servers, in tasks beside its calls;
+//! - [`driver`]: the one owner of a wallet, which runs the page's calls in their order, and its
+//!   requests to other people's servers in tasks beside them;
 //! - [`feed`]: the loop that waits on the feed beside the calls, and hands the host what it reads;
 //! - [`method`]: the host's payment method as the SDK's `Rail`, which never lets a payment that
 //!   may still be made be made again;
@@ -47,7 +47,7 @@ pub mod host;
 pub mod input;
 pub mod method;
 pub mod payment;
-pub mod peer_work;
+mod peer_work;
 pub mod runtime;
 pub mod store;
 #[cfg(test)]

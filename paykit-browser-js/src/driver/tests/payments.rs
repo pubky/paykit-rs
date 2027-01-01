@@ -3,9 +3,9 @@
 
 use super::*;
 use crate::flights::IN_FLIGHT_MS;
-use crate::test_world::World as Requested;
+use crate::test_world::{self, World as Requested};
 use crate::testing::refused;
-use paykit_sdk::{AppEnv, PayOptions, PaykitConfig, RequestStatus};
+use paykit_sdk::{AppEnv, PayOptions, RequestStatus};
 use std::sync::atomic::Ordering;
 
 /// A wallet with a request to pay, and its payment method.
@@ -41,27 +41,12 @@ impl Payer {
     /// As [`Self::reopen`], on `env`.
     pub(super) async fn reopen_on(&mut self, env: AppEnv) {
         self.driver.close().await.unwrap();
-        let rail = self.host.rail();
-        let loaded = Paykit::load(
-            env,
-            PaykitConfig::default(),
-            self.app,
-            Arc::clone(&rail) as Arc<_>,
-            Arc::new(self.host.runtime.clone()),
-        );
-        self.driver = Driver::start(Box::pin(loaded).await.unwrap(), rail);
+        self.driver = self.host.load(env, self.app).await;
     }
 
     /// Start to pay the request.
     pub(super) async fn pay(&self) -> Paying {
-        let request = self.world.request;
-        let call = self.driver.pay(move |wallet| {
-            Box::pin(async move {
-                let paid = wallet.pay_request(&request, PayOptions::default()).await;
-                Ok(paid.into())
-            })
-        });
-        let call = tokio::spawn(call);
+        let call = tokio::spawn(test_world::pay(&self.driver, self.world.request));
         self.host.runtime.settled().await;
         call
     }
@@ -82,11 +67,7 @@ impl Payer {
     }
 
     pub(super) async fn status(&self) -> RequestStatus {
-        let request = self.world.request;
-        let call = self
-            .driver
-            .read(move |wallet| Box::pin(async move { Ok(wallet.request(&request).await?) }));
-        call.await.unwrap().status
+        test_world::status(&self.driver, self.world.request).await
     }
 
     async fn journaled(&self, attempt: AttemptId) -> Option<Entry> {

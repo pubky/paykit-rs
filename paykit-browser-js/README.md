@@ -89,7 +89,8 @@ When the method answered `Paid` and the wallet couldn't record it yet, the outco
 
 `Driver::follow_feed` reads the feed, and then again each time it shows something, until the host's
 stop signal or the wallet's closing ends it. It waits on the feed without the wallet, so the calls go
-on meanwhile. Run one such loop at a time. For each read it hands over, the host:
+on meanwhile. One such loop runs at a time, and a second one ends at once. For each read it hands
+over, the host:
 
 1. stores what the events say;
 2. then acknowledges them, with `ack_events_for("paykit", id)` in a `Driver::tidy`. That covers every

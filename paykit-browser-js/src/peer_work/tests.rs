@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::driver::Driver;
-use crate::test_world::{ask_to_pay, kinds, received, send_request, World};
+use crate::test_world::{
+    self, ask_to_pay, kinds, received, send_request, World, REJECTION, REQUEST,
+};
 use crate::testing::{TestHost, TestRuntime};
 use paykit_sdk::{PayOptions, Refusal, RequestRef, RequestStatus};
 use pubky_dispatch_client::app::DOC_CACHE_MS;
@@ -12,9 +14,6 @@ use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, 
 use pubky_dispatch_core::records::IDENTITY_PATH;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::task::JoinHandle;
-
-const REJECTION: &str = "paykit.payment_request_rejection";
-const REQUEST: &str = "paykit.payment_request";
 
 /// A payee's Dispatch that answers nothing while it is held.
 struct Slow {
@@ -105,10 +104,7 @@ impl Payer {
 
     /// Reject `request`, which leaves a message to its payee. Returns the message's ID.
     async fn reject(&self, request: RequestRef) -> Result<String, WalletError> {
-        let call = self.driver.call(move |wallet| {
-            Box::pin(async move { Ok(wallet.reject_request(&request, None).await?) })
-        });
-        call.await
+        test_world::reject(&self.driver, request).await
     }
 
     /// Reject the first payee's request, and let the tasks run as far as they get.
@@ -119,10 +115,7 @@ impl Payer {
     }
 
     async fn status(&self, request: RequestRef) -> RequestStatus {
-        let read = self
-            .driver
-            .read(move |wallet| Box::pin(async move { Ok(wallet.request(&request).await?) }));
-        read.await.unwrap().status
+        test_world::status(&self.driver, request).await
     }
 
     async fn delivery(&self, msg_id: &str) -> Option<MessageDelivery> {

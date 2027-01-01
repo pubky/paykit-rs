@@ -2,17 +2,18 @@
 //! as a test says.
 
 use super::*;
-use crate::test_world::{kinds, received, send_request, World};
+use crate::test_world::{
+    self, acknowledge, give_up_a_message, kinds, received, reject, send_request, unacknowledged,
+    World, REJECTION, REQUEST,
+};
 use crate::testing::{TestHost, TestRuntime};
 use futures_channel::oneshot;
-use paykit_sdk::{MessageDelivery, PaykitConfig, RequestStatus};
+use paykit_sdk::{MessageDelivery, RequestStatus};
 use pubky_dispatch_client::app::{AppEvent, MAX_PAUSE_MS, MIN_PAUSE_MS};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tokio::task::JoinHandle;
 
-const REJECTION: &str = "paykit.payment_request_rejection";
-const REQUEST: &str = "paykit.payment_request";
 const WAIT_MS: u64 = MAX_WAIT_SECONDS as u64 * 1_000;
 
 /// A wallet whose feed is read to its end.
@@ -57,15 +58,7 @@ impl Payer {
     /// Load the wallet again from its store.
     async fn reopen(&mut self) {
         self.driver.close().await.unwrap();
-        let rail = self.host.rail();
-        let loaded = Paykit::load(
-            self.world.env(),
-            PaykitConfig::default(),
-            self.app,
-            Arc::clone(&rail) as Arc<_>,
-            Arc::new(self.host.runtime.clone()),
-        );
-        self.driver = Driver::start(Box::pin(loaded).await.unwrap(), rail);
+        self.driver = self.host.load(self.world.env(), self.app).await;
     }
 
     /// Start the loop, and let it run as far as it gets.
@@ -113,18 +106,7 @@ impl Payer {
     }
 
     async fn status(&self) -> RequestStatus {
-        let request = self.world.request;
-        let read = self
-            .driver
-            .read(move |wallet| Box::pin(async move { Ok(wallet.request(&request).await?) }));
-        read.await.unwrap().status
-    }
-
-    async fn unacknowledged(&self) -> Vec<AppEvent> {
-        let listed = self
-            .driver
-            .tidy(|wallet| Box::pin(async move { Ok(wallet.unacknowledged_events().await?) }));
-        listed.await.unwrap()
+        test_world::status(&self.driver, self.world.request).await
     }
 }
 
@@ -158,11 +140,7 @@ async fn test_feed_calls_and_peer_tasks_go_on_while_a_wait_is_held() {
     // No time passes here.
     assert_eq!(p.status().await, RequestStatus::Open);
     assert_eq!((p.waits(), p.held()), (1, 1));
-    let request = p.world.request;
-    let reject = p.driver.call(move |wallet| {
-        Box::pin(async move { Ok(wallet.reject_request(&request, None).await?) })
-    });
-    let msg_id = reject.await.unwrap();
+    let msg_id = reject(&p.driver, p.world.request).await.unwrap();
     let told = p.driver.message_delivery_after_try(msg_id).await.unwrap();
     assert!(
         matches!(told, Some(MessageDelivery::Accepted { .. })),
@@ -261,36 +239,42 @@ async fn test_feed_failed_read_is_handed_over_and_tried_again_after_a_pause() {
 #[tokio::test]
 async fn test_feed_event_comes_again_until_the_host_acknowledges_it() {
     let mut p = Payer::new(true).await;
-    let request = p.world.request;
-    // The end of a message given up before it was sent waits for an acknowledgement.
-    let given_up = p.driver.call(move |wallet| {
-        Box::pin(async move {
-            wallet.app_mut().hold_queued(&request.payee).await?;
-            wallet.reject_request(&request, None).await?;
-            Ok(wallet.app_mut().withdraw_queued(&request.payee).await?)
-        })
-    });
-    given_up.await.unwrap();
+    give_up_a_message(&p.driver, p.world.request).await;
     let duties = |follower: &Follower| {
         let events = follower.events().into_iter().flatten();
         events.filter(AppEvent::is_duty).collect::<Vec<_>>()
     };
-    let waiting = p.unacknowledged().await;
+    let waiting = unacknowledged(&p.driver).await;
     assert_eq!(waiting.len(), 1);
     for _ in 0..2 {
         p.reopen().await;
         let follower = p.follow().await;
         assert_eq!(duties(&follower), waiting);
-        assert_eq!(p.unacknowledged().await, waiting);
+        assert_eq!(unacknowledged(&p.driver).await, waiting);
     }
     let last = waiting[0].id().unwrap();
-    let acknowledged = p.driver.tidy(move |wallet| {
-        Box::pin(async move { Ok(wallet.app_mut().ack_events_for("paykit", last).await?) })
-    });
-    acknowledged.await.unwrap();
+    acknowledge(&p.driver, last).await;
     p.reopen().await;
     let follower = p.follow().await;
     assert_eq!(duties(&follower), []);
+}
+
+#[tokio::test]
+async fn test_feed_second_loop_reads_nothing_until_the_first_has_ended() {
+    let mut p = Payer::new(true).await;
+    let first = p.follow().await;
+    assert_eq!(first.failed(), [false]);
+    let second = p.follow().await;
+    assert_eq!(second.failed(), [false; 0]);
+    assert_eq!(second.end().await.unwrap(), FeedEnd::AlreadyFollowed);
+    // The first goes on.
+    send_request(&mut p.world.shop, p.id).await;
+    p.host.runtime.settled().await;
+    assert_eq!(first.failed(), [false]);
+    first.stop.send(()).unwrap();
+    p.host.runtime.settled().await;
+    assert_eq!(first.ended.await.unwrap().unwrap(), FeedEnd::Stopped);
+    assert_eq!(p.follow().await.failed(), [false]);
 }
 
 #[tokio::test]

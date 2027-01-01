@@ -2,16 +2,21 @@
 //! tests that need the SDK's own wallet. It builds on every target.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
 
 use paykit_lib::scopes::{keyed_scopes, PAYKIT_SCOPE_NAMES};
 use paykit_sdk::rail::FakeRail;
+#[cfg(not(target_arch = "wasm32"))]
+use paykit_sdk::RequestStatus;
 use paykit_sdk::{
-    AppEnv, AppScopes, Asset, Decimal, Paykit, PaykitConfig, PaymentAmount,
+    AppEnv, AppScopes, Asset, Decimal, PayOptions, Paykit, PaykitConfig, PaymentAmount,
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Rail, RequestDestination,
     RequestDraft, RequestRef, Timer,
 };
 use pubky_dispatch_client::app::AppEvent;
+#[cfg(not(target_arch = "wasm32"))]
+use pubky_dispatch_client::app::EventId;
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{Fault, FaultStore, MemoryStore};
 #[cfg(not(target_arch = "wasm32"))]
@@ -22,7 +27,16 @@ use pubky_dispatch_client::testing::{
 #[cfg(not(target_arch = "wasm32"))]
 use pubky_dispatch_core::records::RemovedApp;
 
+use crate::driver::Driver;
+use crate::error::WalletError;
+use crate::payment::PaymentResult;
+
 const DAY_MS: u64 = 86_400_000;
+
+/// The kinds of a request, and of its rejection.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const REQUEST: &str = "paykit.payment_request";
+pub(crate) const REJECTION: &str = "paykit.payment_request_rejection";
 
 /// The endpoint the request is paid to.
 pub(crate) const BOLT11: &str = "btc-lightning-bolt11";
@@ -210,6 +224,66 @@ pub(crate) fn kinds(events: Vec<AppEvent>) -> Vec<String> {
         _ => None,
     });
     kinds.collect()
+}
+
+/// Pay `request`.
+pub(crate) fn pay(
+    driver: &Driver,
+    request: RequestRef,
+) -> impl Future<Output = Result<PaymentResult, WalletError>> + Send {
+    driver.pay(move |wallet| {
+        Box::pin(async move {
+            let paid = wallet.pay_request(&request, PayOptions::default()).await;
+            Ok(paid.into())
+        })
+    })
+}
+
+/// Reject `request`, which leaves a message to its payee. Returns the message's ID.
+pub(crate) fn reject(
+    driver: &Driver,
+    request: RequestRef,
+) -> impl Future<Output = Result<String, WalletError>> + Send {
+    driver.call(move |wallet| {
+        Box::pin(async move { Ok(wallet.reject_request(&request, None).await?) })
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn status(driver: &Driver, request: RequestRef) -> RequestStatus {
+    let read =
+        driver.read(move |wallet| Box::pin(async move { Ok(wallet.request(&request).await?) }));
+    read.await.unwrap().status
+}
+
+/// Reject `request`, and give the message up before it was sent. Its end is an event that waits
+/// for an acknowledgement.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn give_up_a_message(driver: &Driver, request: RequestRef) {
+    let given_up = driver.call(move |wallet| {
+        Box::pin(async move {
+            wallet.app_mut().hold_queued(&request.payee).await?;
+            wallet.reject_request(&request, None).await?;
+            Ok(wallet.app_mut().withdraw_queued(&request.payee).await?)
+        })
+    });
+    assert_eq!(given_up.await.unwrap().len(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn unacknowledged(driver: &Driver) -> Vec<AppEvent> {
+    let listed =
+        driver.tidy(|wallet| Box::pin(async move { Ok(wallet.unacknowledged_events().await?) }));
+    listed.await.unwrap()
+}
+
+/// Acknowledge every event up to `last`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn acknowledge(driver: &Driver, last: EventId) {
+    let acknowledged = driver.tidy(move |wallet| {
+        Box::pin(async move { Ok(wallet.app_mut().ack_events_for("paykit", last).await?) })
+    });
+    acknowledged.await.unwrap();
 }
 
 /// An app of `signer` with `scopes`, joined on `env`.

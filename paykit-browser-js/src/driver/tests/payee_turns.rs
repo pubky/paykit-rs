@@ -1,6 +1,7 @@
 //! Calls of the SDK's own wallet that ask a payee's Homeserver, which answers when the test says.
 
 use super::payments::Payer;
+use super::removed_app::{code, invite};
 use super::*;
 use paykit_sdk::{AppEnv, PayOptions, RequestStatus, ShownDestination};
 use pubky_dispatch_client::app::{HomeserverReader, DOC_CACHE_MS};
@@ -76,14 +77,9 @@ fn preview(p: &Payer) -> JoinHandle<Result<Vec<ShownDestination>, WalletError>> 
 
 /// A call that is done by now, with no time passed.
 async fn status_at_once(p: &Payer) -> RequestStatus {
-    let request = p.world.request;
-    let read = p
-        .driver
-        .read(move |wallet| Box::pin(async move { Ok(wallet.request(&request).await?) }));
-    let read = tokio::spawn(read);
-    p.host.runtime.settled().await;
-    assert!(read.is_finished(), "the payee holds up the call");
-    read.await.unwrap().unwrap().status
+    let mut limit = Box::pin(p.host.runtime.settled()) as BoxFuture<'_, ()>;
+    let status = before(&mut limit, p.status()).await;
+    status.expect("the payee holds up the call")
 }
 
 #[tokio::test]
@@ -149,15 +145,9 @@ async fn test_driver_payment_of_an_app_removed_while_its_payee_is_asked_is_refus
     let (p, slow) = payer().await;
     let paying = p.pay().await;
     p.world.remove(p.app);
-    let met = p.driver.call(|wallet| {
-        Box::pin(async move {
-            wallet.app_mut().invite(&[9; 32]).await?;
-            Ok(())
-        })
-    });
-    assert!(met.await.is_err());
+    assert_eq!(code(invite(&p.driver).await), "app_removed");
     slow.answer();
-    let refusal = paying.await.unwrap().unwrap().outcome.unwrap_err();
-    assert_eq!(refusal.failure().unwrap().code, "app_removed");
+    let paid = paying.await.unwrap().unwrap();
+    assert_eq!(code(paid.outcome), "app_removed");
     assert_eq!(p.host.method.paid_for(), []);
 }

@@ -3,12 +3,13 @@
 
 use super::payments::Payer;
 use super::*;
+use crate::test_world::{acknowledge, give_up_a_message, unacknowledged};
 use paykit_sdk::RequestStatus;
 use pubky_dispatch_client::app::{AppError, AppEvent, Refusal as AppRefusal};
 use pubky_dispatch_client::testing::{Seeds, TestIdentity};
 
 #[track_caller]
-fn code<T: std::fmt::Debug>(told: Result<T, WalletError>) -> String {
+pub(super) fn code<T: std::fmt::Debug>(told: Result<T, WalletError>) -> String {
     told.unwrap_err().failure().unwrap().code.clone()
 }
 
@@ -25,7 +26,7 @@ fn conflict() -> WalletError {
 type Failing = fn(&World, fn() -> WalletError) -> BoxFuture<'static, Result<(), WalletError>>;
 
 /// One of each kind that needs the signer's approval.
-const NEED_APPROVAL: [Failing; 4] = [
+const NEED_APPROVAL: [Failing; 3] = [
     |w, error| {
         let call = w
             .driver
@@ -42,13 +43,6 @@ const NEED_APPROVAL: [Failing; 4] = [
             .driver
             .with_payee(move |_| Box::pin(async move { Err(error()) }));
         Box::pin(preview)
-    },
-    |w, error| {
-        let driver = &w.driver;
-        let read = driver
-            .shared
-            .read_feed(move |_, _| Box::pin(async move { Err(error()) }));
-        Box::pin(read)
     },
 ];
 
@@ -104,8 +98,22 @@ async fn test_driver_runs_only_calls_that_need_no_approval_in_a_removed_app() {
     assert!(w.log().is_empty());
 }
 
+#[tokio::test]
+async fn test_driver_read_of_the_feed_is_refused_in_a_removed_app_and_leaves_the_rest_to_the_sdk() {
+    let w = World::new();
+    let read = || {
+        let shared = &w.driver.shared;
+        shared.read_feed(|_, _| -> BoxFuture<'_, Result<(), _>> { Box::pin(async { Err(gone()) }) })
+    };
+    // The SDK's receive has looked for a removal behind its error already.
+    assert_eq!(code(read().await), "gone");
+    w.books.lock().unwrap().removal_known = true;
+    assert_eq!(code(read().await), "app_removed");
+    assert!(w.log().is_empty());
+}
+
 /// A call made on the Dispatch client itself, which the Dispatch answers.
-fn invite(driver: &Driver) -> impl Future<Output = Result<(), WalletError>> + Send {
+pub(super) fn invite(driver: &Driver) -> impl Future<Output = Result<(), WalletError>> + Send {
     let peer = TestIdentity::new(&Seeds::default(), "stranger").public();
     driver.call(move |wallet| {
         Box::pin(async move {
@@ -137,31 +145,15 @@ async fn test_driver_removal_is_told_by_the_call_that_met_it_and_those_behind_it
 #[tokio::test]
 async fn test_driver_removed_app_acknowledges_its_events() {
     let p = Payer::new().await;
-    let request = p.world.request;
-    // The end of a message given up before it was sent waits for an acknowledgement.
-    let given_up = p.driver.call(move |wallet| {
-        Box::pin(async move {
-            wallet.app_mut().hold_queued(&request.payee).await?;
-            wallet.reject_request(&request, None).await?;
-            Ok(wallet.app_mut().withdraw_queued(&request.payee).await?)
-        })
-    });
-    assert_eq!(given_up.await.unwrap().len(), 1);
+    give_up_a_message(&p.driver, p.world.request).await;
     p.world.remove(p.app);
     assert_eq!(code(invite(&p.driver).await), "app_removed");
 
-    let waiting = || {
-        p.driver
-            .tidy(|wallet| Box::pin(async move { Ok(wallet.unacknowledged_events().await?) }))
-    };
-    let events = waiting().await.unwrap();
+    let events = unacknowledged(&p.driver).await;
     let last = events.iter().filter_map(AppEvent::id).next_back();
     let last = last.expect("an event waits for an acknowledgement");
-    let acknowledged = p.driver.tidy(move |wallet| {
-        Box::pin(async move { Ok(wallet.app_mut().ack_events_for("paykit", last).await?) })
-    });
-    acknowledged.await.unwrap();
-    assert_eq!(waiting().await.unwrap(), []);
+    acknowledge(&p.driver, last).await;
+    assert_eq!(unacknowledged(&p.driver).await, []);
 }
 
 #[tokio::test]

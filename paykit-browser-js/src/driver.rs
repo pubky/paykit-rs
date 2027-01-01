@@ -6,7 +6,7 @@
 //! it, the answer is recorded through the same queue, in its turn (Paykit spec 7.2).
 //!
 //! What a call leaves to ask of other people's servers is asked by tasks beside the calls
-//! ([`peer_work`](crate::peer_work)). They take their turns in the wallet while no call waits, and
+//! (`peer_work`). They take their turns in the wallet while no call waits, and
 //! before a read of the feed.
 //!
 //! A preview or a payment gives the wallet back while it asks its payee's servers
@@ -26,8 +26,8 @@ use std::task::{Poll, Waker};
 
 use futures_channel::oneshot;
 use paykit_sdk::{
-    AttemptId, MessageDelivery, PayOutcome, PayeeAsk, PayeeLookUp, PayeeTurn, Paykit, Rail,
-    RailOutcome, ReceiveSummary, Stage, WaitingCall, WaitingCalls,
+    AttemptId, MessageDelivery, PayOutcome, PayeeLookUp, PayeeTurn, Paykit, Rail, RailOutcome,
+    ReceiveSummary, Stage, WaitingCall, WaitingCalls,
 };
 use pubky_dispatch_client::transport::BoxFuture;
 
@@ -202,27 +202,6 @@ type Job<W> = Box<dyn for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Tell> + Send>;
 
 type Tell = Box<dyn FnOnce() + Send>;
 
-/// `call` as the worker runs it, and its answer.
-fn job<W, T, F>(call: F) -> (Job<W>, oneshot::Receiver<Result<T, WalletError>>)
-where
-    W: Wallet,
-    T: Send + 'static,
-    F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
-{
-    let (answer, answered) = oneshot::channel();
-    let job: Job<W> = Box::new(|wallet| {
-        Box::pin(async move {
-            let told = call(wallet).await;
-            let tell: Tell = Box::new(|| {
-                // The caller may have gone.
-                let _ = answer.send(told);
-            });
-            tell
-        })
-    });
-    (job, answered)
-}
-
 enum Command<W> {
     Call(Job<W>),
     /// A read of the feed, which ends once anything but another read waits.
@@ -241,8 +220,6 @@ struct State<W> {
     queue: VecDeque<Queued<W>>,
     /// The peer turns, which have a queue of their own: any call goes before them.
     turns: VecDeque<Queued<W>>,
-    /// How many of them still go before the feed read whose turn came.
-    before_read: Option<usize>,
     /// Wakes the worker, which waits for a command.
     worker: Option<Waker>,
     /// Set as the wallet closes: ends the feed read under way.
@@ -256,14 +233,17 @@ impl<W> State<W> {
     /// turns that wait as its own comes: it would end for them, and the host's next read could
     /// come before them each time. One that comes later stays behind the calls after the read.
     fn next(&mut self) -> Option<Command<W>> {
-        if let Some((Command::ReadFeed(_), _)) = self.queue.front() {
-            let left = self.before_read.take().unwrap_or(self.turns.len());
-            if let Some(later) = left.checked_sub(1) {
-                self.before_read = Some(later);
-                return self.next_turn();
+        let (command, _) = match self.queue.pop_front()? {
+            // They go first in the queue now, and the read behind them as any call.
+            (Command::ReadFeed(read), waiting) if !self.turns.is_empty() => {
+                self.turns.push_back((Command::Call(read), waiting));
+                self.turns.append(&mut self.queue);
+                std::mem::swap(&mut self.queue, &mut self.turns);
+                self.queue.pop_front()?
             }
-        }
-        self.queue.pop_front().map(|(command, _)| command)
+            first => first,
+        };
+        Some(command)
     }
 
     fn next_turn(&mut self) -> Option<Command<W>> {
@@ -374,24 +354,28 @@ impl<W> Shared<W> {
 }
 
 impl<W: Wallet> Shared<W> {
-    /// Queue `call`, and give its answer. One that `pays` needs a method with a history.
+    /// Queue `call`, and give its answer.
     fn queue<T, F>(
         &self,
         call: F,
-        pays: bool,
         command: fn(Job<W>) -> Command<W>,
     ) -> impl Future<Output = Result<T, WalletError>> + Send
     where
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
-        let (job, answered) = job(call);
-        let admitted = if pays && !self.rail.declaration().history {
-            Err(WalletError::PaymentMethodWithoutLookup)
-        } else {
-            refuse_reentry()
-        };
-        let queued = admitted.and_then(|()| self.push(command(job)));
+        let (answer, answered) = oneshot::channel();
+        let job: Job<W> = Box::new(|wallet| {
+            Box::pin(async move {
+                let told = call(wallet).await;
+                let tell: Tell = Box::new(|| {
+                    // The caller may have gone.
+                    let _ = answer.send(told);
+                });
+                tell
+            })
+        });
+        let queued = refuse_reentry().and_then(|()| self.push(command(job)));
         async move {
             queued?;
             answered.await.map_err(|_| WalletError::Closed)?
@@ -405,40 +389,35 @@ impl<W: Wallet> Shared<W> {
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
-        let (job, answered) = job(|wallet| Box::pin(told_if_removed(wallet, call)));
-        let queued = self.push(Command::PeerTurn(job));
-        async move {
-            queued?;
-            answered.await.map_err(|_| WalletError::Closed)?
-        }
+        self.queue(
+            |wallet| Box::pin(told_if_removed(wallet, call)),
+            Command::PeerTurn,
+        )
     }
 
-    /// One turn of `call` ([`Wallet::payee_turn`]), and the payment it handed off, if the wallet
-    /// went on before the method answered. Only its last turn can hand one off.
-    fn payee_turn<T, F>(&self, look_up: PayeeLookUp, call: F, pays: bool) -> Turn<T>
+    /// One turn of `call` ([`Wallet::payee_turn`]).
+    fn payee_turn<T, F>(
+        &self,
+        look_up: PayeeLookUp,
+        call: F,
+    ) -> impl Future<Output = Result<PayeeTurn<T>, WalletError>> + Send
     where
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
-        let rail = Arc::clone(&self.rail);
-        let turn = self.queue(
+        self.queue(
             |wallet| {
-                Box::pin(async move {
-                    let turn = if_approved(wallet, |wallet| {
-                        Box::pin(async move {
-                            Ok(match wallet.payee_turn(look_up, call).await {
-                                PayeeTurn::Ask(ask) => PayeeTurn::Ask(ask),
-                                PayeeTurn::Done(told) => PayeeTurn::Done(told?),
-                            })
+                Box::pin(if_approved(wallet, |wallet| {
+                    Box::pin(async move {
+                        Ok(match wallet.payee_turn(look_up, call).await {
+                            PayeeTurn::Ask(ask) => PayeeTurn::Ask(ask),
+                            PayeeTurn::Done(told) => PayeeTurn::Done(told?),
                         })
-                    });
-                    Ok((turn.await?, rail.left_paying()))
-                })
+                    })
+                }))
             },
-            pays,
             Command::Call,
-        );
-        Box::pin(turn)
+        )
     }
 
     /// The turns of `call`, each queued as a call of its own, the first before this returns.
@@ -446,8 +425,7 @@ impl<W: Wallet> Shared<W> {
     fn payee_turns<T, F>(
         self: &Arc<Self>,
         call: F,
-        pays: bool,
-    ) -> impl Future<Output = Result<(T, Option<StillPaying>), WalletError>> + Send
+    ) -> impl Future<Output = Result<T, WalletError>> + Send
     where
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>>
@@ -456,24 +434,18 @@ impl<W: Wallet> Shared<W> {
             + 'static,
     {
         let shared = Arc::clone(self);
-        let mut turn = shared.payee_turn(PayeeLookUp::default(), call.clone(), pays);
+        let mut turn = shared.payee_turn(PayeeLookUp::default(), call.clone());
         async move {
             loop {
                 match turn.await? {
-                    (PayeeTurn::Ask(ask), _) => {
-                        let look_up = shared.ask_payee(ask).await?;
-                        turn = shared.payee_turn(look_up, call.clone(), pays);
+                    PayeeTurn::Ask(ask) => {
+                        let look_up = shared.tasks.unless_closed(ask.ask()).await?;
+                        turn = shared.payee_turn(look_up, call.clone());
                     }
-                    (PayeeTurn::Done(told), left) => return Ok((told, left)),
+                    PayeeTurn::Done(told) => return Ok(told),
                 }
             }
         }
-    }
-
-    /// Ask the payee's servers for what a call needs before its next turn, until the wallet closes.
-    async fn ask_payee(&self, ask: PayeeAsk) -> Result<PayeeLookUp, WalletError> {
-        let asked = before(&mut self.tasks.until_closed(), ask.ask()).await;
-        asked.ok_or(WalletError::Closed)
     }
 
     /// What became of a payment the wallet `left` when it went on, in place of what its call told
@@ -483,11 +455,7 @@ impl<W: Wallet> Shared<W> {
         let attempt = left.attempt;
         let paid = left.ended().await?;
         // It waits behind the settle that records the answer.
-        let read = self.queue(
-            move |wallet| wallet.payment_outcome(attempt),
-            false,
-            Command::Call,
-        );
+        let read = self.queue(move |wallet| wallet.payment_outcome(attempt), Command::Call);
         let recorded = read.await.ok().flatten();
         // The wallet may have closed, or not have recorded the answer yet. Neither takes back that
         // the method paid.
@@ -498,7 +466,7 @@ impl<W: Wallet> Shared<W> {
     }
 
     /// As [`Driver::call`], for a read of the feed, which has to end soon once one of the calls it
-    /// is given waits.
+    /// is given waits. It answers a removal found behind an error itself, as the SDK's receive does.
     pub(crate) fn read_feed<T, F>(
         &self,
         call: F,
@@ -511,8 +479,12 @@ impl<W: Wallet> Shared<W> {
     {
         let waiting = self.waiting.clone();
         self.queue(
-            |wallet| Box::pin(if_approved(wallet, |wallet| call(wallet, waiting))),
-            false,
+            |wallet| {
+                Box::pin(async move {
+                    wallet.refuse_removed()?;
+                    call(wallet, waiting).await
+                })
+            },
             Command::ReadFeed,
         )
     }
@@ -555,9 +527,6 @@ where
     told
 }
 
-/// A turn of a call that may need something of a payee, and the payment it left.
-type Turn<T> = BoxFuture<'static, Result<(PayeeTurn<T>, Option<StillPaying>), WalletError>>;
-
 /// The wait before a settle is tried again.
 struct Retry {
     over: BoxFuture<'static, ()>,
@@ -580,7 +549,6 @@ impl<W: Wallet> Driver<W> {
             state: Mutex::new(State {
                 queue: VecDeque::new(),
                 turns: VecDeque::new(),
-                before_read: None,
                 worker: None,
                 closing: None,
                 closed: Some(Vec::new()),
@@ -628,11 +596,8 @@ impl<W: Wallet> Driver<W> {
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
-        self.shared.queue(
-            |wallet| Box::pin(if_approved(wallet, call)),
-            false,
-            Command::Call,
-        )
+        self.shared
+            .queue(|wallet| Box::pin(if_approved(wallet, call)), Command::Call)
     }
 
     /// As [`Self::call`], for a call that only reads what the wallet holds: it runs in a removed
@@ -665,7 +630,6 @@ impl<W: Wallet> Driver<W> {
     {
         self.shared.queue(
             |wallet| Box::pin(told_if_removed(wallet, call)),
-            false,
             Command::Call,
         )
     }
@@ -689,8 +653,7 @@ impl<W: Wallet> Driver<W> {
             + Send
             + 'static,
     {
-        let told = self.shared.payee_turns(call, false);
-        async move { Ok(told.await?.0) }
+        self.shared.payee_turns(call)
     }
 
     /// As [`Self::with_payee`], for a call that makes a payment: it is refused for a method with no
@@ -722,9 +685,19 @@ impl<W: Wallet> Driver<W> {
             + 'static,
     {
         let shared = Arc::clone(&self.shared);
-        let told = shared.payee_turns(call, true);
+        let rail = Arc::clone(&shared.rail);
+        let told = if rail.declaration().history {
+            Ok(shared.payee_turns(|wallet| {
+                Box::pin(async move {
+                    let told = call(wallet).await?;
+                    Ok((told, rail.left_paying()))
+                })
+            }))
+        } else {
+            Err(WalletError::PaymentMethodWithoutLookup)
+        };
         async move {
-            let (mut told, left) = match told.await {
+            let (mut told, left) = match told?.await {
                 Err(error) if error.is_app_removed() => return Ok(PaymentResult::refused(error)),
                 told => told?,
             };
@@ -799,13 +772,13 @@ impl Driver<Paykit> {
             })
         });
         async move {
-            // It is dropped once they were tried, or as the wallet closes.
-            let _ = flushed.await?.await;
-            tasks.finish().await;
-            if tasks.closed() {
-                return Err(WalletError::Closed);
-            }
-            Ok(())
+            let tried = flushed.await?;
+            let sent = async {
+                // It is dropped once they were tried.
+                let _ = tried.await;
+                tasks.finish().await;
+            };
+            tasks.unless_closed(sent).await
         }
     }
 
@@ -861,15 +834,9 @@ async fn next<W: Wallet>(
 ) -> Option<Command<W>> {
     let mut next = pin!(peers.0.next(retry));
     while wallet.kept_to_send() {
-        let mut sending = wallet.send_kept();
-        let came = poll_fn(|cx| match next.as_mut().poll(cx) {
-            Poll::Ready(command) => Poll::Ready(Some(command)),
-            Poll::Pending => sending.as_mut().poll(cx).map(|()| None),
-        });
-        if let Some(command) = came.await {
+        if let Some(command) = before(&mut wallet.send_kept(), next.as_mut()).await {
             return command;
         }
-        drop(sending);
         wallet.start_peer_work(peers).await;
     }
     next.await
