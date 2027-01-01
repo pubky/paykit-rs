@@ -7,6 +7,13 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+### The wallet
+
+- Removing many contacts in one call takes fewer requests when some of them aren't on the Dispatch's
+  list any more.
+- When an account is started again after a provider loss and its last save fails,
+  `LocalSigner.cutOff` no longer names apps that are still connected.
+
 ## [0.2.0-rc22] - 2026-12-31
 
 Twenty-second published build of Paykit v0.2, for integration work. It is not the launch build.
@@ -22,8 +29,8 @@ Twenty-second published build of Paykit v0.2, for integration work. It is not th
 
 - Dispatch is pinned to `0b427f61c1c81651c02dfdda1dc509b5417b13e5` on its `main` branch, and
   `pubky-swap` moves with it. The stores keep their versions, and the service needs no update.
-- When the file of an open store is deleted, the calls on it fail. They could go on with a new,
-  empty file.
+- When a Rust host deletes the file of an open Dispatch SQLite store, the calls on it fail. They
+  could go on with a new, empty file.
 - In Rust, the Dispatch signer's `identity_doc`, `high_water`, `apps`, `certificates`, `review`
   and `review_link` answer with a store error while it isn't known whether the last change was
   saved.
