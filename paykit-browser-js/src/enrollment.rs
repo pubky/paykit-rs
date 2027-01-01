@@ -181,7 +181,7 @@ impl PendingRequest {
             &approval,
             &request,
             identity,
-            &keys.bundle_secret(),
+            &Zeroizing::new(keys.bundle_secret()),
             &|scope| protocol.has_keys(scope),
         )
         .map_err(refused)?;
