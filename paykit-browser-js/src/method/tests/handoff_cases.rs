@@ -93,12 +93,15 @@ async fn test_method_answers_every_handoff_case() {
         }
 
         let calls = w.host.method.paid_for().len();
-        let called = match case.again {
-            PayAgain::Called => 1,
-            PayAgain::NotCalled => 0,
+        let (called, expected) = match case.again {
+            PayAgain::Called => (1, None),
+            PayAgain::NotCalled(expected) => (0, Some(expected)),
             PayAgain::NotHandedOff => continue,
         };
-        w.hand_off(attempt, HandoffKind::Repeat).await;
+        let again = w.hand_off(attempt, HandoffKind::Repeat).await;
         assert_eq!(w.host.method.paid_for().len(), calls + called, "{case:?}");
+        if let Some(expected) = expected {
+            assert_eq!(again.await.unwrap(), answer(expected), "{case:?}");
+        }
     }
 }

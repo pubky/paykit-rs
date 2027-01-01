@@ -156,12 +156,15 @@ async fn test_host_calls_rail_answers_every_handoff_case() {
         }
 
         let calls = host.pays();
-        let called = match case.again {
-            PayAgain::Called => 1,
-            PayAgain::NotCalled => 0,
+        let (called, expected) = match case.again {
+            PayAgain::Called => (1, None),
+            PayAgain::NotCalled(expected) => (0, Some(expected)),
             PayAgain::NotHandedOff => continue,
         };
-        attempt.hand_off(HandoffKind::Repeat).await;
+        let again = attempt.hand_off(HandoffKind::Repeat).await;
         assert_eq!(host.pays(), calls + called, "{case:?}");
+        if let Some(expected) = expected {
+            assert_eq!(again.await.unwrap(), told(answer(expected)), "{case:?}");
+        }
     }
 }

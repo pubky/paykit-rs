@@ -96,7 +96,8 @@ pub enum HistoryAnswer {
 }
 
 /// Whether the method's `pay` is called when the app that made the handoff hands the attempt
-/// off once more, as a repeat, after the history was read.
+/// off once more, as a repeat, after the history was read, and what
+/// [`Rail::pay`](super::Rail::pay) answers where it isn't.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PayAgain {
     /// It is called. Whether to repeat is the SDK's decision: only once the history's retention
@@ -104,8 +105,11 @@ pub enum PayAgain {
     /// history's retention, a history that never listed the attempt makes the SDK fail it
     /// instead.
     Called,
-    /// It isn't called, even if the rail is asked to pay.
-    NotCalled,
+    /// It isn't called, even if the rail is asked to pay, and the rail gives this answer. The SDK
+    /// takes it as the method's answer to the attempt, of a repeat too: a
+    /// [`PayAnswer::Failed`] here would end an attempt whose first call may still pay or has
+    /// paid (Paykit spec 7.2, Failed means definitively not paid).
+    NotCalled(PayAnswer),
     /// The SDK never hands the attempt off again, so nothing is required of the rail.
     NotHandedOff,
 }
@@ -204,32 +208,36 @@ const ANYTHING: &[Listed] = &[
 const RULES: &[Rule] = &[
     // The running call is the handoff being made, so its own answer is "pending" and the
     // history isn't asked (`Rail::handoff_running`). An attempt is never carried out a second
-    // time beside it (Paykit spec 7.2, No second execution).
+    // time beside it (Paykit spec 7.2, No second execution), so a further handoff gets that
+    // same "pending": the outcome isn't known, which keeps the attempt open (Paykit spec 7.2,
+    // Failed means definitively not paid).
     Rule {
         calls: &[(EITHER, PayCall::InFlight)],
         listed: ANYTHING,
         own_answer: Some(PayAnswer::Pending),
         history: HistoryAnswer::NotAsked,
-        again: PayAgain::NotCalled,
+        again: PayAgain::NotCalled(PayAnswer::Pending),
     },
     // No answer came, so the history is asked. One that lacks the attempt is no word that the
     // payment was never made while the call may still submit it (`Rail::handoff_answer`; Paykit
-    // spec 7.2, Failed means definitively not paid).
+    // spec 7.2, Failed means definitively not paid). A further handoff is pending for as long as
+    // the call runs, as above.
     Rule {
         calls: &[(EITHER, PayCall::PastFlight)],
         listed: NOTHING,
         own_answer: None,
         history: HistoryAnswer::DoesNotCount,
-        again: PayAgain::NotCalled,
+        again: PayAgain::NotCalled(PayAnswer::Pending),
     },
     // Any record the history shows resolves the attempt (Paykit spec 7.2, No second execution),
-    // `Failed` too: no money moved, and none will (`RailOutcome::Failed`).
+    // `Failed` too: no money moved, and none will (`RailOutcome::Failed`). It is the history's
+    // to give (`Rail::payment_by`): a further handoff is pending while the call runs, as above.
     Rule {
         calls: &[(EITHER, PayCall::PastFlight)],
         listed: A_RECORD,
         own_answer: None,
         history: HistoryAnswer::Counts,
-        again: PayAgain::NotCalled,
+        again: PayAgain::NotCalled(PayAnswer::Pending),
     },
     // `Rail::pay` itself gave the SDK this answer, which the SDK journals: no late answer is
     // left to give. A paid attempt is never paid again (Paykit spec 7.1, No new attempt once
@@ -301,7 +309,7 @@ const RULES: &[Rule] = &[
     // A late `Paid` is the method's own answer, and ends the question (`Rail::handoff_answer`).
     // The attempt is paid whatever else shows, so a history without the payment is never
     // evidence against it, and the payment is never made again (Paykit spec 7.1, No new attempt
-    // once paid).
+    // once paid): a further handoff gets the kept `Paid`, with its proof.
     Rule {
         calls: &[
             (EITHER, PayCall::AnsweredLate(PayAnswer::Paid)),
@@ -310,7 +318,7 @@ const RULES: &[Rule] = &[
         listed: NOT_PAID,
         own_answer: Some(PayAnswer::Paid),
         history: HistoryAnswer::DoesNotCount,
-        again: PayAgain::NotCalled,
+        again: PayAgain::NotCalled(PayAnswer::Paid),
     },
     // As above, where the history doesn't speak against the payment.
     Rule {
@@ -321,7 +329,7 @@ const RULES: &[Rule] = &[
         listed: MAYBE_PAID,
         own_answer: Some(PayAnswer::Paid),
         history: HistoryAnswer::Counts,
-        again: PayAgain::NotCalled,
+        again: PayAgain::NotCalled(PayAnswer::Paid),
     },
     // A late `Failed` is the method's own answer, of a repeat too: it speaks of the attempt, not
     // of the one call. The history is still asked, as a payment completed or running since is
