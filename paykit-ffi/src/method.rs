@@ -546,6 +546,42 @@ impl HostRail {
         self.declaration.history
     }
 
+    /// Hand `payment`, which pays for `payer`, to the host's `pay`, unless the attempt's `pay` runs
+    /// already or has paid. `first` is the SDK's word ([`RailPayment::first_handoff`]).
+    pub(crate) async fn hand_off(
+        &self,
+        payment: MethodPayment,
+        payer: [u8; 32],
+        first: bool,
+    ) -> Result<RailOutcome, RailError> {
+        // Authoritative: nothing is submitted, so the SDK may record the attempt failed.
+        if !self.has_lookup() {
+            return Err(RailError::Refused(
+                "payment method can't look up a payment by its attempt ID".into(),
+            ));
+        }
+        let attempt = payment.attempt_id.clone();
+        let method = self.method.clone();
+        let pay = async move { method.pay(payment).await };
+        let app = crate::wallet::current_app();
+        let waited = self
+            .flights
+            .handoff(attempt, app, payer, pay, self.pay_limit, first)
+            .await;
+        crate::wallet::method_answered();
+        match waited {
+            Waited::Answered(answer) => return answer?.into_rail(),
+            // The same attempt's call is in flight at the host: pending, not a second payment.
+            Waited::AlreadyRunning => return Ok(RailOutcome::Pending),
+            Waited::Called(paying) => crate::wallet::left_paying(paying),
+            Waited::StillRunning => {}
+        }
+        // The SDK keeps the attempt open: nothing yet, possibly sent (Paykit spec 7.2).
+        Err(RailError::Unavailable(
+            "payment method still paying; its answer is recorded when it comes".into(),
+        ))
+    }
+
     /// What the host declared for the endpoint `id`, if its method pays it.
     fn endpoint(&self, id: &PaymentEndpointIdentifier) -> Option<&SupportedEndpoint> {
         self.endpoints.iter().find(|known| known.id == *id)
@@ -652,46 +688,18 @@ impl Rail for HostRail {
 
     fn pay(&self, p: RailPayment) -> BoxFuture<'_, Result<RailOutcome, RailError>> {
         Box::pin(async move {
-            let attempt = p.idempotency_key.to_text();
             let payment = MethodPayment {
                 payer: p.payer.into(),
                 payee: p.payee.into(),
                 endpoint: p.endpoint_id.as_str().into(),
                 payload: p.payload.as_str().into(),
                 amount: (&p.amount).into(),
-                attempt_id: attempt.clone(),
+                attempt_id: p.idempotency_key.to_text(),
                 payment_reference: p.payment_reference,
                 user_started: p.user_started,
                 allowance_record_key: p.allowance_record_key.map(Into::into),
             };
-            // Authoritative: nothing is submitted, so the SDK may record the attempt failed.
-            if !self.has_lookup() {
-                return Err(RailError::Refused(
-                    "payment method can't look up a payment by its attempt ID".into(),
-                ));
-            }
-            let method = self.method.clone();
-            let pay = async move { method.pay(payment).await };
-            let app = crate::wallet::current_app();
-            // A call that pays makes a new attempt or funds one that waits; only a resume
-            // repeats a handoff.
-            let first = crate::wallet::in_payment();
-            let waited = self
-                .flights
-                .handoff(attempt, app, p.payer, pay, self.pay_limit, first)
-                .await;
-            crate::wallet::method_answered();
-            match waited {
-                Waited::Answered(answer) => return answer?.into_rail(),
-                // The same attempt's call is in flight at the host: pending, not a second payment.
-                Waited::AlreadyRunning => return Ok(RailOutcome::Pending),
-                Waited::Called(paying) => crate::wallet::left_paying(paying),
-                Waited::StillRunning => {}
-            }
-            // The SDK keeps the attempt open: nothing yet, possibly sent (Paykit spec 7.2).
-            Err(RailError::Unavailable(
-                "payment method still paying; its answer is recorded when it comes".into(),
-            ))
+            self.hand_off(payment, p.payer, p.first_handoff).await
         })
     }
 

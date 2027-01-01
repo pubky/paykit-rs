@@ -11,6 +11,8 @@ use std::future::Future;
 use std::sync::atomic::Ordering;
 use tokio::task::JoinHandle;
 
+mod handoff_cases;
+
 const WALLET: AppId = [1; 16];
 const OTHER_WALLET: AppId = [2; 16];
 
@@ -20,19 +22,19 @@ struct World {
 }
 
 impl World {
-    /// A wallet that makes its payments, rather than resuming them.
     fn new() -> Self {
         let host = TestHost::default();
         let rail = host.rail();
         rail.opened(WALLET);
-        rail.set_pays(true);
         Self { host, rail }
     }
 
-    /// Start a handoff of `attempt`.
+    /// Start a handoff of `attempt`: its first one, unless it was handed off before.
     async fn pay(&self, attempt: AttemptId) -> JoinHandle<Result<RailOutcome, RailError>> {
         let (rail, method) = (Arc::clone(&self.rail), Arc::clone(&self.host.method));
-        self.started(async move { rail.hand_off(attempt, || method.start(attempt)).await })
+        let first = !method.paid_for().contains(&attempt);
+        let pay = move || method.start(attempt);
+        self.started(async move { rail.hand_off(attempt, first, pay).await })
             .await
     }
 
@@ -196,15 +198,6 @@ async fn test_method_late_answer_that_says_nothing_is_not_kept() {
 }
 
 #[tokio::test]
-async fn test_method_late_refusal_of_a_repeated_handoff_is_not_kept() {
-    let w = World::new();
-    w.rail.set_pays(false);
-    let attempt = w.left_paying().await;
-    w.host.answer(Err(refused())).await;
-    assert_eq!(w.rail.handoff_answer(attempt, WALLET), None);
-}
-
-#[tokio::test]
 async fn test_method_late_payment_answers_the_next_handoff() {
     let w = World::new();
     let attempt = w.left_paying().await;
@@ -292,7 +285,7 @@ async fn test_method_pays_only_for_an_open_wallet_and_with_a_history() {
     .unwrap();
     rail.opened(WALLET);
     let answer = rail
-        .hand_off(attempt, || w.host.method.start(attempt))
+        .hand_off(attempt, true, || w.host.method.start(attempt))
         .await;
     assert!(matches!(answer, Err(RailError::Refused(_))), "{answer:?}");
     assert!(w.host.method.paid_for().is_empty());

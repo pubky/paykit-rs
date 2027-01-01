@@ -133,9 +133,8 @@ impl EndpointSupport {
 /// The open wallet a [`HostRail`] pays for.
 struct Payer {
     app: AppId,
-    /// Whether a call that pays runs. Any other call only repeats a handoff.
-    pays: bool,
-    /// The `pay` that call left running, as another call waited for the wallet.
+    /// The `pay` that the wallet's call left running, as another call waited for the wallet. Only
+    /// the first of an attempt: a repeat is a resume's, which no call waits for.
     left: Option<StillPaying>,
 }
 
@@ -205,11 +204,7 @@ impl HostRail {
     pub(crate) fn opened(&self, app: AppId) {
         self.called.set(false);
         self.closed.set(false);
-        *self.payer() = Some(Payer {
-            app,
-            pays: false,
-            left: None,
-        });
+        *self.payer() = Some(Payer { app, left: None });
     }
 
     /// Say whether another call waits for the wallet, which ends the wait for a `pay`.
@@ -217,14 +212,7 @@ impl HostRail {
         self.called.set(called);
     }
 
-    /// Say whether the wallet's call from now on is one that pays.
-    pub(crate) fn set_pays(&self, pays: bool) {
-        if let Some(payer) = &mut *self.payer() {
-            payer.pays = pays;
-        }
-    }
-
-    /// Take the `pay` that the wallet's call, one that pays, left running.
+    /// Take the `pay` that the wallet's call left running, the first of its attempt.
     pub(crate) fn left_paying(&self) -> Option<StillPaying> {
         self.payer().as_mut()?.left.take()
     }
@@ -242,10 +230,11 @@ impl HostRail {
     }
 
     /// Hand `attempt` to the method with `pay`, unless the attempt's `pay` runs already or has
-    /// paid.
+    /// paid. `first` is the SDK's word ([`RailPayment::first_handoff`]).
     pub(crate) async fn hand_off(
         &self,
         attempt: AttemptId,
+        first: bool,
         pay: impl FnOnce() -> BoxFuture<'static, Result<RailOutcome, RailError>>,
     ) -> Result<RailOutcome, RailError> {
         // Without a history, a payment the wallet stopped waiting for is never settled.
@@ -260,7 +249,7 @@ impl HostRail {
             Handoff {
                 attempt,
                 app: payer.app,
-                first: payer.pays,
+                first,
             }
         });
         let Some(handoff) = handoff else {
@@ -272,13 +261,13 @@ impl HostRail {
         match waited.await {
             Waited::Answered(answer) => return answer,
             Waited::AlreadyRunning => return Ok(RailOutcome::Pending),
-            Waited::Called(paying) => {
-                // A payment that is only resumed has no call that waits for it.
-                if let Some(payer) = self.payer().as_mut().filter(|payer| payer.pays) {
+            Waited::Called(paying) if first => {
+                if let Some(payer) = &mut *self.payer() {
                     payer.left = Some(paying);
                 }
             }
-            Waited::StillRunning => {}
+            // A payment that is only resumed has no call that waits for it.
+            Waited::Called(_) | Waited::StillRunning => {}
         }
         Err(unavailable(
             "the payment method still pays; its answer is recorded when it comes",
@@ -341,8 +330,8 @@ impl Rail for HostRail {
     }
 
     fn pay(&self, payment: RailPayment) -> BoxFuture<'_, Result<RailOutcome, RailError>> {
-        let attempt = payment.idempotency_key;
-        Box::pin(self.hand_off(attempt, move || self.method.pay(payment)))
+        let (attempt, first) = (payment.idempotency_key, payment.first_handoff);
+        Box::pin(self.hand_off(attempt, first, move || self.method.pay(payment)))
     }
 
     /// The method's history alone. It isn't asked while the attempt's `pay` is in flight. After

@@ -907,6 +907,18 @@ pub(crate) fn current_app() -> Option<AppId> {
     CURRENT.try_with(|current| current.app).ok()
 }
 
+/// Run `call` as a command of the wallet `app`, which nothing else waits for.
+#[cfg(test)]
+pub(crate) async fn as_command_of<T>(app: AppId, call: impl Future<Output = T>) -> T {
+    let closing = watch::Sender::new(false);
+    let current = Current {
+        app,
+        calls: Calls::default(),
+        closing: closing.subscribe(),
+    };
+    CURRENT.scope(current, call).await
+}
+
 /// Inside a wallet command: send the new request `request`, whose first try gives way also when
 /// the host asks for it ([`NativeWallet::stop_waiting_for_first_try`]). That counts as a call that
 /// waits until this request ends, so the next one has its own try again.
@@ -1007,11 +1019,6 @@ pub(crate) async fn called() {
         () = current.calls.any() => {}
         _ = current.closing.wait_for(|closing| *closing) => {}
     }
-}
-
-/// Whether this runs in a call that waits on for the payment it makes ([`left_paying`]).
-pub(crate) fn in_payment() -> bool {
-    LEFT_PAYING.try_with(|_| ()).is_ok()
 }
 
 /// Inside a wallet command: the wallet goes on while the method still pays. A payment nobody

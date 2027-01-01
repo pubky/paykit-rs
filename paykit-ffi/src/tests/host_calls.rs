@@ -20,6 +20,8 @@ use std::{
 };
 use tokio::{sync::Semaphore, time::Instant};
 
+mod handoff_cases;
+
 /// A host whose asynchronous calls never answer.
 struct Stalled;
 
@@ -731,9 +733,12 @@ fn test_reentrant_call_from_a_host_callback_is_refused() {
     assert!(answer.is_ok());
 }
 
-/// A host whose lookup answers what the test set, counting each call.
+/// A host whose lookup answers what the test set, counting each call, and whose `pay` answers when
+/// the test says ([`Scripted::answer`]).
 #[derive(Default)]
 struct Scripted {
+    /// Every `pay` called, and how to answer it while it runs.
+    pays: std::sync::Mutex<Vec<Option<tokio::sync::oneshot::Sender<crate::flights::Answer>>>>,
     lookup: std::sync::Mutex<Option<MethodOutcome>>,
     lookups: std::sync::atomic::AtomicUsize,
     /// The lookup fails, as a host whose history can't be read now.
@@ -742,6 +747,21 @@ struct Scripted {
     history: std::sync::Mutex<Option<Vec<(AttemptId, MethodOutcome)>>>,
     /// Holds each lookup, which reads its answer first.
     gate: Option<Gate>,
+}
+
+impl Scripted {
+    /// How often `pay` was called.
+    fn pays(&self) -> usize {
+        self.pays.lock().unwrap().len()
+    }
+
+    /// Have the latest `pay` answer, which still runs.
+    fn answer(&self, answer: crate::flights::Answer) {
+        let mut pays = self.pays.lock().unwrap();
+        let running = pays.last_mut().expect("no `pay` was called").take();
+        let running = running.expect("the `pay` has answered");
+        assert!(running.send(answer).is_ok(), "the `pay` was cancelled");
+    }
 }
 
 #[async_trait::async_trait]
@@ -765,7 +785,9 @@ impl PaymentMethod for Scripted {
         Ok(MethodTransfer::new(Some(amount)).unwrap())
     }
     async fn pay(&self, _: MethodPayment) -> Result<MethodOutcome, MethodError> {
-        std::future::pending().await
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        self.pays.lock().unwrap().push(Some(answer));
+        answered.await.expect("the test ended")
     }
     async fn payment(&self, _: String) -> Result<Option<MethodOutcome>, MethodError> {
         self.lookups

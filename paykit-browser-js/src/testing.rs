@@ -103,7 +103,13 @@ impl TestMethod {
         self.inside();
         let (answer, answered) = oneshot::channel();
         self.pays.lock().unwrap().push((attempt, Some(answer)));
-        Box::pin(async move { answered.await.expect("the test ended") })
+        Box::pin(async move {
+            match answered.await {
+                Ok(answer) => answer,
+                // The test is done with this method.
+                Err(_) => std::future::pending().await,
+            }
+        })
     }
 
     fn inside(&self) {
@@ -180,15 +186,20 @@ pub(crate) struct TestHost {
     pub(crate) method: Arc<TestMethod>,
     pub(crate) runtime: TestRuntime,
     pub(crate) flights: Flights,
+    /// How long the method's history keeps a payment, `None` for good.
+    pub(crate) history_retention_ms: Option<u64>,
 }
 
 impl TestHost {
     /// A rail for the next wallet of this worker.
     pub(crate) fn rail(&self) -> Arc<HostRail> {
-        let declaration = RailDeclaration::new(86_400_000, 7_200_000)
+        let mut declaration = RailDeclaration::new(86_400_000, 7_200_000)
             .with_idempotent(true)
             .with_history(true)
             .with_history_survives_restore(true);
+        if let Some(ms) = self.history_retention_ms {
+            declaration = declaration.with_history_retention_ms(ms);
+        }
         let endpoints = vec![
             EndpointSupport::new(BOLT11, Some(11), false).unwrap(),
             EndpointSupport::new(ONCHAIN, None, true).unwrap(),
