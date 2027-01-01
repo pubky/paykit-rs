@@ -27,6 +27,9 @@ const DISPATCH_HARNESS: &str = "pubky-dispatch-harness";
 /// other member depends on it.
 const BROWSER_RIG: &str = "paykit-browser-harness";
 
+/// The binding crate for JavaScript in a browser.
+const PAGE_BINDING: &str = "paykit-browser-js";
+
 /// The target the browser rig builds for.
 const BROWSER_TARGET: &str = r#"cfg(all(target_arch = "wasm32", target_os = "unknown"))"#;
 
@@ -125,6 +128,56 @@ fn test_workspace_dependencies_point_one_way() {
             package.name
         );
     }
+}
+
+/// What a page's binding crate must not build with: the signer, which holds identity keys, and
+/// the bindings of the other languages, which its tests alone use.
+fn page_binding_problems(package: &Package) -> Vec<String> {
+    let mut problems = Vec::new();
+    for dependency in &package.dependencies {
+        if dependency.kind.as_deref() == Some("dev") {
+            continue;
+        }
+        let name = dependency.name.as_str();
+        if ["paykit-ffi", "pubky-dispatch-signer"].contains(&name) {
+            problems.push(format!("it depends on {name}"));
+        }
+        if name == "paykit-lib" && dependency.features.iter().any(|f| f == "signer") {
+            problems.push("it turns on paykit-lib/signer".to_owned());
+        }
+    }
+    problems
+}
+
+#[test]
+fn test_workspace_page_binding_builds_without_signer_or_other_bindings() {
+    let packages = packages();
+    let package = packages.iter().find(|p| p.name == PAGE_BINDING);
+    let package = package.expect("the page's binding crate is a member");
+    assert_eq!(page_binding_problems(package), Vec::<String>::new());
+
+    let dependency = |name: &str, kind: Option<&str>, features: &[&str]| {
+        serde_json::json!({ "name": name, "rename": null, "kind": kind, "target": null,
+            "optional": false, "features": features })
+    };
+    let found = self::package(
+        PAGE_BINDING,
+        serde_json::json!([
+            dependency("paykit-lib", None, &["signer"]),
+            dependency("pubky-dispatch-signer", None, &[]),
+            dependency("paykit-ffi", None, &[]),
+            dependency("paykit-ffi", Some("dev"), &[]),
+        ]),
+        serde_json::json!({}),
+    );
+    assert_eq!(
+        page_binding_problems(&found),
+        [
+            "it turns on paykit-lib/signer",
+            "it depends on pubky-dispatch-signer",
+            "it depends on paykit-ffi",
+        ]
+    );
 }
 
 #[test]

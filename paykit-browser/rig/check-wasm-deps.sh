@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Fail when the wasm32 build of paykit-browser would depend on a native networking or TLS crate.
+# Fail when the wasm32 build of paykit-browser or paykit-browser-js would depend on a native
+# networking or TLS crate.
 # A browser build reaches the network only through the browser, so none of them belongs in it.
 # They arrive through default features, such as the `http` feature of pubky-dispatch-client (its
 # HTTPS transport on reqwest, hyper, tokio and rustls with ring), so this check catches a
@@ -24,23 +25,28 @@
 set -euo pipefail
 
 banned=(mio socket2 ring aws-lc-sys reqwest hyper rustls tokio)
+checked=(paykit-browser paykit-browser-js)
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-tree=(cargo tree --quiet --locked --manifest-path "$root/Cargo.toml"
-  --target wasm32-unknown-unknown -p paykit-browser -e normal)
-
-# One "name vX.Y.Z ..." line per package; keep "name@X.Y.Z" so `cargo tree -i` can tell
-# versions apart.
-packages=$("${tree[@]}" --prefix none | awk '{ sub(/^v/, "", $2); print $1 "@" $2 }' | sort -u)
 
 found=0
-for crate in "${banned[@]}"; do
-  while read -r package; do
-    found=1
-    echo "error: the wasm32 dependency graph of paykit-browser contains $package, pulled in by:" >&2
-    "${tree[@]}" -i "$package" >&2
-  done < <(grep "^$crate@" <<<"$packages" || true)
+# Each crate by itself, so an error names the one whose graph it is about.
+for member in "${checked[@]}"; do
+  tree=(cargo tree --quiet --locked --manifest-path "$root/Cargo.toml"
+    --target wasm32-unknown-unknown -p "$member" -e normal)
+
+  # One "name vX.Y.Z ..." line per package; keep "name@X.Y.Z" so `cargo tree -i` can tell
+  # versions apart.
+  packages=$("${tree[@]}" --prefix none | awk '{ sub(/^v/, "", $2); print $1 "@" $2 }' | sort -u)
+
+  for crate in "${banned[@]}"; do
+    while read -r package; do
+      found=1
+      echo "error: the wasm32 dependency graph of $member contains $package, pulled in by:" >&2
+      "${tree[@]}" -i "$package" >&2
+    done < <(grep "^$crate@" <<<"$packages" || true)
+  done
 done
 
 [[ $found -eq 0 ]] || exit 1
-echo "ok: the wasm32 dependency graph of paykit-browser has none of: ${banned[*]}"
+echo "ok: the wasm32 dependency graphs of ${checked[*]} have none of: ${banned[*]}"

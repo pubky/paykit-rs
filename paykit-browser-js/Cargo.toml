@@ -1,0 +1,38 @@
+[package]
+name = "paykit-browser-js"
+description = "Binding crate of the Paykit SDK for JavaScript in a browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+# The `cdylib` is the WebAssembly module a page's worker loads. The `rlib` is for this crate's
+# own tests.
+[lib]
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[dependencies]
+# Selects the browser random number backends of a wasm32 build. Never with its `test-support`.
+paykit-browser = { path = "../paykit-browser" }
+# Never with its `signer` feature: the identity's signer is outside the page.
+paykit-lib.workspace = true
+paykit-sdk = { path = "../paykit-sdk" }
+pubky-dispatch-client.workspace = true
+# The app request, the approval and the text encodings of IDs, which the client takes and gives.
+pubky-dispatch-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+# The tests under `tests/` run natively only. They compare this crate's errors with those of the
+# Swift and Kotlin bindings (`paykit-ffi`), which do not build for wasm32, and join a wallet at
+# the Dispatch client's scripted Dispatch with the SDK's fake payment method.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+paykit-ffi = { path = "../paykit-ffi" }
+paykit-sdk = { path = "../paykit-sdk", features = ["test-support"] }
+pubky-dispatch-client = { workspace = true, features = ["test-support"] }
+tokio = { version = "1", features = ["macros", "rt"] }

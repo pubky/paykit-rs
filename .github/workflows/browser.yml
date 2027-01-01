@@ -35,15 +35,15 @@ jobs:
       # too, by a second command with the same settings.
       - run: |
           test -f "$CLIPPY_CONF_DIR/clippy.toml"
-          cargo clippy --locked --target wasm32-unknown-unknown -p paykit-browser --all-targets -- -D warnings
+          cargo clippy --locked --target wasm32-unknown-unknown -p paykit-browser -p paykit-browser-js --all-targets -- -D warnings
           cargo clippy --locked --target wasm32-unknown-unknown -p paykit-browser-harness --all-targets -- -D warnings
         env:
           CLIPPY_CONF_DIR: ${{ github.workspace }}/paykit-browser/rig/wasm-clippy
-      # The library alone: `--all-targets` above also turns on the test-only features of the
-      # dev-dependencies, which the library must build without.
-      - run: cargo check --locked --target wasm32-unknown-unknown -p paykit-browser --lib
+      # The libraries alone: `--all-targets` above also turns on the test-only features of the
+      # dev-dependencies, which the libraries must build without.
+      - run: cargo check --locked --target wasm32-unknown-unknown -p paykit-browser -p paykit-browser-js --lib
       # The host pieces exist only on wasm32, so the native docs job never builds their docs.
-      - run: cargo doc --locked --no-deps --target wasm32-unknown-unknown -p paykit-browser
+      - run: cargo doc --locked --no-deps --target wasm32-unknown-unknown -p paykit-browser -p paykit-browser-js
         env:
           RUSTDOCFLAGS: -D warnings
       - name: No native-only networking or TLS crates in the wasm32 graph

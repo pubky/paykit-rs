@@ -2165,6 +2165,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "paykit-browser-js"
+version = "0.2.0-rc22"
+dependencies = [
+ "paykit-browser",
+ "paykit-ffi",
+ "paykit-lib",
+ "paykit-sdk",
+ "pubky-dispatch-client",
+ "pubky-dispatch-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "paykit-ffi"
 version = "0.2.0-rc22"
 dependencies = [
