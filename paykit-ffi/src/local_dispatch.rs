@@ -98,7 +98,8 @@ impl WalletHost {
     /// `dispatch_origin` is the origin that Dispatch is configured with and that identities name:
     /// `https://localhost` or `https://localhost:<port>`, spelled the same. Requests are signed
     /// for it and sent to `http://127.0.0.1:<listener_port>`. Another origin is `InvalidInput`,
-    /// and so is port 0.
+    /// and so is port 0. Prefer the origin without a port: sign-in links take no port other than
+    /// 443, and have to leave out an origin with another one.
     ///
     /// Requests to any other Dispatch are refused before anything is sent: a contact has to be
     /// on the same local Dispatch. So are requests to a push relay. The relays of sign-in links

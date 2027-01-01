@@ -343,11 +343,13 @@ Configure the Dispatch with a `localhost` origin, and have it listen on the loop
 
 ```toml
 [server]
-origin = "https://localhost:<port>"
+origin = "https://localhost"
 listen = "127.0.0.1:<port>"
 ```
 
-The two ports can be the same. The origin is the name identities give the Dispatch and requests are signed for, so spell it the same everywhere, also as the `dispatchOrigin` of `approveOwnEnrollment`. Leave `allow_insecure_origin` off: the origin stays `https://`.
+The origin has no port, whatever port the Dispatch listens on. It is the name identities give the Dispatch and requests are signed for, so spell it the same everywhere, also as the `dispatchOrigin` of `approveOwnEnrollment` and `dispatchAuthUrl`. Leave `allow_insecure_origin` off: the origin stays `https://`.
+
+An origin with a port, such as `https://localhost:8080`, works for everything but sign-in links, which take no port other than 443. With such an origin, leave it out of the link: give `dispatchAuthUrl` no `dispatchOrigin` (`null` in Kotlin, `nil` in Swift).
 
 Use the commands above with the feature added, for the generator and for every target:
 
@@ -360,7 +362,7 @@ Then create the host with the new constructor. It takes the arguments of `Wallet
 let host = try WalletHost.newLocalDevelopment(
     store: store, homeserver: homeserver, method: method,
     declaration: declaration, endpoints: endpoints,
-    dispatchOrigin: "https://localhost:8080", listenerPort: 8080)
+    dispatchOrigin: "https://localhost", listenerPort: 8080)
 ```
 
 In Kotlin:
@@ -368,7 +370,7 @@ In Kotlin:
 ```kotlin
 val host = WalletHost.newLocalDevelopment(
     store, homeserver, method, declaration, endpoints,
-    dispatchOrigin = "https://localhost:8080", listenerPort = 8080u,
+    dispatchOrigin = "https://localhost", listenerPort = 8080u,
 )
 ```
 

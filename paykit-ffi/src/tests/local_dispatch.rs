@@ -2,6 +2,7 @@
 //! what is refused before anything is sent.
 
 use super::{
+    approval::{sign_in, RELAY},
     ended_payments::{btc, decided},
     lookups::{payee::offers_publicly, shop, soon},
     method::Account,
@@ -13,10 +14,11 @@ use super::{
     TestResult,
 };
 use crate::{
-    local_dispatch::LocalDispatch, relay::Relays, PaymentOptions, PaymentOutcome, WalletError,
-    WalletHost, WalletScopes,
+    dispatch_auth_url, local_dispatch::LocalDispatch, read_app_request, relay::Relays,
+    DispatchApprovalError, PaymentOptions, PaymentOutcome, WalletError, WalletHost, WalletScopes,
 };
 use pubky_dispatch_client::{
+    approval::ApprovalLink,
     clock::SystemClock,
     testing::TestHomeserver,
     transport::{
@@ -135,6 +137,28 @@ fn test_local_dispatch_accepts_only_a_localhost_origin_and_a_port() -> TestResul
     invalid(
         LocalDispatch::new(ORIGIN.into(), 0),
         "dispatch listener port",
+    );
+    Ok(())
+}
+
+/// A sign-in link carries the local Dispatch's origin without a port, and refuses one with a
+/// port other than 443 (Dispatch wire 7.1).
+#[tokio::test]
+async fn test_local_dispatch_sign_in_link_takes_the_origin_without_a_port() -> TestResult {
+    let (grant, signed) = sign_in(RELAY).await?;
+    let attach =
+        |origin: &str| dispatch_auth_url(grant.clone(), signed.clone(), Some(origin.into()));
+
+    let link = attach("https://localhost")?;
+    assert_eq!(
+        ApprovalLink::parse(&link)?.origin(),
+        Some("https://localhost")
+    );
+    assert_eq!(read_app_request(link)?.client_id, "wallet.example");
+
+    assert_eq!(
+        attach("https://localhost:8080"),
+        Err(DispatchApprovalError::InvalidOrigin)
     );
     Ok(())
 }
