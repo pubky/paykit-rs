@@ -12,8 +12,8 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::app::HomeserverReader;
 use pubky_dispatch_client::clock::{Clock, TestClock};
-use pubky_dispatch_client::testing::START_MS;
-use pubky_dispatch_client::transport::{BoxFuture, TransportError};
+use pubky_dispatch_client::testing::{Router, TestSigner, START_MS};
+use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 use serde_json::{Map, Value};
 
 use crate::driver::Driver;
@@ -285,6 +285,59 @@ impl HomeserverReader for SlowHomeserver {
                 }
             }
             self.inner.get(identity, path, limit_ms).await
+        })
+    }
+}
+
+/// A Dispatch that answers nothing while it is held.
+pub(crate) struct SlowDispatch {
+    inner: Arc<dyn Transport>,
+    pub(crate) held: AtomicBool,
+    /// Whether a request panics, as one of the host's code may.
+    pub(crate) panics: AtomicBool,
+    pub(crate) asked: AtomicUsize,
+    pub(crate) under_way: AtomicUsize,
+}
+
+impl SlowDispatch {
+    /// One before that of `signer`, not held yet.
+    pub(crate) fn before(signer: &TestSigner, router: &Router) -> Arc<Self> {
+        let slow = Arc::new(Self {
+            inner: signer.dispatch().transport(),
+            held: AtomicBool::new(false),
+            panics: AtomicBool::new(false),
+            asked: AtomicUsize::new(0),
+            under_way: AtomicUsize::new(0),
+        });
+        router.add(signer.origin(), Arc::clone(&slow) as Arc<_>);
+        slow
+    }
+}
+
+/// Notes the end of a request, also of one that is dropped.
+struct UnderWay<'a>(&'a AtomicUsize);
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Transport for SlowDispatch {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        Box::pin(async move {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            self.under_way.fetch_add(1, Ordering::SeqCst);
+            let _under_way = UnderWay(&self.under_way);
+            assert!(!self.panics.load(Ordering::SeqCst), "the host panics");
+            while self.held.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+            self.inner.send(request).await
         })
     }
 }

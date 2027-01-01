@@ -55,7 +55,7 @@ pub(crate) fn paykit_spec() -> ProtocolSpec {
 /// The payer, and the payee's request for 0.001 btc.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // Only native tests use all of it.
 pub(crate) struct World {
-    payer: TestSigner,
+    pub(crate) payer: TestSigner,
     pub(crate) payee: TestSigner,
     pub(crate) router: Arc<Router>,
     /// The wallet's store.

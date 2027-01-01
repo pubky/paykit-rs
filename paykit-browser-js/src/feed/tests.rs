@@ -6,7 +6,7 @@ use crate::test_world::{
     self, acknowledge, give_up_a_message, invite, kinds, received, reject, send_request,
     unacknowledged, World, REJECTION, REQUEST,
 };
-use crate::testing::{TestHost, TestRuntime};
+use crate::testing::{SlowDispatch, TestHost, TestRuntime};
 use futures_channel::oneshot;
 use paykit_sdk::rail::FakeRail;
 use paykit_sdk::{AppEnv, MessageDelivery, PaykitConfig, RequestStatus};
@@ -473,6 +473,25 @@ async fn test_feed_close_ends_a_held_wait_and_a_pause() {
         let late = p.follow().await.end().await;
         assert!(matches!(late, Err(WalletError::Closed)), "{late:?}");
     }
+}
+
+#[tokio::test]
+async fn test_feed_close_while_a_read_is_under_way_hands_it_over_first() {
+    let p = Payer::new(true).await;
+    let slow = SlowDispatch::before(&p.world.payer, &p.world.router);
+    slow.held.store(true, Ordering::SeqCst);
+    let follower = p.follow().await;
+    assert_eq!(slow.under_way.load(Ordering::SeqCst), 1);
+    let closed = tokio::spawn(p.driver.close());
+    p.host.runtime.settled().await;
+    assert!(!closed.is_finished() && !follower.ended.is_finished());
+    assert!(follower.reads.lock().unwrap().is_empty());
+    slow.held.store(false, Ordering::SeqCst);
+    p.host.runtime.settled().await;
+    assert_eq!(follower.failed(), [false]);
+    let end = follower.end().await;
+    assert!(matches!(end, Err(WalletError::Closed)), "{end:?}");
+    closed.await.unwrap().unwrap();
 }
 
 #[tokio::test]

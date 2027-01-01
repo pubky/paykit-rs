@@ -4,54 +4,15 @@
 use super::*;
 use crate::driver::Driver;
 use crate::test_world::{
-    self, ask_to_pay, kinds, received, send_request, World, REJECTION, REQUEST,
+    self, ask_to_pay, invite, kinds, received, send_request, World, REJECTION, REQUEST,
 };
-use crate::testing::{SlowHomeserver, TestHost, TestRuntime};
+use crate::testing::{SlowDispatch, SlowHomeserver, TestHost, TestRuntime};
 use paykit_sdk::{AppEnv, PayOptions, Refusal, RequestRef, RequestStatus};
 use pubky_dispatch_client::app::DOC_CACHE_MS;
 use pubky_dispatch_client::testing::Fault;
-use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 use pubky_dispatch_core::records::IDENTITY_PATH;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use tokio::task::JoinHandle;
-
-/// A payee's Dispatch that answers nothing while it is held.
-struct Slow {
-    inner: Arc<dyn Transport>,
-    held: AtomicBool,
-    /// Whether a request panics, as one of the host's code may.
-    panics: AtomicBool,
-    asked: AtomicUsize,
-    under_way: AtomicUsize,
-}
-
-/// Notes the end of a request, also of one that is dropped.
-struct UnderWay<'a>(&'a AtomicUsize);
-
-impl Drop for UnderWay<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-impl Transport for Slow {
-    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
-        self.inner.sleep(ms)
-    }
-
-    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
-        Box::pin(async move {
-            self.asked.fetch_add(1, Ordering::SeqCst);
-            self.under_way.fetch_add(1, Ordering::SeqCst);
-            let _under_way = UnderWay(&self.under_way);
-            assert!(!self.panics.load(Ordering::SeqCst), "the host panics");
-            while self.held.load(Ordering::SeqCst) {
-                tokio::task::yield_now().await;
-            }
-            self.inner.send(request).await
-        })
-    }
-}
 
 /// A wallet with the requests of two payees.
 struct Payer {
@@ -59,7 +20,7 @@ struct Payer {
     runtime: TestRuntime,
     world: World,
     /// The Dispatch of the first payee.
-    slow: Arc<Slow>,
+    slow: Arc<SlowDispatch>,
     other_shop: Paykit,
     other_request: RequestRef,
     id: [u8; 32],
@@ -75,15 +36,7 @@ impl Payer {
         let (world, mut wallet) = World::new(Arc::clone(&rail) as Arc<_>, timer.clone()).await;
         let mut other_shop = world.another_shop("other", timer).await;
         let other_request = ask_to_pay(&mut other_shop, &mut wallet).await;
-        let slow = Arc::new(Slow {
-            inner: world.payee.dispatch().transport(),
-            held: AtomicBool::new(false),
-            panics: AtomicBool::new(false),
-            asked: AtomicUsize::new(0),
-            under_way: AtomicUsize::new(0),
-        });
-        let origin = world.payee.origin();
-        world.router.add(origin, Arc::clone(&slow) as Arc<_>);
+        let slow = SlowDispatch::before(&world.payee, &world.router);
         wallet.send_apart(true);
         Self {
             host,
@@ -559,28 +512,35 @@ async fn test_peer_work_ends_with_the_wallet() {
 
 #[tokio::test]
 async fn test_peer_work_waits_for_an_unsent_message_end_in_a_removed_app() {
-    let p = Payer::new().await;
-    p.hold(true);
-    let msg_id = p.rejected().await;
-    let (flush, delivery) = p.waits(&msg_id).await;
-    p.world.remove(p.app);
-    // A read that finds the removal leaves nothing to send.
-    let read = p.driver.receive().await;
-    assert!(read.unwrap_err().is_app_removed());
-    p.runtime.settled().await;
-    assert!(delivery.is_finished(), "it waits for the send");
-    let told = delivery.await.unwrap().unwrap();
-    assert!(
-        matches!(told, Some(MessageDelivery::Queued { .. })),
-        "{told:?}"
-    );
-    // The request under way still ends first.
-    assert!(!flush.is_finished());
-    p.hold(false);
-    p.runtime.settled().await;
-    assert!(flush.is_finished(), "the flush goes on");
-    flush.await.unwrap().unwrap();
-    assert_eq!(p.asked(), 1);
+    for reads in [true, false] {
+        let p = Payer::new().await;
+        p.hold(true);
+        let msg_id = p.rejected().await;
+        let (flush, delivery) = p.waits(&msg_id).await;
+        p.world.remove(p.app);
+        let found = if reads {
+            p.driver.receive().await.map(drop)
+        } else {
+            invite(&p.driver).await
+        };
+        assert!(found.unwrap_err().is_app_removed());
+        p.runtime.settled().await;
+        // A read that finds the removal leaves nothing to send. Another call leaves the message.
+        assert_eq!(delivery.is_finished(), reads);
+        // The request under way still ends first.
+        assert!(!flush.is_finished());
+        p.hold(false);
+        p.runtime.settled().await;
+        assert!(delivery.is_finished(), "the delivery goes on: {reads}");
+        let told = delivery.await.unwrap().unwrap();
+        assert!(
+            matches!(told, Some(MessageDelivery::Queued { .. })),
+            "{told:?}"
+        );
+        assert!(flush.is_finished(), "the flush goes on: {reads}");
+        flush.await.unwrap().unwrap();
+        assert_eq!(p.asked(), 1, "reads: {reads}");
+    }
 }
 
 /// The tasks alone, and the time their budget goes by.
