@@ -14,18 +14,18 @@ totals
   requests: 19
   requests by callee: own-dispatch 15, peer-dispatch 0, own-homeserver 4, peer-homeserver 0
   requests still open at the end: 0
-  virtual time: 1520 ms
-  rounds: 19
+  virtual time: 1040 ms
+  rounds: 13
   wire bytes: up 11470, down 16754
   store calls: get 161, scan 97, commit 31, commit_if 0, acquire 0
-  store bytes: read 4703, scanned 0, written 57120
+  store bytes: read 4703, scanned 0, written 56202
   timers armed: none
   rail calls: none
 
 marks
   start: 0 ms, rounds 0, requests 0
-  user_sees_result: 1520 ms, rounds 19, requests 19
-  background_done: 1520 ms, rounds 19, requests 19
+  user_sees_result: 1040 ms, rounds 13, requests 19
+  background_done: 1040 ms, rounds 13, requests 19
 
 store bytes scanned by key family
   chain/: 0
@@ -99,14 +99,14 @@ calls in order
   round 8, 560 ms | shop -> own-dispatch GET /v1/{seller}/allow [get_allow] -> 200, up 0, down 53
   round 9, 640 ms | shop -> own-dispatch GET /v1/{seller}/apps/{seller/shop}/keys [get_keys] -> 404, up 0, down 90
   round 10, 720 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 10, 720 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 10, 720 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 10, 720 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
   round 11, 800 ms | shop -> own-dispatch GET /v1/{seller}/directory [directory] -> 200, up 0, down 3547
   round 12, 880 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
-  round 13, 960 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
-  round 14, 1040 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
-  round 15, 1120 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
-  round 16, 1200 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
-  round 17, 1280 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
-  round 18, 1360 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
-  round 19, 1440 ms | shop -> own-dispatch GET /v1/{seller}/feed?after&limit [feed] -> 200, up 0, down 7630
-  1520 ms | mark user_sees_result
-  1520 ms | mark background_done
+  round 12, 880 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 12, 880 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 12, 880 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 13, 960 ms | shop -> own-dispatch GET /v1/{seller}/feed?after&limit [feed] -> 200, up 0, down 7630
+  1040 ms | mark user_sees_result
+  1040 ms | mark background_done

@@ -2461,10 +2461,9 @@ async fn test_periods_credit_not_given_while_the_records_cant_be_listed_then_giv
     .unwrap();
     w.bob
         .dispatch()
-        .fail_next(pubky_dispatch_client::testing::Fault::Error {
+        .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
             path: "/records".into(),
-            code: pubky_dispatch_core::http::ErrorCode::Unavailable,
-            current: serde_json::Value::Null,
+            after: 0,
         });
     assert!(shop.confirm_payment(&record).await.is_err());
     assert!(shop.confirm_payment(&record).await.unwrap().is_some());
