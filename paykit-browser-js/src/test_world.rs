@@ -16,6 +16,8 @@ use pubky_dispatch_client::store::{MemoryStore, StateStore};
 use pubky_dispatch_client::testing::{
     AppSpec, ProtocolSpec, Router, Seeds, TestHomeserver, TestIdentity, TestSigner, START_MS,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use pubky_dispatch_core::records::RemovedApp;
 
 const DAY_MS: u64 = 86_400_000;
 
@@ -102,6 +104,29 @@ impl World {
     pub(crate) fn env(&self) -> AppEnv {
         let router = Arc::clone(&self.router) as Arc<_>;
         self.payer.env_with(Arc::clone(&self.store), router)
+    }
+
+    /// The Dispatch takes the payer's `app` no more, and nothing says that it was removed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn revoke(&self, app: [u8; 16]) {
+        self.payer.dispatch().revoke(app).unwrap();
+    }
+
+    /// The payer's signer removes `app`: revoked at the Dispatch, then published (Dispatch spec
+    /// 12.2).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn remove(&self, app: [u8; 16]) {
+        self.revoke(app);
+        let removed = RemovedApp {
+            app_id: app,
+            distrust_from: START_MS,
+        };
+        let published = self.payer.next_doc(|body| {
+            body.apps.retain(|listed| listed.app_id != app);
+            body.removed.push(removed);
+            body.data_epoch += 1;
+        });
+        published.unwrap();
     }
 }
 

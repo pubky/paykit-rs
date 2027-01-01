@@ -500,7 +500,7 @@ async fn test_host_method_pays_a_request_of_the_sdk() {
         panic!("{outcome:?}");
     };
     let request = world.request;
-    let status = driver.call(move |wallet| {
+    let status = driver.read(move |wallet| {
         Box::pin(async move { Ok((wallet.identity(), wallet.request(&request).await?.status)) })
     });
     let (payer, status) = status.await.unwrap();

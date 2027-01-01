@@ -1,14 +1,15 @@
 //! The driver with a stand-in wallet: the order of its calls, its closing, and when a late
-//! answer is let go. `payments` has the SDK's own wallet.
+//! answer is let go. `payments` and `removed_app` have the SDK's own wallet.
 
 use super::*;
 use crate::runtime::PAY_LIMIT_MS;
 use crate::testing::{self, paid, TestHost, TestMethod, TestRuntime};
-use paykit_sdk::RailError;
+use paykit_sdk::{PaykitError, RailError, Refusal};
 use std::collections::HashMap;
 use tokio::task::JoinHandle;
 
 mod payments;
+mod removed_app;
 
 const APP: AppId = [1; 16];
 const ATTEMPT: [u8; 16] = [7; 16];
@@ -30,6 +31,9 @@ struct Books {
     resumes: usize,
     log: Vec<&'static str>,
     records_no_more: bool,
+    /// Whether the signer removed the app, and whether the wallet knows.
+    removed: bool,
+    removal_known: bool,
 }
 
 struct TestWallet(Arc<Mutex<Books>>);
@@ -47,6 +51,20 @@ impl Wallet for TestWallet {
 
     fn records_no_more(&self) -> bool {
         self.0.lock().unwrap().records_no_more
+    }
+
+    fn refuse_removed(&self) -> Result<(), WalletError> {
+        if self.0.lock().unwrap().removal_known {
+            return Err(PaykitError::from(Refusal::AppRemoved).into());
+        }
+        Ok(())
+    }
+
+    fn confirm_removed(&mut self) -> BoxFuture<'_, ()> {
+        let mut books = self.0.lock().unwrap();
+        books.log.push("confirm");
+        books.removal_known = books.removed;
+        Box::pin(async {})
     }
 
     fn resume_payments(&mut self) -> BoxFuture<'_, Result<(), WalletError>> {

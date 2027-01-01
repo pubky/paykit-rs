@@ -4,6 +4,9 @@
 //! the order they were made. A read of the feed ends early when another call waits, and so does
 //! the wait for the payment method's `pay`. When that answers after the wallet stopped waiting for
 //! it, the answer is recorded through the same queue, in its turn (Paykit spec 7.2).
+//!
+//! Once the identity's signer removed the app, a call that needs its approval answers
+//! `app_removed`, and the wallet can still be read ([`Driver::read`], [`Driver::tidy`]).
 
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
@@ -35,6 +38,17 @@ pub trait Wallet: Send + 'static {
     /// Whether the wallet records no answer any more: its app was removed, or another copy of it
     /// took over.
     fn records_no_more(&self) -> bool;
+
+    /// Refuse an app that is known to be removed ([`Paykit::refuse_removed`]).
+    ///
+    /// # Errors
+    ///
+    /// The refusal, with the code `app_removed`.
+    fn refuse_removed(&self) -> Result<(), WalletError>;
+
+    /// Find out whether the signer removed the app, after the Dispatch or its client no longer
+    /// took it ([`Paykit::confirm_removed`]). [`Self::refuse_removed`] tells from then on.
+    fn confirm_removed(&mut self) -> BoxFuture<'_, ()>;
 
     /// Bring every open payment up to date with the payment method.
     fn resume_payments(&mut self) -> BoxFuture<'_, Result<(), WalletError>>;
@@ -69,6 +83,17 @@ impl Wallet for Paykit {
 
     fn records_no_more(&self) -> bool {
         self.app_removed() || self.paused().is_some()
+    }
+
+    fn refuse_removed(&self) -> Result<(), WalletError> {
+        Ok(Paykit::refuse_removed(self)?)
+    }
+
+    fn confirm_removed(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            // A mark that couldn't be kept stays owed: each refused call tries again.
+            let _ = Paykit::confirm_removed(self).await;
+        })
     }
 
     fn resume_payments(&mut self) -> BoxFuture<'_, Result<(), WalletError>> {
@@ -225,6 +250,32 @@ impl<W: Wallet> Shared<W> {
     }
 }
 
+/// Run `call`, which needs the signer's approval of the app: in an app known to be removed it
+/// doesn't run, and answers the removal.
+async fn if_approved<W, T, F>(wallet: &mut W, call: F) -> Result<T, WalletError>
+where
+    W: Wallet,
+    F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>>,
+{
+    wallet.refuse_removed()?;
+    told_if_removed(wallet, call).await
+}
+
+/// Run `call`, and answer the removal in place of an error by which the Dispatch or its client no
+/// longer takes the app, if the signer removed it.
+async fn told_if_removed<W, T, F>(wallet: &mut W, call: F) -> Result<T, WalletError>
+where
+    W: Wallet,
+    F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>>,
+{
+    let told = call(wallet).await;
+    if told.as_ref().is_err_and(WalletError::refuses_app) {
+        wallet.confirm_removed().await;
+        wallet.refuse_removed()?;
+    }
+    told
+}
+
 /// The wait before a settle is tried again.
 struct Retry {
     over: BoxFuture<'static, ()>,
@@ -275,12 +326,17 @@ impl<W: Wallet> Driver<W> {
     }
 
     /// Run `call` on the wallet in its turn, and give its answer. The call is queued before this
-    /// returns, and runs to its end also when the caller drops the future. For a call that
-    /// makes a payment use [`Self::pay`].
+    /// returns, and runs to its end also when the caller drops the future.
+    ///
+    /// This is for a call that needs the signer's approval of the app, as every call does that
+    /// signs, sends or writes shared state. In a removed app it doesn't run. A call that makes a
+    /// payment is a [`Self::pay`], and one that a removed app still makes is a [`Self::read`] or a
+    /// [`Self::tidy`].
     ///
     /// # Errors
     ///
-    /// The call's own; [`WalletError::Reentrant`] from inside a host callback; and
+    /// The call's own; `app_removed` once the signer removed the app, also for the call that
+    /// finds it out; [`WalletError::Reentrant`] from inside a host callback; and
     /// [`WalletError::Closed`] when the wallet closed before the call's turn.
     pub fn call<T, F>(&self, call: F) -> impl Future<Output = Result<T, WalletError>> + Send
     where
@@ -288,7 +344,47 @@ impl<W: Wallet> Driver<W> {
         F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
     {
         let waiting = self.shared.waiting.add();
-        self.shared.queue(call, false, Some(waiting))
+        self.shared.queue(
+            |wallet| Box::pin(if_approved(wallet, call)),
+            false,
+            Some(waiting),
+        )
+    }
+
+    /// As [`Self::call`], for a call that only reads what the wallet holds: it runs in a removed
+    /// app too. It gets the wallet by a shared reference, so a call that changes the wallet doesn't
+    /// compile here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::call`], but a removal only in place of an error by which the Dispatch or its
+    /// client no longer takes the app.
+    pub fn read<T, F>(&self, call: F) -> impl Future<Output = Result<T, WalletError>> + Send
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a W) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+    {
+        self.tidy(|wallet| call(wallet))
+    }
+
+    /// As [`Self::read`], for a call that changes only what this device holds, and nothing at the
+    /// Dispatch: listing the events that wait for an acknowledgement, and acknowledging them. A
+    /// removed app still stores and acknowledges its events.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read`].
+    pub fn tidy<T, F>(&self, call: F) -> impl Future<Output = Result<T, WalletError>> + Send
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>> + Send + 'static,
+    {
+        let waiting = self.shared.waiting.add();
+        self.shared.queue(
+            |wallet| Box::pin(told_if_removed(wallet, call)),
+            false,
+            Some(waiting),
+        )
     }
 
     /// As [`Self::call`], for a call that makes a payment: it is refused for a method with no
@@ -326,7 +422,7 @@ impl<W: Wallet> Driver<W> {
                 Box::pin(async move {
                     // One that an earlier command left isn't this call's to tell.
                     drop(rail.left_paying());
-                    let told = call(wallet).await;
+                    let told = if_approved(wallet, call).await;
                     Ok((told, rail.left_paying()))
                 })
             },
@@ -364,8 +460,11 @@ impl<W: Wallet> Driver<W> {
             + 'static,
     {
         let waiting = self.shared.waiting.clone();
-        self.shared
-            .queue(|wallet| call(wallet, waiting), false, None)
+        self.shared.queue(
+            |wallet| Box::pin(if_approved(wallet, |wallet| call(wallet, waiting))),
+            false,
+            None,
+        )
     }
 
     /// Close the wallet: every call that waits answers [`WalletError::Closed`], and the call under

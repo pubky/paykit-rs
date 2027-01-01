@@ -9,15 +9,15 @@ use paykit_sdk::{PayOptions, PayOutcome, PaykitConfig, RequestStatus};
 use std::sync::atomic::Ordering;
 
 /// A wallet with a request to pay, and its payment method.
-struct Payer {
-    host: TestHost,
-    world: Requested,
-    app: AppId,
-    driver: Driver,
+pub(super) struct Payer {
+    pub(super) host: TestHost,
+    pub(super) world: Requested,
+    pub(super) app: AppId,
+    pub(super) driver: Driver,
 }
 
 impl Payer {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         Self::at(TestHost::default()).await
     }
 
@@ -48,7 +48,7 @@ impl Payer {
     }
 
     /// Start to pay the request.
-    async fn pay(&self) -> JoinHandle<Result<PayOutcome, WalletError>> {
+    pub(super) async fn pay(&self) -> JoinHandle<Result<PayOutcome, WalletError>> {
         let request = self.world.request;
         let call = self.driver.pay(
             move |wallet| {
@@ -81,16 +81,16 @@ impl Payer {
         call.await.unwrap();
     }
 
-    async fn status(&self) -> RequestStatus {
+    pub(super) async fn status(&self) -> RequestStatus {
         let request = self.world.request;
         let call = self
             .driver
-            .call(move |wallet| Box::pin(async move { Ok(wallet.request(&request).await?) }));
+            .read(move |wallet| Box::pin(async move { Ok(wallet.request(&request).await?) }));
         call.await.unwrap().status
     }
 
     async fn journaled(&self, attempt: AttemptId) -> Option<Entry> {
-        let call = self.driver.call(move |wallet| wallet.journaled(attempt));
+        let call = self.driver.read(move |wallet| wallet.journaled(attempt));
         call.await.unwrap()
     }
 }
