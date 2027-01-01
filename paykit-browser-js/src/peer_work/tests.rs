@@ -6,7 +6,7 @@ use crate::driver::Driver;
 use crate::test_world::{
     self, ask_to_pay, kinds, received, send_request, World, REJECTION, REQUEST,
 };
-use crate::testing::{TestHost, TestRuntime};
+use crate::testing::{SlowHomeserver, TestHost, TestRuntime};
 use paykit_sdk::{PayOptions, Refusal, RequestRef, RequestStatus};
 use pubky_dispatch_client::app::DOC_CACHE_MS;
 use pubky_dispatch_client::testing::Fault;
@@ -55,6 +55,7 @@ impl Transport for Slow {
 
 /// A wallet with the requests of two payees.
 struct Payer {
+    host: TestHost,
     runtime: TestRuntime,
     world: World,
     /// The Dispatch of the first payee.
@@ -62,13 +63,14 @@ struct Payer {
     other_shop: Paykit,
     other_request: RequestRef,
     id: [u8; 32],
+    app: [u8; 16],
     driver: Driver,
 }
 
 impl Payer {
     async fn new() -> Self {
         let host = TestHost::default();
-        let (rail, runtime) = (host.rail(), host.runtime);
+        let (rail, runtime) = (host.rail(), host.runtime.clone());
         let timer = Arc::new(runtime.clone());
         let (world, mut wallet) = World::new(Arc::clone(&rail) as Arc<_>, timer.clone()).await;
         let mut other_shop = world.another_shop("other", timer).await;
@@ -84,12 +86,14 @@ impl Payer {
         world.router.add(origin, Arc::clone(&slow) as Arc<_>);
         wallet.send_apart(true);
         Self {
+            host,
             runtime,
             world,
             slow,
             other_shop,
             other_request,
             id: wallet.identity(),
+            app: wallet.app_id(),
             driver: Driver::start(wallet, rail),
         }
     }
@@ -105,6 +109,19 @@ impl Payer {
     /// Reject `request`, which leaves a message to its payee. Returns the message's ID.
     async fn reject(&self, request: RequestRef) -> Result<String, WalletError> {
         test_world::reject(&self.driver, request).await
+    }
+
+    /// Have the first payee send a message, by which the wallet's copy of their `identity.json`
+    /// is too old to judge.
+    async fn send_to_look_up(&mut self) {
+        self.world.payee.clock().advance_ms(DOC_CACHE_MS);
+        send_request(&mut self.world.shop, self.id).await;
+    }
+
+    /// Receive that message, which then waits for its sender to be looked up.
+    async fn receive_waiting(&self) {
+        let first = self.driver.receive().await.unwrap().report;
+        assert_eq!((kinds(first.events).len(), first.senders_awaited), (0, 1));
     }
 
     /// Reject the first payee's request, and let the tasks run as far as they get.
@@ -240,20 +257,82 @@ async fn test_peer_work_slow_contact_holds_up_no_call_and_no_other_message() {
 async fn test_peer_work_sender_of_a_waiting_message_is_looked_up() {
     for down in [false, true] {
         let mut p = Payer::new().await;
-        // The wallet's copy of the sender's `identity.json` is too old to judge by.
-        p.world.payee.clock().advance_ms(DOC_CACHE_MS);
-        send_request(&mut p.world.shop, p.id).await;
+        p.send_to_look_up().await;
         let (payee, homeserver) = (p.world.request.payee, p.world.payee.homeserver());
         let reads = homeserver.identity_reads(&payee);
         homeserver.set_down(down);
-        let first = p.driver.receive().await.unwrap().report;
-        assert_eq!((kinds(first.events).len(), first.senders_awaited), (0, 1));
+        p.receive_waiting().await;
         p.runtime.settled().await;
         assert_eq!(homeserver.identity_reads(&payee), reads + 1);
         let next = p.driver.receive().await.unwrap().report;
         let expected: &[&str] = if down { &[] } else { &[REQUEST] };
         assert_eq!(kinds(next.events), expected, "down: {down}");
     }
+}
+
+#[tokio::test]
+async fn test_peer_work_sender_is_looked_up_with_no_call_in_a_wallet_opened_again() {
+    let mut p = Payer::new().await;
+    p.send_to_look_up().await;
+    let (payee, homeserver) = (p.world.request.payee, p.world.payee.homeserver());
+    homeserver.set_down(true);
+    p.receive_waiting().await;
+    p.runtime.settled().await;
+    p.driver.close().await.unwrap();
+    homeserver.set_down(false);
+    let reads = homeserver.identity_reads(&payee);
+    p.driver = p.host.load(p.world.env(), p.app).await;
+    p.runtime.settled().await;
+    assert_eq!(homeserver.identity_reads(&payee), reads + 1);
+    let next = p.driver.receive().await.unwrap().report;
+    assert_eq!(
+        (kinds(next.events), next.senders_awaited),
+        (vec![REQUEST.to_owned()], 0)
+    );
+}
+
+#[tokio::test]
+async fn test_peer_work_flush_waits_for_the_look_up_of_a_sender() {
+    let mut p = Payer::new().await;
+    let (slow, env) = SlowHomeserver::before(p.world.env(), p.world.request.payee);
+    p.driver.close().await.unwrap();
+    p.driver = p.host.load(env, p.app).await;
+    let apart = p.driver.call(|wallet| {
+        wallet.send_apart(true);
+        Box::pin(async { Ok(()) })
+    });
+    apart.await.unwrap();
+    p.send_to_look_up().await;
+    p.receive_waiting().await;
+    p.runtime.settled().await;
+    assert_eq!(slow.asked(), 1);
+    let flush = tokio::spawn(p.driver.flush());
+    p.runtime.settled().await;
+    assert!(!flush.is_finished());
+    slow.answer();
+    flush.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_peer_work_flush_waits_for_no_ask_to_a_newly_added_contact() {
+    let p = Payer::new().await;
+    let payee = p.world.request.payee;
+    p.hold(true);
+    let added = p.driver.call(move |wallet| {
+        Box::pin(async move {
+            // Only a contact that wasn't admitted before is asked.
+            wallet.app_mut().remove_reply(&payee).await?;
+            Ok(wallet.keep_peer(&payee).await?)
+        })
+    });
+    added.await.unwrap();
+    p.runtime.settled().await;
+    assert_eq!(p.slow.under_way.load(Ordering::SeqCst), 1);
+    let flush = tokio::spawn(p.driver.flush());
+    p.runtime.settled().await;
+    assert!(flush.is_finished(), "it waits for the ask");
+    flush.await.unwrap().unwrap();
+    assert_eq!(p.slow.under_way.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

@@ -305,6 +305,37 @@ async fn test_feed_stop_ends_a_held_wait_and_a_pause() {
 }
 
 #[tokio::test]
+async fn test_feed_stop_while_a_read_waits_for_the_wallet_hands_it_over_first() {
+    let mut p = Payer::new(true).await;
+    send_request(&mut p.world.shop, p.id).await;
+    let (release, released) = oneshot::channel();
+    let held = p.driver.call(|_| {
+        Box::pin(async {
+            let _ = released.await;
+            Ok(())
+        })
+    });
+    let Follower {
+        reads, stop, ended, ..
+    } = p.follow().await;
+    stop.send(()).unwrap();
+    p.host.runtime.settled().await;
+    assert!(!ended.is_finished());
+    assert!(reads.lock().unwrap().is_empty());
+    release.send(()).unwrap();
+    held.await.unwrap();
+    p.host.runtime.settled().await;
+    assert!(ended.is_finished(), "the loop goes on");
+    assert_eq!(ended.await.unwrap().unwrap(), FeedEnd::Stopped);
+    let read = std::mem::take(&mut *reads.lock().unwrap()).into_iter();
+    let read: Vec<_> = read
+        .map(|read| kinds(read.unwrap().report.events))
+        .collect();
+    assert_eq!(read, [[REQUEST]]);
+    assert_eq!(p.waits(), 0);
+}
+
+#[tokio::test]
 async fn test_feed_stop_before_the_start_reads_nothing() {
     let p = Payer::new(true).await;
     let never = p

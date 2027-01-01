@@ -7,16 +7,16 @@ use std::sync::Arc;
 
 use paykit_lib::scopes::{keyed_scopes, PAYKIT_SCOPE_NAMES};
 use paykit_sdk::rail::FakeRail;
-#[cfg(not(target_arch = "wasm32"))]
-use paykit_sdk::RequestStatus;
 use paykit_sdk::{
     AppEnv, AppScopes, Asset, Decimal, PayOptions, Paykit, PaykitConfig, PaymentAmount,
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Rail, RequestDestination,
     RequestDraft, RequestRef, Timer,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use paykit_sdk::{PayResult, PaymentMode, RequestStatus, UnrequestedPayment};
 use pubky_dispatch_client::app::AppEvent;
 #[cfg(not(target_arch = "wasm32"))]
-use pubky_dispatch_client::app::EventId;
+use pubky_dispatch_client::app::{EventId, UserConfirmed};
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{Fault, FaultStore, MemoryStore};
 #[cfg(not(target_arch = "wasm32"))]
@@ -30,6 +30,8 @@ use pubky_dispatch_core::records::RemovedApp;
 use crate::driver::Driver;
 use crate::error::WalletError;
 use crate::payment::PaymentResult;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::testing::TestRuntime;
 
 const DAY_MS: u64 = 86_400_000;
 
@@ -74,7 +76,7 @@ impl World {
         let payer = signer("payer", &clock, &homeserver, &router);
         let store = Arc::new(FaultStore::new(Arc::new(MemoryStore::new()), Fault::None));
         let env = payer.env_with(Arc::clone(&store) as Arc<_>, Arc::clone(&router) as Arc<_>);
-        let pay = AppScopes::new().pay();
+        let pay = AppScopes::new().pay().manage_contacts();
         let mut wallet = join(&payer, env, pay, rail, Arc::clone(&timer)).await;
 
         let payee = signer("payee", &clock, &homeserver, &router);
@@ -200,16 +202,20 @@ pub(crate) async fn send_request(shop: &mut Paykit, payer: [u8; 32]) -> RequestR
         PaymentEndpointPayload::new(PAYLOAD).unwrap(),
     );
     let draft = RequestDraft::new(
-        PaymentAmount {
-            value: Decimal::new("0.001").unwrap(),
-            asset: Asset::new("btc").unwrap(),
-        },
+        amount(),
         PaymentReference::new("order-1").unwrap(),
         RequestDestination::Endpoints(BTreeMap::from([endpoint])),
     )
     .with_proposal_expires_at_ms(START_MS + DAY_MS);
     let sent = Box::pin(shop.send_request(payer, draft)).await;
     sent.unwrap().request.unwrap()
+}
+
+fn amount() -> PaymentAmount {
+    PaymentAmount {
+        value: Decimal::new("0.001").unwrap(),
+        asset: Asset::new("btc").unwrap(),
+    }
 }
 
 /// The kinds of the messages `app` receives now, in their order.
@@ -237,6 +243,19 @@ pub(crate) fn pay(
             Ok(paid.into())
         })
     })
+}
+
+/// The answer of a payment to a payee's public endpoints while the record of its one app can't be
+/// read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn pay_unreadable_payee() -> PayResult {
+    let timer = Arc::new(TestRuntime::default());
+    let (world, mut wallet) = World::new(Arc::new(FakeRail::new()), timer).await;
+    world.payee.homeserver().set_down(true);
+    let public = PaymentMode::Public(UserConfirmed::new());
+    let payment = UnrequestedPayment::new(world.request.payee, amount())
+        .with_options(PayOptions::default().with_mode(public));
+    Box::pin(wallet.pay_without_request(payment)).await
 }
 
 /// Reject `request`, which leaves a message to its payee. Returns the message's ID.

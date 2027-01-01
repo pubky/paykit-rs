@@ -48,3 +48,6 @@ pub(crate) fn is_paid(outcome: &PayOutcome) -> bool {
             | PayOutcome::RecordDivergent { .. }
     )
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;

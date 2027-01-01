@@ -3,10 +3,13 @@
 
 use super::*;
 use crate::flights::IN_FLIGHT_MS;
-use crate::test_world::{self, World as Requested};
+use crate::test_world::{self, received, World as Requested};
 use crate::testing::refused;
 use paykit_sdk::{AppEnv, PayOptions, RequestStatus};
 use std::sync::atomic::Ordering;
+
+const ACCEPTANCE: &str = "paykit.payment_request_acceptance";
+const PROOF: &str = "paykit.payment_proof";
 
 /// A wallet with a request to pay, and its payment method.
 pub(super) struct Payer {
@@ -18,13 +21,15 @@ pub(super) struct Payer {
 
 impl Payer {
     pub(super) async fn new() -> Self {
-        Self::at(TestHost::default()).await
+        Self::at(TestHost::default(), false).await
     }
 
-    async fn at(host: TestHost) -> Self {
+    /// Its calls send their messages themselves, or leave them to the tasks (`apart`).
+    async fn at(host: TestHost, apart: bool) -> Self {
         let rail = host.rail();
         let timer = Arc::new(host.runtime.clone());
-        let (world, wallet) = Requested::new(Arc::clone(&rail) as Arc<_>, timer).await;
+        let (world, mut wallet) = Requested::new(Arc::clone(&rail) as Arc<_>, timer).await;
+        wallet.send_apart(apart);
         Self {
             host,
             world,
@@ -178,6 +183,16 @@ async fn test_driver_payment_still_running_is_made_once_and_recorded_late() {
 }
 
 #[tokio::test]
+async fn test_driver_payment_answered_late_sends_its_proof_with_no_further_call() {
+    let mut p = Payer::at(TestHost::default(), true).await;
+    p.left_paying().await;
+    // The acceptance of the request goes before the payment ends.
+    assert_eq!(received(&mut p.world.shop).await, [ACCEPTANCE]);
+    p.host.answer(Ok(paid())).await;
+    assert_eq!(received(&mut p.world.shop).await, [PROOF]);
+}
+
+#[tokio::test]
 async fn test_driver_payment_refused_late_can_be_made_again() {
     let p = Payer::new().await;
     let attempt = p.left_paying().await;
@@ -216,11 +231,11 @@ async fn test_driver_payment_refused_late_is_over_whichever_call_made_it() {
 #[tokio::test]
 async fn test_driver_payment_repeated_and_refused_late_stays_open() {
     // The history forgets at once, so a resume hands the attempt off again.
-    let p = Payer::at(TestHost {
+    let host = TestHost {
         history_retention_ms: Some(0),
         ..TestHost::default()
-    })
-    .await;
+    };
+    let p = Payer::at(host, false).await;
     let attempt = p.left_paying().await;
     let lost = RailError::Unavailable("the answer was lost".into());
     p.host.answer(Err(lost)).await;
@@ -236,11 +251,11 @@ async fn test_driver_payment_repeated_and_refused_late_stays_open() {
 #[tokio::test]
 async fn test_driver_settle_that_gave_way_leaves_no_wait_and_its_late_answer_is_recorded() {
     // The history forgets at once, so the settle hands the attempt off again.
-    let p = Payer::at(TestHost {
+    let host = TestHost {
         history_retention_ms: Some(0),
         ..TestHost::default()
-    })
-    .await;
+    };
+    let p = Payer::at(host, false).await;
     let attempt = p.left_paying().await;
     let lost = RailError::Unavailable("the answer was lost".into());
     p.host.answer(Err(lost)).await;

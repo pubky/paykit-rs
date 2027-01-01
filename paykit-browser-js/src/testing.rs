@@ -1,6 +1,6 @@
 //! What the native tests of several modules share.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_channel::oneshot;
@@ -10,9 +10,10 @@ use paykit_sdk::{
     PaymentEndpointCandidate, PaymentEndpointIdentifier, PaymentEndpointPayload, RailDeclaration,
     RailError, RailOutcome, RailPaid, RailPayment, Timer,
 };
+use pubky_dispatch_client::app::HomeserverReader;
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::testing::START_MS;
-use pubky_dispatch_client::transport::BoxFuture;
+use pubky_dispatch_client::transport::{BoxFuture, TransportError};
 use serde_json::{Map, Value};
 
 use crate::driver::Driver;
@@ -235,6 +236,56 @@ impl TestHost {
     pub(crate) async fn answer(&self, answer: Answer) {
         self.method.answer(answer);
         self.runtime.settled().await;
+    }
+}
+
+/// Homeservers that answer no read of one identity's files while they are held.
+pub(crate) struct SlowHomeserver {
+    inner: Arc<dyn HomeserverReader>,
+    identity: [u8; 32],
+    held: AtomicBool,
+    asked: AtomicUsize,
+}
+
+impl SlowHomeserver {
+    /// One before that of `env`, which holds the reads of `identity`, and what a wallet that
+    /// reads there runs on.
+    pub(crate) fn before(env: AppEnv, identity: [u8; 32]) -> (Arc<Self>, AppEnv) {
+        let slow = Arc::new(Self {
+            inner: Arc::clone(&env.homeserver),
+            identity,
+            held: AtomicBool::new(true),
+            asked: AtomicUsize::new(0),
+        });
+        let homeserver = Arc::clone(&slow) as Arc<_>;
+        (slow, AppEnv { homeserver, ..env })
+    }
+
+    pub(crate) fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn answer(&self) {
+        self.held.store(false, Ordering::SeqCst);
+    }
+}
+
+impl HomeserverReader for SlowHomeserver {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+        limit_ms: Option<u64>,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        Box::pin(async move {
+            if identity == self.identity {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                while self.held.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+            }
+            self.inner.get(identity, path, limit_ms).await
+        })
     }
 }
 

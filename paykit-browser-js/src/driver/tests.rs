@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::runtime::PAY_LIMIT_MS;
+use crate::test_world;
 use crate::testing::{self, paid, TestHost, TestMethod, TestRuntime};
+use paykit_sdk::app_records::PublicAppFailure;
 use paykit_sdk::{PaykitError, RailError, Refusal};
 use std::collections::HashMap;
 use tokio::task::JoinHandle;
@@ -43,6 +45,8 @@ struct Books {
     /// Dispatch answers none.
     kept: usize,
     unanswered: bool,
+    /// The payee's apps a payment names as failed.
+    public_failures: Vec<PublicAppFailure>,
 }
 
 struct TestWallet(Arc<Mutex<Books>>);
@@ -273,14 +277,17 @@ impl World {
         let attempt = AttemptId::from_bytes(ATTEMPT);
         self.books.lock().unwrap().journal.insert(attempt, OPEN);
         let rail = Arc::clone(&self.rail);
-        self.driver.pay(move |_| {
+        self.driver.pay(move |wallet| {
             Box::pin(async move {
                 let outcome = match rail.hand_off(attempt, first, pay).await {
                     Ok(RailOutcome::Paid(_)) => made(),
                     Err(RailError::Unavailable(_)) => pending(),
                     _ => failed(),
                 };
-                Ok(answer_of(outcome))
+                Ok(PaymentResult {
+                    outcome: Ok(outcome),
+                    public_failures: wallet.0.lock().unwrap().public_failures.clone(),
+                })
             })
         })
     }
@@ -522,6 +529,8 @@ async fn test_driver_close_ends_a_feed_read_and_the_wait_for_pay() {
 
 #[tokio::test]
 async fn test_driver_call_made_while_pay_runs_runs_at_once() {
+    let public_failures = test_world::pay_unreadable_payee().await.public_failures;
+    assert_eq!(public_failures.len(), 1);
     // What the journal can't show yet is told as paid all the same.
     for (entry, outcome) in [
         (PAID, made()),
@@ -530,6 +539,7 @@ async fn test_driver_call_made_while_pay_runs_runs_at_once() {
     ] {
         let w = World::new();
         w.resumes_to(Some(entry));
+        w.books.lock().unwrap().public_failures = public_failures.clone();
         let paying = w.pay().await;
         // A read of the feed that waits counts too.
         let read = w.driver.shared.read_feed(|_, _| Box::pin(async { Ok(()) }));
@@ -538,7 +548,9 @@ async fn test_driver_call_made_while_pay_runs_runs_at_once() {
         assert!(!paying.is_finished());
         // No time passes here. The outcome is read behind the settle.
         w.host.answer(Ok(paid())).await;
-        assert_eq!(told(paying).await, outcome);
+        let told = paying.await.unwrap().unwrap();
+        assert_eq!(told.outcome.unwrap(), outcome);
+        assert_eq!(told.public_failures, public_failures);
         assert_eq!(w.log(), ["call", "settle", "outcome"]);
         assert_eq!(w.host.method.paid_for().len(), 1);
     }

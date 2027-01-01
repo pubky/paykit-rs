@@ -3,63 +3,18 @@
 use super::payments::Payer;
 use super::removed_app::{code, invite};
 use super::*;
-use paykit_sdk::{AppEnv, PayOptions, RequestStatus, ShownDestination};
-use pubky_dispatch_client::app::{HomeserverReader, DOC_CACHE_MS};
-use pubky_dispatch_client::transport::TransportError;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-/// Homeservers that answer no read of the payee's files while they are held.
-struct Slow {
-    inner: Arc<dyn HomeserverReader>,
-    payee: [u8; 32],
-    held: AtomicBool,
-    asked: AtomicUsize,
-}
-
-impl HomeserverReader for Slow {
-    fn get(
-        &self,
-        identity: [u8; 32],
-        path: String,
-        limit_ms: Option<u64>,
-    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
-        Box::pin(async move {
-            if identity == self.payee {
-                self.asked.fetch_add(1, Ordering::SeqCst);
-                while self.held.load(Ordering::SeqCst) {
-                    tokio::task::yield_now().await;
-                }
-            }
-            self.inner.get(identity, path, limit_ms).await
-        })
-    }
-}
+use crate::testing::SlowHomeserver;
+use paykit_sdk::{PayOptions, RequestStatus, ShownDestination};
+use pubky_dispatch_client::app::DOC_CACHE_MS;
 
 /// A payer whose copy of the payee's `identity.json` is too old to pay by, and the Homeserver that
 /// has the newer one.
-async fn payer() -> (Payer, Arc<Slow>) {
+async fn payer() -> (Payer, Arc<SlowHomeserver>) {
     let mut p = Payer::new().await;
-    let env = p.world.env();
-    let slow = Arc::new(Slow {
-        inner: Arc::clone(&env.homeserver),
-        payee: p.world.request.payee,
-        held: AtomicBool::new(true),
-        asked: AtomicUsize::new(0),
-    });
-    let homeserver = Arc::clone(&slow) as Arc<_>;
-    p.reopen_on(AppEnv { homeserver, ..env }).await;
+    let (slow, env) = SlowHomeserver::before(p.world.env(), p.world.request.payee);
+    p.reopen_on(env).await;
     p.world.clock().advance_ms(DOC_CACHE_MS);
     (p, slow)
-}
-
-impl Slow {
-    fn asked(&self) -> usize {
-        self.asked.load(Ordering::SeqCst)
-    }
-
-    fn answer(&self) {
-        self.held.store(false, Ordering::SeqCst);
-    }
 }
 
 fn preview(p: &Payer) -> JoinHandle<Result<Vec<ShownDestination>, WalletError>> {
