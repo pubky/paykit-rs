@@ -152,6 +152,13 @@ describe('npm publish workflow', () => {
     expect(packStep).toBeGreaterThan(check);
     expect(publish!.needs).toContain('package');
   });
+
+  test('test_manual_publish_checks_contents_first', () => {
+    // npm runs prepublishOnly when it publishes this directory, but not for
+    // `npm pack` or for a packed tarball, which the workflow publishes.
+    const { scripts } = JSON.parse(read(packageDir, 'package.json'));
+    expect(scripts.prepublishOnly).toBe('npm run pack:check');
+  });
 });
 
 describe('iOS build', () => {

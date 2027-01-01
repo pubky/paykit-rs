@@ -54,6 +54,7 @@
     "test": "jest",
     "prepack": "bob build",
     "pack:check": "node scripts/pack-check.mjs",
+    "prepublishOnly": "npm run pack:check",
     "example:refresh": "node scripts/example-refresh.mjs",
     "example:ios": "npm --prefix example run ios",
     "example:android": "npm --prefix example run android"

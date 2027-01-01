@@ -225,10 +225,12 @@ impl FetchTransport {
     ///
     /// What the page needs:
     ///
-    /// - Serve it over plain HTTP from a loopback address, such as `http://localhost:<port>`. A
+    /// - Serve it over plain HTTP from a loopback address, such as `http://127.0.0.1:<port>`. A
     ///   browser may block plain HTTP requests from an `https` page.
     /// - The Dispatch must answer CORS requests from the page's origin and expose the headers
-    ///   [`FetchTransport`] names, unless it serves the page itself.
+    ///   [`FetchTransport`] names. Only a page opened at exactly
+    ///   `http://127.0.0.1:<listener_port>` needs no CORS: to a browser,
+    ///   `http://localhost:<listener_port>` is another origin.
     /// - If the page has a Content Security Policy, its `connect-src` must allow
     ///   `http://127.0.0.1:<listener_port>`, the address the requests go to.
     ///

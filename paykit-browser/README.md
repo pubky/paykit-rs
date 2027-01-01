@@ -65,12 +65,13 @@ gives the Dispatch's settings.
 The page and the Dispatch need this:
 
 - **The page is served over plain HTTP from a loopback address,** such as
-  `http://localhost:<port>`. A browser may block plain HTTP requests from an `https` page.
-- **The Dispatch answers CORS,** unless it serves the page itself. It has to answer the
-  preflight of the page's origin, and expose `Dispatch-Service-Signature`,
-  `Dispatch-Server-Time`, `Dispatch-Head` and `Retry-After` with
+  `http://127.0.0.1:<port>`. A browser may block plain HTTP requests from an `https` page.
+- **The Dispatch answers CORS.** It has to answer the preflight of the page's origin, and expose
+  `Dispatch-Service-Signature`, `Dispatch-Server-Time`, `Dispatch-Head` and `Retry-After` with
   `Access-Control-Expose-Headers`. Check that your Dispatch does, or put a local proxy that does
-  in front of it and give the proxy's port as `listener_port`.
+  in front of it and give the proxy's port as `listener_port`. Only a page opened at exactly
+  `http://127.0.0.1:<listener_port>` needs no CORS: to a browser,
+  `http://localhost:<listener_port>` is another origin.
 - **A Content Security Policy allows the listener.** If the page has one, its `connect-src`
   lists `http://127.0.0.1:<listener_port>`, not the `https://localhost` origin.
 

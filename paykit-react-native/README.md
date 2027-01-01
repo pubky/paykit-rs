@@ -457,8 +457,9 @@ simulator, an emulator or a device reaches it.
 These builds use `ubrn.local-dispatch.config.yaml`, which is
 `ubrn.config.yaml` with the feature added, and run the same post steps as the
 production builds. Never publish one or ship an app with it:
-`npm run pack:check` refuses it. Run `npm run build:native` before packing for
-anything else.
+`npm run pack:check` refuses it. `npm publish` in this directory runs that
+check first, but publishing a packed tarball does not. Run
+`npm run build:native` before packing for anything else.
 
 ## Example
 
