@@ -3,10 +3,9 @@
 
 use super::payments::Payer;
 use super::*;
-use crate::test_world::{acknowledge, give_up_a_message, reject, unacknowledged};
+use crate::test_world::{acknowledge, give_up_a_message, invite, reject, unacknowledged};
 use paykit_sdk::{MessageDelivery, RequestStatus};
 use pubky_dispatch_client::app::{AppError, AppEvent, Refusal as AppRefusal};
-use pubky_dispatch_client::testing::{Seeds, TestIdentity};
 
 #[track_caller]
 pub(super) fn code<T: std::fmt::Debug>(told: Result<T, WalletError>) -> String {
@@ -124,17 +123,6 @@ async fn test_driver_read_of_the_feed_is_refused_in_a_removed_app_and_leaves_the
     w.books.lock().unwrap().removal_known = true;
     assert_eq!(code(read().await), "app_removed");
     assert!(w.log().is_empty());
-}
-
-/// A call made on the Dispatch client itself, which the Dispatch answers.
-pub(super) fn invite(driver: &Driver) -> impl Future<Output = Result<(), WalletError>> + Send {
-    let peer = TestIdentity::new(&Seeds::default(), "stranger").public();
-    driver.call(move |wallet| {
-        Box::pin(async move {
-            wallet.app_mut().invite(&peer).await?;
-            Ok(())
-        })
-    })
 }
 
 #[tokio::test]

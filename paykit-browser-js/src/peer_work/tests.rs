@@ -557,6 +557,32 @@ async fn test_peer_work_ends_with_the_wallet() {
     assert_eq!(received(&mut p.world.shop).await, [""; 0]);
 }
 
+#[tokio::test]
+async fn test_peer_work_waits_for_an_unsent_message_end_in_a_removed_app() {
+    let p = Payer::new().await;
+    p.hold(true);
+    let msg_id = p.rejected().await;
+    let (flush, delivery) = p.waits(&msg_id).await;
+    p.world.remove(p.app);
+    // A read that finds the removal leaves nothing to send.
+    let read = p.driver.receive().await;
+    assert!(read.unwrap_err().is_app_removed());
+    p.runtime.settled().await;
+    assert!(delivery.is_finished(), "it waits for the send");
+    let told = delivery.await.unwrap().unwrap();
+    assert!(
+        matches!(told, Some(MessageDelivery::Queued { .. })),
+        "{told:?}"
+    );
+    // The request under way still ends first.
+    assert!(!flush.is_finished());
+    p.hold(false);
+    p.runtime.settled().await;
+    assert!(flush.is_finished(), "the flush goes on");
+    flush.await.unwrap().unwrap();
+    assert_eq!(p.asked(), 1);
+}
+
 /// The tasks alone, and the time their budget goes by.
 fn tasks() -> (Arc<Tasks>, TestRuntime) {
     let runtime = TestRuntime::default();

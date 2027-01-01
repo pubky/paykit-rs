@@ -1,8 +1,9 @@
 //! Calls of the SDK's own wallet that ask a payee's Homeserver, which answers when the test says.
 
 use super::payments::Payer;
-use super::removed_app::{code, invite};
+use super::removed_app::code;
 use super::*;
+use crate::test_world::invite;
 use crate::testing::SlowHomeserver;
 use paykit_sdk::{PayOptions, RequestStatus, ShownDestination};
 use pubky_dispatch_client::app::DOC_CACHE_MS;

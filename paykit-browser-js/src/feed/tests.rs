@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::test_world::{
-    self, acknowledge, give_up_a_message, kinds, received, reject, send_request, unacknowledged,
-    World, REJECTION, REQUEST,
+    self, acknowledge, give_up_a_message, invite, kinds, received, reject, send_request,
+    unacknowledged, World, REJECTION, REQUEST,
 };
 use crate::testing::{TestHost, TestRuntime};
 use futures_channel::oneshot;
@@ -79,10 +79,10 @@ impl Payer {
         Box::pin(copy).await.unwrap()
     }
 
-    /// A call that holds the wallet until the sender is used.
+    /// A call that holds the wallet until the sender is used, in a removed app too.
     fn hold(&self) -> (oneshot::Sender<()>, BoxFuture<'_, Result<(), WalletError>>) {
         let (release, released) = oneshot::channel();
-        let held = self.driver.call(|_| {
+        let held = self.driver.read(|_| {
             Box::pin(async {
                 let _ = released.await;
                 Ok(())
@@ -496,4 +496,58 @@ async fn test_feed_removed_app_ends_the_loop() {
     let end = follower.end().await.unwrap_err();
     assert_eq!(end.failure().unwrap().code, "app_removed");
     assert!(reads.lock().unwrap().is_empty());
+}
+
+/// Check that the loop ended for the removal, and handed over no more than its first read.
+async fn ended_by_removal(follower: Follower) {
+    assert_eq!(follower.failed(), [false]);
+    let end = follower.end().await.unwrap_err();
+    assert_eq!(end.failure().unwrap().code, "app_removed");
+}
+
+#[tokio::test]
+async fn test_feed_removal_found_while_a_wait_is_held_ends_the_loop() {
+    let p = Payer::new(true).await;
+    let follower = p.follow().await;
+    assert_eq!((follower.reads.lock().unwrap().len(), p.held()), (1, 1));
+    p.world.remove(p.app);
+    assert!(invite(&p.driver).await.unwrap_err().is_app_removed());
+    p.world.own_dispatch().release_held_reads();
+    p.host.runtime.pass(MIN_PAUSE_MS).await;
+    assert_eq!(p.held(), 0);
+    ended_by_removal(follower).await;
+}
+
+#[tokio::test]
+async fn test_feed_removal_found_before_the_next_wait_ends_the_loop() {
+    let p = Payer::new(true).await;
+    let (first, _held) = p.hold();
+    // The first read waits for the wallet.
+    let follower = p.follow().await;
+    // So does the call that will find the removal, behind another that waits for the test.
+    let (second, _held) = p.hold();
+    let met = invite(&p.driver);
+    first.send(()).unwrap();
+    p.host.runtime.settled().await;
+    p.world.remove(p.app);
+    // The loop has read, and takes its next wait behind that call. A further read would have to
+    // wait for the wallet again.
+    let (_third, _held) = p.hold();
+    second.send(()).unwrap();
+    assert!(met.await.unwrap_err().is_app_removed());
+    p.host.runtime.settled().await;
+    assert_eq!(p.waits(), 0);
+    ended_by_removal(follower).await;
+}
+
+#[tokio::test]
+async fn test_feed_dropped_loop_ends_its_wait_and_another_can_follow() {
+    let p = Payer::new(true).await;
+    let follower = p.follow().await;
+    assert_eq!((follower.failed(), p.held()), (vec![false], 1));
+    follower.ended.abort();
+    p.host.runtime.settled().await;
+    assert_eq!(p.held(), 0);
+    let again = p.follow().await;
+    assert_eq!((again.failed(), p.held()), (vec![false], 1));
 }

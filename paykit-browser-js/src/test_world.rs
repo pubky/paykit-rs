@@ -268,6 +268,18 @@ pub(crate) fn reject(
     })
 }
 
+/// A call made on the Dispatch client itself, which the Dispatch answers.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn invite(driver: &Driver) -> impl Future<Output = Result<(), WalletError>> + Send {
+    let peer = TestIdentity::new(&Seeds::default(), "stranger").public();
+    driver.call(move |wallet| {
+        Box::pin(async move {
+            wallet.app_mut().invite(&peer).await?;
+            Ok(())
+        })
+    })
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn status(driver: &Driver, request: RequestRef) -> RequestStatus {
     let read =
