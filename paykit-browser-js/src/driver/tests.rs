@@ -406,6 +406,41 @@ async fn test_driver_resume_that_hands_off_gives_way_to_a_waiting_call() {
 }
 
 #[tokio::test]
+async fn test_driver_pay_limit_counts_from_a_handoff_that_finds_a_call_waiting() {
+    let w = World::new();
+    let attempt = AttemptId::from_bytes(ATTEMPT);
+    let (rail, method) = (Arc::clone(&w.rail), Arc::clone(&w.host.method));
+    let (finish, finished) = oneshot::channel();
+    let paying = w.driver.pay(
+        move |_| {
+            Box::pin(async move {
+                let handed_off = rail.hand_off(attempt, || method.start(attempt)).await;
+                // What the paying call still does in the wallet after the handoff.
+                let _ = finished.await;
+                Ok(handed_off)
+            })
+        },
+        |_, _, _| Box::pin(async { None }),
+    );
+    let paying = tokio::spawn(paying);
+    // Queued before the wallet takes the payment.
+    let call = w.note("call");
+    w.host.runtime.pass(10_000).await;
+    assert_eq!(w.host.method.paid_for(), [attempt]);
+    assert!(w.log().is_empty());
+    finish.send(()).unwrap();
+    call.await.unwrap().unwrap();
+    // The test's timer counts from its first poll, as that of the browser does.
+    w.host.runtime.pass(PAY_LIMIT_MS - 10_000 - 1).await;
+    assert!(!paying.is_finished());
+    w.host.runtime.pass(1).await;
+    assert!(paying.is_finished());
+    let told = paying.await.unwrap().unwrap();
+    assert!(matches!(told, Err(RailError::Unavailable(_))), "{told:?}");
+    assert!(w.rail.handoff_running(attempt));
+}
+
+#[tokio::test]
 async fn test_driver_pay_waits_outside_the_wallet_for_the_rest_of_its_limit() {
     let w = World::new();
     let paying = w.pay().await;

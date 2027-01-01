@@ -23,7 +23,7 @@ use futures_channel::oneshot;
 use paykit_sdk::{AttemptId, RailError, RailOutcome};
 use pubky_dispatch_client::transport::BoxFuture;
 
-use crate::runtime::{before, within, Runtime, Signal, PAY_LIMIT_MS};
+use crate::runtime::{before, started, within, Runtime, Signal, PAY_LIMIT_MS};
 
 /// What the method's `pay` answered.
 pub(crate) type Answer = Result<RailOutcome, RailError>;
@@ -193,7 +193,8 @@ impl Flights {
             // Told as `flight` is dropped.
             flight.answer.replace(answer);
         }));
-        let mut limit = runtime.sleep(PAY_LIMIT_MS);
+        // Started here: a call that waits already ends the wait below before the limit is polled.
+        let mut limit = started(&**runtime, PAY_LIMIT_MS).await;
         let answer_or_call = poll_fn(|cx| match Pin::new(&mut answered).poll(cx) {
             Poll::Ready(answer) => Poll::Ready(Some(answer)),
             Poll::Pending => called.poll(cx).map(|()| None),

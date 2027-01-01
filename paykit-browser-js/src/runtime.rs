@@ -2,7 +2,7 @@
 //! refusal of a wallet call made from inside it.
 
 use std::cell::Cell;
-use std::future::{poll_fn, Future};
+use std::future::{poll_fn, ready, Future};
 use std::pin::pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
@@ -49,6 +49,20 @@ pub(crate) async fn before<T>(
         limit.as_mut().poll(cx).map(|()| None)
     })
     .await
+}
+
+/// A limit for [`before`] that counts from now. A timer may count from its first poll, as that of
+/// the browser does, and [`before`] polls the limit only while the call has no output.
+pub(crate) async fn started(
+    timer: &(impl Timer + ?Sized),
+    limit_ms: u64,
+) -> BoxFuture<'static, ()> {
+    let mut limit = timer.sleep(limit_ms);
+    match poll_fn(|cx| Poll::Ready(limit.as_mut().poll(cx))).await {
+        // A future that has ended must not be polled again.
+        Poll::Ready(()) => Box::pin(ready(())),
+        Poll::Pending => limit,
+    }
 }
 
 /// Tells the wallet's call under way of something, for as long as it is set. One task waits for
@@ -107,3 +121,6 @@ pub(crate) fn refuse_reentry() -> Result<(), WalletError> {
     }
     Ok(())
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
