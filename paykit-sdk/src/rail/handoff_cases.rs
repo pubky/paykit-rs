@@ -8,9 +8,10 @@
 //! has a runner that puts it in the situation of every case, with [`payment`] for each call of
 //! [`Rail::pay`](super::Rail::pay), and compares the answers.
 //!
-//! Every case is of a method that declares a history, and the history is read within its
-//! retention. No enum here is `non_exhaustive`, so a new situation or answer fails to compile
-//! in every runner until the runner handles it.
+//! Every case is of a method that declares a history. The rail answers the same on either side
+//! of the history's retention: the SDK judges the retention, not the rail. No enum here is
+//! `non_exhaustive`, so a new situation or answer fails to compile in every runner until the
+//! runner handles it.
 //!
 //! Left out, as the rules require neither answer and both are safe:
 //!
@@ -98,8 +99,10 @@ pub enum HistoryAnswer {
 /// off once more, as a repeat, after the history was read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PayAgain {
-    /// It is called. Whether to repeat is the SDK's decision, by the method's idempotency and
-    /// its retention.
+    /// It is called. Whether to repeat is the SDK's decision: only once the history's retention
+    /// is over, and only on an idempotent method that still remembers the key. Within the
+    /// history's retention, a history that never listed the attempt makes the SDK fail it
+    /// instead.
     Called,
     /// It isn't called, even if the rail is asked to pay.
     NotCalled,
@@ -239,8 +242,11 @@ const RULES: &[Rule] = &[
         again: PayAgain::NotHandedOff,
     },
     // As above, for a failure, and for the refusal of a first handoff: no payment started
-    // (`RailError::Refused`). Each ends the attempt, and the history is still asked for a payment
-    // completed after all (Paykit spec 7.2, What a payment method declares).
+    // (`RailError::Refused`). Each ends the attempt. A resume's recheck still asks the history
+    // about a failure, for a payment completed after all (Paykit spec 7.2, What a payment method
+    // declares), but not about the refusal, as nothing was submitted. Before a new payment of
+    // the same obligation the SDK may ask about either, and one shown paid stops it (Paykit
+    // spec 7.1, No new attempt once paid).
     Rule {
         calls: &[
             (EITHER, PayCall::AnsweredInTime(PayAnswer::Failed)),
@@ -256,9 +262,12 @@ const RULES: &[Rule] = &[
     // (`Rail::handoff_running`): given after that, it would stand over every later `Failed` of
     // the history. The refusal of a repeat is never given as the method's own answer: it says
     // nothing of the handoff before it, which may have paid (`Rail::handoff_answer`), and the
-    // attempt stays as it was before the repeat. So the history decides, and where it lists
-    // nothing the SDK may repeat the handoff on an idempotent method (Paykit spec 7.2, What a
-    // payment method declares).
+    // attempt stays as it was before the repeat. So the history decides. Within its retention,
+    // one that never listed the attempt means that the payment never started: the SDK writes the
+    // attempt failed, and the obligation is free for a new attempt under a new ID, which is a
+    // separate payment (`Rail::payment_by` names the exception after a restore). Only past that
+    // retention may the SDK repeat the handoff under the same key, on an idempotent method that
+    // still remembers the key (Paykit spec 7.2, What a payment method declares).
     Rule {
         calls: &[
             (EITHER, PayCall::AnsweredInTime(PayAnswer::Pending)),
