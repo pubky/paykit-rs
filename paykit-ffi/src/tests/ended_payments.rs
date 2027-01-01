@@ -199,7 +199,7 @@ pub(super) async fn queued(wallet: &NativeWallet) {
 /// Ends once the wallet took the answer of every look-up of a payee that a payment left running.
 async fn looked_up(wallet: &NativeWallet) {
     soon(async {
-        while wallet.senders.look_ups_left.load(Ordering::SeqCst) > 0 {
+        while wallet.senders.look_ups_left.any() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
