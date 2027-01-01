@@ -24,9 +24,28 @@ paykit-sdk = { path = "../paykit-sdk" }
 pubky-dispatch-client.workspace = true
 # The app request, the approval and the text encodings of IDs, which the client takes and gives.
 pubky-dispatch-core.workspace = true
+# The one-shot channels that carry an answer out of the wallet's worker task. Already in the graph
+# through paykit-browser.
+futures-channel = "0.3.34"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+# What `src/host.rs` calls the host's JavaScript with. `web-sys` for the type of the store's
+# wrapping key only.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+js-sys = "0.3.107"
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4.80"
+web-sys = { version = "0.3.107", features = ["CryptoKey"] }
+
+# The tests of `src/host.rs`, which run under Node. One pays a request with a wallet of the SDK, at
+# the Dispatch client's scripted Dispatch. Both `test-support` features are for tests only: under
+# resolver 2 no other build has them on.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
+paykit-sdk = { path = "../paykit-sdk", features = ["test-support"] }
+pubky-dispatch-client = { workspace = true, features = ["test-support"] }
+wasm-bindgen-test = "0.3.80"
 
 # The tests under `tests/` run natively only. They compare this crate's errors with those of the
 # Swift and Kotlin bindings (`paykit-ffi`), which do not build for wasm32, and join a wallet at

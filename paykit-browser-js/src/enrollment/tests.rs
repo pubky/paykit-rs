@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::error::StorageError;
+use crate::testing::NoWait;
 use paykit_lib::scopes::{keyed_scopes, PAYKIT_SCOPE_NAMES};
 use paykit_sdk::rail::FakeRail;
 use pubky_dispatch_client::clock::{Clock, TestClock};
@@ -10,21 +11,11 @@ use pubky_dispatch_client::store::{Fault, FaultStore, MemoryStore};
 use pubky_dispatch_client::testing::{
     ProtocolSpec, Seeds, TestHomeserver, TestIdentity, TestSigner,
 };
-use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::records::{AppCertBody, ListedApp, DEFAULT_CERT_LIFETIME_MS};
 use pubky_dispatch_core::scopes::Permission;
 
 const REFERENCE: [u8; 16] = [1; 16];
 const NOW_MS: u64 = 1_767_225_600_000;
-
-/// A timer whose waits are over at once. An enrollment waits for nothing.
-struct NoWait;
-
-impl Timer for NoWait {
-    fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
-        Box::pin(async {})
-    }
-}
 
 /// A page's device store and the user's signer.
 struct World {

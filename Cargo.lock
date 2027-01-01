@@ -2168,6 +2168,8 @@ dependencies = [
 name = "paykit-browser-js"
 version = "0.2.0-rc22"
 dependencies = [
+ "futures-channel",
+ "js-sys",
  "paykit-browser",
  "paykit-ffi",
  "paykit-lib",
@@ -2178,6 +2180,10 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-test",
+ "web-sys",
 ]
 
 [[package]]
