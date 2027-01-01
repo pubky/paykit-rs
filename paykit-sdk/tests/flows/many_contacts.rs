@@ -646,3 +646,262 @@ async fn test_many_contacts_interrupted_hold_a_payment_up_for_one_wait() {
     assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
     assert_eq!(admitted(&wallet, &contacts).await, all(32));
 }
+
+/// Packing a removal across absent entries answers the absent ones immediately and, if the
+/// packed batch is refused by the Dispatch, retries only the present contacts one by one without
+/// double-answering or dropping any contact.
+#[tokio::test]
+async fn test_many_contacts_remove_mixed_absent_and_refused_batch_retry() {
+    let w = World::new();
+    let mut shop = contacts_shop(&w, store()).await;
+    let present = contacts(&w, 8);
+    keep(&mut shop, &present).await;
+    assert_eq!(admitted(&shop, &present).await, all(8));
+
+    let mut mixed = Vec::with_capacity(32);
+    for (i, contact) in present.iter().enumerate() {
+        mixed.push(*contact);
+        for j in 0..3u8 {
+            let mut absent = [0xC0u8.wrapping_add(j); 32];
+            absent[0] = u8::try_from(i).unwrap();
+            mixed.push(absent);
+        }
+    }
+
+    let from = w.router.log().len();
+    let mut removing = PeersCall::remove(&mixed);
+    // Turn 1 reads the allow lists.
+    assert!(shop.peers_turn(&mut removing).await.unwrap().is_empty());
+    assert_eq!(read_and_written(&w, from), (1, 0));
+
+    // Turn 2 answers all 24 absent contacts locally and sends one packed batch of 8 present
+    // contacts; the Dispatch refuses it so those 8 retry one by one in subsequent turns.
+    refuse_next(&w, ErrorCode::QuotaExceeded);
+    let mut seen = Vec::new();
+    let turn2 = shop.peers_turn(&mut removing).await.unwrap();
+    assert_eq!(turn2.len(), 24);
+    assert!(turn2.iter().all(|one| one.answer.is_ok()));
+    seen.extend(turn2);
+    assert_eq!(asked(&w, from, "/ops"), 1);
+
+    // After a refused batch `listed` resets, so the next turn refreshes allow lists before
+    // retrying the 8 present contacts one by one, four per turn.
+    for expected_len in [0, 4, 4] {
+        let answers = shop.peers_turn(&mut removing).await.unwrap();
+        assert_eq!(answers.len(), expected_len);
+        assert!(answers.iter().all(|one| one.answer.is_ok()));
+        seen.extend(answers);
+    }
+    assert!(removing.is_done());
+    assert_eq!(asked(&w, from, "/ops"), 9);
+    assert_eq!(admitted(&shop, &present).await, [0; 0]);
+
+    let answered: std::collections::BTreeSet<_> = seen.iter().map(|one| one.peer).collect();
+    let requested: std::collections::BTreeSet<_> = mixed.iter().copied().collect();
+    assert_eq!(seen.len(), mixed.len());
+    assert_eq!(answered, requested);
+}
+
+/// If a wallet stops or pauses between Turn 1 (allow-list read) and Turn 2, both all-absent and
+/// mixed turns preserve the existing contract: absent entries inspected in the turn answer `Ok`,
+/// pre-write checks fail the remaining (and any present) contacts without network requests, and
+/// the call finishes immediately.
+#[tokio::test]
+async fn test_many_contacts_remove_halted_wallet_matches_all_absent_and_mixed() {
+    for paused in [false, true] {
+        for mixed in [false, true] {
+            let w = World::new();
+            let scopes = AppScopes::new().pay().manage_contacts().build().unwrap();
+            let mut wallet = w.join(&w.alice, "wallet", scopes).await;
+            let all_peers = contacts(&w, 40);
+            let mut expected_ok = std::collections::BTreeSet::new();
+            let mut expected_err = std::collections::BTreeSet::new();
+            if mixed {
+                // Keep 8 contacts interleaved inside the first 32 and all 8 after index 32.
+                let mut kept = Vec::new();
+                for (i, peer) in all_peers[..32].iter().enumerate() {
+                    if i % 4 == 0 {
+                        kept.push(*peer);
+                        expected_err.insert(*peer);
+                    } else {
+                        expected_ok.insert(*peer);
+                    }
+                }
+                for peer in &all_peers[32..] {
+                    kept.push(*peer);
+                    expected_err.insert(*peer);
+                }
+                keep(&mut wallet, &kept).await;
+            } else {
+                expected_ok.extend(all_peers[..32].iter().copied());
+                expected_err.extend(all_peers[32..].iter().copied());
+            }
+
+            let mut removing = PeersCall::remove(&all_peers);
+            // Turn 1 reads the allow lists.
+            assert!(wallet.peers_turn(&mut removing).await.unwrap().is_empty());
+
+            let expected = if paused {
+                let backup = wallet.backup().await.unwrap();
+                assert!(wallet.app_mut().rotate().await.unwrap());
+                let mut other = crate::finish_reconcile::restore_on(&w, &backup, store()).await;
+                other.receive(None).await.unwrap();
+                assert!(wallet.receive(None).await.unwrap().report.stopped);
+                ClientRefusal::Paused
+            } else {
+                wallet
+                    .app_mut()
+                    .raise_rollback("paykit", "test rollback")
+                    .await
+                    .unwrap();
+                ClientRefusal::Stopped
+            };
+
+            let from = w.router.log().len();
+            let answers = wallet.peers_turn(&mut removing).await.unwrap();
+            assert_eq!(answers.len(), all_peers.len(), "{expected:?} mixed={mixed}");
+            assert!(removing.is_done(), "{expected:?} mixed={mixed}");
+            let mut got_ok = std::collections::BTreeSet::new();
+            let mut got_err = std::collections::BTreeSet::new();
+            for one in answers {
+                match one.answer {
+                    Ok(()) => {
+                        assert!(got_ok.insert(one.peer));
+                    }
+                    Err(PaykitError::Client(AppError::Refused(refusal))) => {
+                        assert_eq!(refusal, expected);
+                        assert!(got_err.insert(one.peer));
+                    }
+                    other => panic!("unexpected answer: {other:?}"),
+                }
+            }
+            assert_eq!(got_ok, expected_ok, "{expected:?} mixed={mixed}");
+            assert_eq!(got_err, expected_err, "{expected:?} mixed={mixed}");
+            assert_eq!(w.router.log().len(), from, "{expected:?} mixed={mixed}");
+        }
+    }
+}
+
+/// When an unanswered `/ops` request interrupts a packed mixed removal turn, the absent entries
+/// inspected in that turn answer `Ok`, the packed present batch is kept with a `kept_batch`
+/// error, the remaining present contacts are kept behind it without extra `/ops` requests, and
+/// flushing kept batches removes every present contact.
+#[tokio::test]
+async fn test_many_contacts_remove_mixed_absent_and_unanswered_turn() {
+    let w = World::new();
+    let mut shop = contacts_shop(&w, store()).await;
+    let present = contacts(&w, 16);
+    keep(&mut shop, &present).await;
+    assert_eq!(admitted(&shop, &present).await, all(16));
+
+    let mut list = Vec::with_capacity(40);
+    for (i, contact) in present[..8].iter().enumerate() {
+        list.push(*contact);
+        for j in 0..3u8 {
+            let mut absent = [0xE0u8.wrapping_add(j); 32];
+            absent[0] = u8::try_from(i).unwrap();
+            list.push(absent);
+        }
+    }
+    list.extend_from_slice(&present[8..]);
+
+    let from = w.router.log().len();
+    let mut removing = PeersCall::remove(&list);
+    assert!(shop.peers_turn(&mut removing).await.unwrap().is_empty());
+    assert_eq!(read_and_written(&w, from), (1, 0));
+
+    w.bob.dispatch().fail_next(Fault::Unanswered {
+        path: "/ops".into(),
+        after: 0,
+    });
+    let turn2 = shop.peers_turn(&mut removing).await.unwrap();
+    assert_eq!(turn2.len(), 32);
+    assert_eq!(turn2.iter().filter(|one| one.answer.is_ok()).count(), 24);
+    let kept_turn2: Vec<_> = turn2
+        .iter()
+        .filter_map(|one| one.answer.as_ref().err().map(|e| (one.peer, e)))
+        .collect();
+    assert_eq!(kept_turn2.len(), 8);
+    assert!(kept_turn2
+        .iter()
+        .all(|(_, error)| error.kept_batch().is_some()));
+
+    let turn3 = shop.peers_turn(&mut removing).await.unwrap();
+    assert_eq!(turn3.len(), 8);
+    assert!(turn3
+        .iter()
+        .all(|one| one.answer.as_ref().unwrap_err().kept_batch().is_some()));
+    assert!(removing.is_done());
+    assert_eq!(read_and_written(&w, from), (1, 1));
+
+    send_kept(&mut shop).await;
+    assert_eq!(admitted(&shop, &present).await, [0; 0]);
+}
+
+/// When a two-reason contact overflows an almost-full removal batch immediately after absent
+/// entries, `placed` stops right before that contact so it starts the next group cleanly and
+/// every contact receives exactly one answer.
+#[tokio::test]
+async fn test_many_contacts_remove_two_reason_overflow_after_absent_entries() {
+    let w = World::new();
+    let mut shop = contacts_shop(&w, store()).await;
+    let present = contacts(&w, 9);
+    keep(&mut shop, &present).await;
+    // Give `present[7]` both Kept and Reply reasons (2 ops -> 7 + 2 = 9 > MAX_BATCH_ENTRIES).
+    shop.app_mut().invite(&present[7]).await.unwrap();
+    assert_eq!(admitted(&shop, &present).await, all(9));
+
+    let mut mixed = Vec::new();
+    mixed.extend_from_slice(&present[..7]);
+    for i in 0..3u8 {
+        let mut absent = [0xD0u8; 32];
+        absent[0] = i;
+        mixed.push(absent);
+    }
+    mixed.push(present[7]);
+    mixed.push(present[8]);
+
+    let from = w.router.log().len();
+    let answers = all_turns(&mut shop, PeersCall::remove(&mixed)).await;
+    // Allow-list read + 2 write batches: 7 ops (`present[0..7]`) and 3 ops (`present[7..9]`).
+    assert_eq!(read_and_written(&w, from), (1, 2));
+    assert_eq!(admitted(&shop, &present).await, [0; 0]);
+
+    let answered: std::collections::BTreeSet<_> = answers.iter().map(|one| one.peer).collect();
+    let requested: std::collections::BTreeSet<_> = mixed.iter().copied().collect();
+    assert_eq!(answers.len(), mixed.len());
+    assert_eq!(answered, requested);
+    assert!(answers.iter().all(|one| one.answer.is_ok()));
+}
+
+/// Adding more than eight contacts never records the ninth contact in the first batch's
+/// newly-added list, so a contact whose own batch is unanswered is not asked until its batch is
+/// applied.
+#[tokio::test]
+async fn test_many_contacts_keep_does_not_ask_contact_outside_batch() {
+    let w = World::new();
+    let mut shop = contacts_shop(&w, store()).await;
+    let contacts = contacts(&w, 12);
+
+    // Batch 1 (contacts[..8]) succeeds; Batch 2 (contacts[8..12]) goes unanswered and is kept.
+    w.bob.dispatch().fail_next(Fault::Unanswered {
+        path: "/ops".into(),
+        after: 1,
+    });
+    let added = keep(&mut shop, &contacts).await;
+    assert_eq!(refused(&contacts, &added), [8, 9, 10, 11]);
+    assert_eq!(admitted(&shop, &contacts).await, all(8));
+    for (place, contact) in contacts.iter().enumerate() {
+        let asks = u64::from(place < 8);
+        assert_eq!(w.homeserver.identity_reads(contact), asks, "{place}");
+    }
+
+    // Once the kept batch is applied and flushed, contacts[8..12] are admitted and every contact
+    // has been asked once.
+    shop.send_kept().await.unwrap();
+    assert_eq!(admitted(&shop, &contacts).await, all(12));
+    shop.flush().await.unwrap();
+    for (place, contact) in contacts.iter().enumerate() {
+        assert_eq!(w.homeserver.identity_reads(contact), 1, "{place}");
+    }
+}
