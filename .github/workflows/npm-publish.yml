@@ -266,7 +266,7 @@ jobs:
           name: react-native-package
           path: ${{ runner.temp }}/package
 
-      # Prereleases go to the `next` dist-tag, so `latest` stays on a final
+      # Prereleases go to the `next` dist-tag; `latest` moves only with a final
       # release. Publishing a tarball runs no package scripts, and
       # --ignore-scripts makes sure of it.
       - name: Publish
