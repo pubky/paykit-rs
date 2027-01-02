@@ -240,9 +240,10 @@ impl JsWallet {
     ///
     /// # When the page goes away
     ///
-    /// What the payment method was given may go on without the page. Once the wallet is opened again,
-    /// `resumePayments` has what became of it. A page that got no answer doesn't know whether the
-    /// request is paid, so it never calls this again by itself.
+    /// What the payment method was given may go on without the page or its worker. Once the wallet is
+    /// opened again, `resumePayments` has what became of it. A page that got no answer doesn't know
+    /// whether the request is paid, so it never calls this again by itself. That is also so where the npm
+    /// package rejects with the code `worker_ended`, as the worker ended before it answered.
     #[wasm_bindgen(js_name = payRequest)]
     pub fn pay_request(&self, id: &JsValue, options: &JsValue) -> Promise {
         let call = self

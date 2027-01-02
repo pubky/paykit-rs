@@ -1,10 +1,21 @@
 # paykit-browser-js
 
-`paykit-browser-js` is the start of Paykit's browser package: the Rust binding crate between
+`paykit-browser-js` is the Rust half of Paykit's browser package: the binding crate between
 [`paykit-sdk`](../paykit-sdk) and JavaScript in a browser. It enrolls an app, opens its wallet and
 receives with it. It pays one-time Payment Requests, sends them and credits their payments, and
 shares Private Payment Lists. It isn't published, and [what is missing](#what-is-missing) is
 below.
+
+A page uses this crate through the npm package
+[`paykit-browser-npm`](../paykit-browser-npm/README.md), which runs it in a worker and has the same calls.
+This README is on the crate itself. Through the package, this is different:
+
+- `selectEndpoints`, `transfer` and `settlementId` of the payment method are in the worker's script, and the
+  host's other functions are on the page;
+- a wallet stays open until the page closes it, also when nothing on the page refers to it;
+- a call under way when the worker ends rejects with the code `worker_ended`. **It may have had its effect,
+  whatever this README says of other errors.** The
+  [README of the package](../paykit-browser-npm/README.md#when-the-worker-ends) says what to do then.
 
 The crate docs in [`src/lib.rs`](src/lib.rs) list its modules. Only `exports`, which is what
 JavaScript calls, and `host`, which calls the host's JavaScript, are for `wasm32-unknown-unknown`
@@ -174,9 +185,9 @@ reached.
 One refusal has no `ref`: the user confirms `identity_unconfirmed` by the option
 `unconfirmedIdentity: true` of the preview and of the payment.
 
-A promise that rejects says that this call paid nothing. An earlier attempt may still have paid,
-which the error's `code` says. The package never calls `payRequest` by itself, and the page calls it
-only when the user approved a payment.
+A promise that rejects says that this call paid nothing, except with the npm package's code `worker_ended`:
+then this call may have paid. An earlier attempt may also have paid, which the error's `code` says. The
+package never calls `payRequest` by itself, and the page calls it only when the user approved a payment.
 
 Call `resumePayments` each time the wallet was opened, once a read of the feed has no `more`. It
 settles the payments that a closed page left open. While the request of one is `held`, it doesn't give
@@ -206,9 +217,9 @@ does when a call rejects is there, and in the docs of `requestDestinationPreview
    credits nothing.
 
 **If `sendRequest` rejects, no request was made and none goes out later, except with the code
-`maybe_sent`.** That one doesn't say, and neither does a page or worker that ended during the call.
-Don't send the request again then: the docs of `sendRequest` have the steps that tell whether it was
-made.
+`maybe_sent`, and with `worker_ended` of the npm package.** Those two don't say, and after a page that ended
+during the call nobody knows either. Don't send the request again then: the docs of `sendRequest` have the
+steps that tell whether it was made.
 
 **A `null` of `confirmPayment` or `verifyPayment` never means that nothing was paid.** Where the wallet
 refuses a credit as `maybe_credited` or `settlement_bucket_full`, only the user can confirm it, for
@@ -302,10 +313,8 @@ with `Closed` once the wallet closes, and with `app_removed` once the app was re
   shows it. `confirmPossiblyCancelled` answers `not_found` too, and the request stays held.
   `verifyPayment` and `confirmPayment` don't refuse it: a notice can name the `record` of one of its
   Billing Periods, and they check and credit that payment.
-- The npm package, [`paykit-browser-npm`](../paykit-browser-npm/README.md), has only the types of these
-  calls: no worker, no client for the page and no WebAssembly module.
-- There is no test in a real browser. So opening the durable store through these functions isn't tested
-  yet: Node has no Origin Private File System.
+- There is no test in a real browser, of this crate or of the npm package. So opening the durable store
+  through these functions isn't tested yet: Node has no Origin Private File System.
 - The browser can't read the payment records that moved to the user's Homeserver (Paykit spec 6.1),
   since the Homeserver reader has only `get`. Previews, payments and a payee's confirmation of a
   payment are judged without them. The lists count such payments in `notLoaded`. A request that one
@@ -374,4 +383,5 @@ Other tests hold the types of the npm package to this crate, and its
 `tests/errors.rs` maps the same SDK errors through this crate and through `paykit-ffi`, and
 compares them with each other and with the host guide's table. The `Browser` workflow
 (`.github/workflows/browser.yml`) checks the `wasm32-unknown-unknown` build, and links the
-WebAssembly module in the `browser-release` profile.
+WebAssembly module in the `browser-release` profile. It also builds the npm package with that module, and
+checks that the module has the calls of the package.

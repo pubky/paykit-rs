@@ -33,7 +33,8 @@ impl JsWallet {
     ///
     /// No request was made, and none goes out later: the page can make the call again once the cause
     /// is gone. There is one exception, the code `maybe_sent`: the request may be made, and may still
-    /// go out. A page or worker that ended during the call doesn't know either. Then:
+    /// go out. After a page or worker that ended during the call nobody knows either, and the npm package
+    /// rejects with the code `worker_ended` for such a worker. Then:
     ///
     /// 1. open the wallet again if it isn't open, and call `receive` until a report has neither `more`
     ///    nor `stopped` and no event `KeptBatchesWaiting`;

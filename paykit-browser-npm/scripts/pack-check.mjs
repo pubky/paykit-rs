@@ -1,11 +1,19 @@
 /*
  * Check what `npm pack` packs, after `npm run build`: the list of its files, that no code is made from
- * text, and that a TypeScript project can use it. Prints the sizes. It works offline, and publishes
- * nothing.
+ * text, and that a TypeScript project can use it as the examples of the README do. Prints the sizes. It
+ * works offline, and publishes nothing.
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { brotliCompressSync, gzipSync } from "node:zlib";
@@ -74,13 +82,36 @@ export async function pay(worker: Worker, host: WalletHost, id: RequestId, optio
 }
 `;
 
+// What the README's examples import from the host's own files.
+const hostFiles = {
+  "payment-rules.d.ts": `
+import type { PaymentRules } from "@synonymdev/paykit-browser";
+
+export declare const selectEndpoints: PaymentRules["selectEndpoints"];
+export declare const transfer: PaymentRules["transfer"];
+export declare const settlementId: PaymentRules["settlementId"];
+`,
+  "app.d.ts": `
+import type { PaymentMethod, WalletEvent } from "@synonymdev/paykit-browser";
+
+export declare const paymentMethod: PaymentMethod;
+export declare function storeEvents(events: readonly WalletEvent[]): Promise<void>;
+`,
+};
+
+/** The TypeScript examples in `readme`, by the file name in the first line of each. */
+function examplesOf(readme) {
+  const blocks = [...readme.matchAll(/^```ts\n(.*?)^```$/gms)].map(([, code]) => code);
+  return Object.fromEntries(blocks.map((code) => [/^\/\/ (\S+\.ts)\n/.exec(code)?.[1], code]));
+}
+
 /** Type-check `files` of `project` strictly, also the declarations of the package, without Node's types. */
-function typecheck(project, lib, files) {
+function typecheck(project, libs, files) {
   for (const [module, moduleResolution] of [
     ["nodenext", "nodenext"],
     ["esnext", "bundler"],
   ]) {
-    const options = { module, moduleResolution, target: "es2022", lib: ["es2022", lib], types: [] };
+    const options = { module, moduleResolution, target: "es2022", lib: ["es2022", ...libs], types: [] };
     const compilerOptions = { ...options, strict: true, skipLibCheck: false, noEmit: true };
     writeFileSync(path.join(project, "tsconfig.json"), JSON.stringify({ compilerOptions, files }));
     execFileSync(process.execPath, [tsc, "-p", project], { stdio: "inherit" });
@@ -112,10 +143,18 @@ try {
     assert.doesNotMatch(read(file).toString(), /\b(?:eval|Function)\s*\(/, file);
   }
 
-  writeFileSync(path.join(project, "page.ts"), page);
-  writeFileSync(path.join(project, "worker.ts"), workerScript);
-  typecheck(project, "dom", ["page.ts", "worker.ts"]);
-  typecheck(project, "webworker", ["worker.ts"]);
+  const pubky = "node_modules/@synonymdev/pubky";
+  symlinkSync(path.join(packageRoot, pubky), path.join(project, pubky));
+  const examples = examplesOf(read("README.md").toString());
+  assert.deepEqual(Object.keys(examples), ["paykit.worker.ts", "wallet.ts"]);
+  const sources = { "page.ts": page, "worker.ts": workerScript, ...examples, ...hostFiles };
+  for (const [file, text] of Object.entries(sources)) {
+    writeFileSync(path.join(project, file), text);
+  }
+  typecheck(project, ["dom"], ["page.ts", "worker.ts", "paykit.worker.ts"]);
+  typecheck(project, ["webworker"], ["worker.ts", "paykit.worker.ts"]);
+  // The types of the Pubky SDK need more than this package's do.
+  typecheck(project, ["dom", "esnext.disposable"], ["wallet.ts"]);
 
   const wasm = read("dist/wasm/paykit_bg.wasm");
   const sizes = {

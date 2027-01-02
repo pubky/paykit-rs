@@ -62,8 +62,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   Private Payment Lists. While the user's Dispatch doesn't answer, the reads of the feed leave the
   wallet to the other calls. Its README lists what is missing, such as recurring requests.
   It isn't published.
-- `paykit-browser-npm` is the start of its npm package. It has the TypeScript types of what crosses
-  between a page and `paykit-browser-js`, and can't run a wallet yet. It isn't published either.
+- `paykit-browser-npm` is its npm package, `@synonymdev/paykit-browser`. `servePaykit` runs the wallet in
+  a worker, with the three functions of the payment method that answer at once. `connectPaykit` gives the
+  page every call, with its TypeScript types, and calls the host's other functions on the page. If the
+  worker ends, each call under way rejects as `OutcomeUnknown` with the code `worker_ended`: it may have had
+  its effect, and no call is repeated. `pubkyHomeserver` reads Homeservers with the host's own
+  `@synonymdev/pubky`. It isn't tested in a real browser yet, and isn't published either.
 
 ## [0.2.0-rc25] - 2027-01-02
 
