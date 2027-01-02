@@ -195,7 +195,12 @@ fn store_of(host: &JsValue) -> Opening<Arc<dyn StateStore>> {
 }
 
 fn wallet_host_of(host: &JsValue) -> Opening<WalletHost> {
-    let store = store_of(host)?;
+    wallet_host(store_of(host), host)
+}
+
+/// What a wallet of `host` runs on, with the store that `store` opens.
+fn wallet_host(store: Opening<Arc<dyn StateStore>>, host: &JsValue) -> Opening<WalletHost> {
+    let store = store?;
     let homeserver = JsHomeserver::new(&required(host, "homeserver")?)?;
     let rail = Arc::new(host_rail(&required(host, "paymentMethod")?)?);
     let field = "extraPorts";

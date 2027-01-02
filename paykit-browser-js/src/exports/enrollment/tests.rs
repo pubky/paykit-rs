@@ -3,9 +3,10 @@
 //! open store on one in memory.
 
 use js_sys::{Array, Function, Reflect};
-use paykit_sdk::RequestedScopes;
+use paykit_sdk::{Rail, RequestedScopes};
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::TestSigner;
+use pubky_dispatch_client::transport::{Request, TimeoutClass, TransportError};
 use serde_json::{json, Value};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_test::wasm_bindgen_test;
@@ -293,6 +294,88 @@ async fn test_exports_enrollment_opens_the_store_the_host_named() {
     }
     for call in exported(&host("{ storeName: '../hidden' }")) {
         assert_eq!(field(refused(call).await), "storeName");
+    }
+}
+
+#[wasm_bindgen_test]
+async fn test_exports_enrollment_opens_the_store_with_the_key_of_the_host() {
+    // The store takes only an AES-GCM key, and says so before it opens anything.
+    let key = js("crypto.subtle.generateKey(
+        { name: 'AES-KW', length: 256 }, false, ['wrapKey', 'unwrapKey'])");
+    let key = resolved(key.unchecked_into()).await;
+    let host = host("{}");
+    Reflect::set(&host, &"wrappingKey".into(), &key).unwrap();
+    for call in exported(&host) {
+        assert_eq!(field(refused(call).await), "wrappingKey");
+    }
+}
+
+#[wasm_bindgen_test]
+async fn test_exports_enrollment_wallet_runs_on_what_the_host_gave() {
+    let page = Page::new();
+    let host = host("{ homeserver: { get: () => new Uint8Array([1, 2]) } }");
+    let method = method(
+        "{ declaration: {
+            idempotent: true, history: true, historySurvivesRestore: false,
+            longestCompletionMs: 1234, paymentTimeToleranceMs: 0,
+        } }",
+    );
+    Reflect::set(&host, &"paymentMethod".into(), &method).unwrap();
+    let given = wallet_host(page.store(), &host).unwrap().await.unwrap();
+    assert!(Arc::ptr_eq(&given.store, &page.store));
+    assert!(Arc::ptr_eq(given.env.store.store(), &page.store));
+    assert_eq!(given.rail.declaration().longest_completion_ms, 1234);
+    let file = given.env.homeserver.get([7; 32], "/pub/file".into(), None);
+    assert_eq!(file.await, Ok(Some(vec![1, 2])));
+}
+
+/// Send a request to `origin` from a wallet whose host gave `extra_ports`. Returns the URLs that
+/// `fetch` was called with, joined by `,`, and the error.
+async fn fetched(extra_ports: &str, origin: &str) -> (String, Option<TransportError>) {
+    let host = host(&format!("{{ extraPorts: {extra_ports} }}"));
+    let opening = wallet_host(Page::new().store(), &host);
+    let transport = opening.unwrap().await.unwrap().env.transport;
+    let request = Request {
+        method: "GET".into(),
+        origin: origin.into(),
+        path_and_query: "/v1/time".into(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        timeout: TimeoutClass::Ordinary,
+    };
+    // A panic runs no destructor here. So nothing is asserted before `fetch` is the real one again.
+    let restore = js("(() => {
+        const real = globalThis.fetch;
+        const asked = [];
+        globalThis.fetch = async (request) => {
+            asked.push(request.url);
+            return new Response('');
+        };
+        return () => {
+            globalThis.fetch = real;
+            return asked.join();
+        };
+    })()");
+    let sent = transport.send(request).await;
+    let asked = restore
+        .unchecked_ref::<Function>()
+        .call0(&JsValue::UNDEFINED);
+    (asked.unwrap().as_string().unwrap(), sent.err())
+}
+
+#[wasm_bindgen_test]
+async fn test_exports_enrollment_wallet_sends_only_to_the_ports_of_the_host() {
+    let reached = fetched("[8443]", "https://dispatch.example:8443").await;
+    let url = "https://dispatch.example:8443/v1/time";
+    assert_eq!(reached, (url.to_owned(), None));
+    for (extra_ports, port) in [("[8443]", 9443), ("[]", 8443), ("null", 8443)] {
+        let origin = format!("https://dispatch.example:{port}");
+        let (asked, error) = fetched(extra_ports, &origin).await;
+        assert_eq!(asked, "", "{extra_ports}");
+        assert!(
+            matches!(error, Some(TransportError::Refused(_))),
+            "{error:?}"
+        );
     }
 }
 
