@@ -96,11 +96,7 @@ impl Wallet for Paykit {
 type Job<W> = Box<dyn for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, ()> + Send>;
 
 enum Command<W> {
-    Call {
-        job: Job<W>,
-        /// Whether the call makes a payment.
-        pays: bool,
-    },
+    Call(Job<W>),
     /// Record the late answers of the payment method.
     Settle,
 }
@@ -131,10 +127,16 @@ impl<W> Shared<W> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Queue `command`, or leave it out if it is a settle and one is queued. One that isn't queued
+    /// is dropped after the lock is released: what a job holds may close a wallet as it goes.
     fn push(&self, command: Command<W>, waiting: Option<WaitingCall>) -> Result<(), WalletError> {
+        let settles = |command: &Command<W>| matches!(command, Command::Settle);
         let mut state = self.state();
         if state.closing.is_some() {
             return Err(WalletError::Closed);
+        }
+        if settles(&command) && state.queue.iter().any(|(queued, _)| settles(queued)) {
+            return Ok(());
         }
         state.queue.push_back((command, waiting));
         self.rail.set_called(true);
@@ -146,12 +148,8 @@ impl<W> Shared<W> {
 
     /// Queue a settle, unless one is queued.
     fn settle(&self) {
-        let settles = |(command, _): &Queued<W>| matches!(command, Command::Settle);
-        let queued = self.state().queue.iter().any(settles);
-        if !queued {
-            // A wallet that has closed settles when it is opened again.
-            let _ = self.push(Command::Settle, Some(self.waiting.add()));
-        }
+        // A wallet that has closed settles when it is opened again.
+        let _ = self.push(Command::Settle, Some(self.waiting.add()));
     }
 
     /// Take no further call, and answer those that wait. The call under way goes on.
@@ -196,7 +194,7 @@ impl<W> Shared<W> {
 }
 
 impl<W: Wallet> Shared<W> {
-    /// Queue `call`, and give its answer.
+    /// Queue `call`, and give its answer. One that `pays` needs a method with a history.
     fn queue<T, F>(
         &self,
         call: F,
@@ -219,7 +217,7 @@ impl<W: Wallet> Shared<W> {
         } else {
             refuse_reentry()
         };
-        let queued = admitted.and_then(|()| self.push(Command::Call { job, pays }, waiting));
+        let queued = admitted.and_then(|()| self.push(Command::Call(job), waiting));
         async move {
             queued?;
             answered.await.map_err(|_| WalletError::Closed)?
@@ -241,6 +239,9 @@ pub struct Driver<W: Wallet = Paykit> {
 impl<W: Wallet> Driver<W> {
     /// Own `wallet`, whose payment method is `rail`. Late answers kept from an earlier opening in
     /// this worker are recorded before the first call.
+    ///
+    /// `rail` must serve no other driver until this one has closed ([`HostRail`] says what goes
+    /// wrong otherwise). Nothing here checks it.
     pub fn start(wallet: W, rail: Arc<HostRail>) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -290,9 +291,10 @@ impl<W: Wallet> Driver<W> {
         self.shared.queue(call, false, Some(waiting))
     }
 
-    /// As [`Self::call`], for a call that makes a payment. A call that only resumes payments is
-    /// none: the method's refusal to repeat a handoff says nothing of the handoff before it
-    /// (Paykit spec 7.2).
+    /// As [`Self::call`], for a call that makes a payment: it is refused for a method with no
+    /// history, and waits for the method outside the queue too. It doesn't decide what the method's
+    /// answer means. The SDK says which handoff is the attempt's first, whichever call makes it
+    /// ([`RailPayment::first_handoff`](paykit_sdk::RailPayment::first_handoff)).
     ///
     /// The wallet waits for the method's `pay` only while no other call waits for the wallet. Then
     /// it goes on, `call` answers as for a `pay` past its limit, and this waits outside the wallet
@@ -301,8 +303,8 @@ impl<W: Wallet> Driver<W> {
     /// gives is the answer in place of that of `call`. Its last argument says whether the method
     /// answered `Paid`: the journal may not show that yet, and the payment must not be told as
     /// failed then. The answer of `call` stands when `pay` takes longer, when the wallet closes
-    /// first, and when `outcome` gives `None`. A caller that drops the future cancels neither the
-    /// payment nor its record.
+    /// first, when `outcome` gives `None`, and when `call` handed nothing off. A caller that drops
+    /// the future cancels neither the payment nor its record.
     ///
     /// # Errors
     ///
@@ -322,6 +324,8 @@ impl<W: Wallet> Driver<W> {
         let told = shared.queue(
             |wallet| {
                 Box::pin(async move {
+                    // One that an earlier command left isn't this call's to tell.
+                    drop(rail.left_paying());
                     let told = call(wallet).await;
                     Ok((told, rail.left_paying()))
                 })
@@ -438,11 +442,7 @@ async fn work<W: Wallet>(end: End<W>, mut wallet: W) {
     let mut retry = None;
     while let Some(command) = shared.next(&mut retry).await {
         match command {
-            Command::Call { job, pays } => {
-                rail.set_pays(pays);
-                job(&mut wallet).await;
-                rail.set_pays(false);
-            }
+            Command::Call(job) => job(&mut wallet).await,
             Command::Settle => {
                 let wait_ms = retry.map_or(SETTLE_RETRY_MS, |retry: Retry| {
                     (retry.wait_ms * 2).min(SETTLE_RETRY_CAP_MS)

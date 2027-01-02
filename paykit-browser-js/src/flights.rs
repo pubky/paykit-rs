@@ -44,8 +44,8 @@ pub(crate) struct Handoff {
     pub(crate) attempt: AttemptId,
     /// The wallet that makes it.
     pub(crate) app: AppId,
-    /// Whether nothing was handed off for the attempt before. Only then is a late refusal kept:
-    /// one of a repeat says nothing of the handoff before it (Paykit spec 7.2).
+    /// [`paykit_sdk::RailPayment::first_handoff`]: only then is a late refusal kept (Paykit spec
+    /// 7.2).
     pub(crate) first: bool,
 }
 

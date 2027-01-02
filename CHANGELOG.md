@@ -7,6 +7,15 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+### Payments
+
+- In Rust, `RailPayment::first_handoff` tells a payment method whether a call of `pay` is the
+  attempt's first or a repeat on a resume. A late refusal of the first means that no payment
+  started, and one of a repeat says nothing of the call before it.
+- In Rust, the module `rail::handoff_cases` is for the tests of a rail over a host's payment method.
+  `handoff_cases` lists what the rail must answer about a handoff in each situation, and `payment`
+  makes the `RailPayment` to call its `pay` with. It needs the feature `test-support`.
+
 ## [0.2.0-rc25] - 2027-01-02
 
 Twenty-fifth published build of Paykit v0.2, for integration work. It is not the launch build.

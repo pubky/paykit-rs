@@ -4,6 +4,7 @@
 use super::*;
 use crate::flights::IN_FLIGHT_MS;
 use crate::test_world::World as Requested;
+use crate::testing::refused;
 use paykit_sdk::{PayOptions, PayOutcome, PaykitConfig, RequestStatus};
 use std::sync::atomic::Ordering;
 
@@ -17,7 +18,10 @@ struct Payer {
 
 impl Payer {
     async fn new() -> Self {
-        let host = TestHost::default();
+        Self::at(TestHost::default()).await
+    }
+
+    async fn at(host: TestHost) -> Self {
         let rail = host.rail();
         let timer = Arc::new(host.runtime.clone());
         let (world, wallet) = Requested::new(Arc::clone(&rail) as Arc<_>, timer).await;
@@ -149,9 +153,7 @@ async fn test_driver_payment_still_running_is_made_once_and_recorded_late() {
 async fn test_driver_payment_refused_late_can_be_made_again() {
     let p = Payer::new().await;
     let attempt = p.left_paying().await;
-    p.host
-        .answer(Err(RailError::Refused("not sent".into())))
-        .await;
+    p.host.answer(Err(refused())).await;
     assert_eq!(p.status().await, RequestStatus::Open);
     let again = p.pay().await;
     p.host.answer(Ok(paid())).await;
@@ -160,6 +162,47 @@ async fn test_driver_payment_refused_late_can_be_made_again() {
     let paid_for = p.host.method.paid_for();
     assert_eq!(paid_for.len(), 2);
     assert_ne!(paid_for[1], attempt);
+}
+
+#[tokio::test]
+async fn test_driver_payment_refused_late_is_over_whichever_call_made_it() {
+    let p = Payer::new().await;
+    let request = p.world.request;
+    let call = p.driver.call(move |wallet| {
+        Box::pin(async move {
+            let paid = wallet.pay_request(&request, PayOptions::default()).await;
+            Ok(paid.outcome?)
+        })
+    });
+    let call = tokio::spawn(call);
+    p.host.runtime.pass(PAY_LIMIT_MS).await;
+    let outcome = call.await.unwrap().unwrap();
+    assert!(matches!(outcome, PayOutcome::Pending { .. }), "{outcome:?}");
+    // The refusal of a first handoff is the method's own word, so its history isn't asked.
+    *p.host.method.history.lock().unwrap() = Some(RailOutcome::Pending);
+    p.host.answer(Err(refused())).await;
+    assert_eq!(p.status().await, RequestStatus::Open);
+    assert_eq!(p.host.method.lookups.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn test_driver_payment_repeated_and_refused_late_stays_open() {
+    // The history forgets at once, so a resume hands the attempt off again.
+    let p = Payer::at(TestHost {
+        history_retention_ms: Some(0),
+        ..TestHost::default()
+    })
+    .await;
+    let attempt = p.left_paying().await;
+    let lost = RailError::Unavailable("the answer was lost".into());
+    p.host.answer(Err(lost)).await;
+    assert_eq!(p.host.method.paid_for(), [attempt, attempt]);
+    p.host.runtime.pass(PAY_LIMIT_MS).await;
+    p.host.answer(Err(refused())).await;
+    // The refusal says nothing of the first handoff, which may have paid (Paykit spec 7.2).
+    assert_eq!(p.host.flights.late_of(&p.app), []);
+    assert_eq!(p.journaled(attempt).await, Some(OPEN));
+    assert_eq!(p.status().await, RequestStatus::BeingPaidHere);
 }
 
 #[tokio::test]

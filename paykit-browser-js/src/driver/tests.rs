@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::runtime::PAY_LIMIT_MS;
-use crate::testing::{paid, TestHost, TestMethod, TestRuntime};
+use crate::testing::{self, paid, TestHost, TestMethod, TestRuntime};
 use paykit_sdk::RailError;
 use std::collections::HashMap;
 use tokio::task::JoinHandle;
@@ -147,15 +147,16 @@ impl World {
     /// A payment of `ATTEMPT`, which the journal has as open.
     async fn pay(&self) -> JoinHandle<Result<Told, WalletError>> {
         let method = Arc::clone(&self.host.method);
-        let call = self.pay_with(move || method.start(AttemptId::from_bytes(ATTEMPT)));
+        let call = self.pay_with(true, move || method.start(AttemptId::from_bytes(ATTEMPT)));
         let call = tokio::spawn(call);
         self.host.runtime.settled().await;
         call
     }
 
-    /// As [`Self::pay`], with the method's `pay`.
+    /// As [`Self::pay`], with the method's `pay`, and whether it is the attempt's first.
     fn pay_with(
         &self,
+        first: bool,
         pay: impl FnOnce() -> BoxFuture<'static, Answer> + Send + 'static,
     ) -> impl Future<Output = Result<Told, WalletError>> + Send {
         let attempt = AttemptId::from_bytes(ATTEMPT);
@@ -164,7 +165,7 @@ impl World {
         self.driver.pay(
             move |_| {
                 Box::pin(async move {
-                    Ok(match rail.hand_off(attempt, pay).await {
+                    Ok(match rail.hand_off(attempt, first, pay).await {
                         Err(RailError::Unavailable(_)) => Told::Open,
                         _ => Told::Answered,
                     })
@@ -367,7 +368,7 @@ async fn test_driver_pay_that_awaits_a_wallet_call_is_not_held_up() {
     let w = World::new();
     w.resumes_to(Some(PAID));
     let driver = Arc::clone(&w.driver);
-    let paying = w.pay_with(move || {
+    let paying = w.pay_with(true, move || {
         Box::pin(async move {
             let call = driver.call(|wallet| {
                 wallet.0.lock().unwrap().log.push("call");
@@ -392,7 +393,8 @@ async fn test_driver_resume_that_hands_off_gives_way_to_a_waiting_call() {
     let attempt = AttemptId::from_bytes(ATTEMPT);
     let (rail, method) = (Arc::clone(&w.rail), Arc::clone(&w.host.method));
     let resume = w.driver.call(move |_| {
-        Box::pin(async move { Ok(rail.hand_off(attempt, || method.start(attempt)).await) })
+        let pay = move || method.start(attempt);
+        Box::pin(async move { Ok(rail.hand_off(attempt, false, pay).await) })
     });
     let resume = tokio::spawn(resume);
     w.host.runtime.settled().await;
@@ -406,6 +408,56 @@ async fn test_driver_resume_that_hands_off_gives_way_to_a_waiting_call() {
 }
 
 #[tokio::test]
+async fn test_driver_pay_without_a_handoff_tells_no_other_attempts_outcome() {
+    let w = World::new();
+    let attempt = AttemptId::from_bytes(ATTEMPT);
+    let (rail, method) = (Arc::clone(&w.rail), Arc::clone(&w.host.method));
+    // The first handoff of an attempt, by a call that doesn't wait outside the wallet.
+    let call = w.driver.call(move |_| {
+        let pay = move || method.start(attempt);
+        Box::pin(async move { Ok(rail.hand_off(attempt, true, pay).await) })
+    });
+    let call = tokio::spawn(call);
+    w.host.runtime.settled().await;
+    let paying = w.driver.pay(
+        |_| Box::pin(async { Ok(None) }),
+        |_, attempt, _| Box::pin(async move { Some(Some(attempt)) }),
+    );
+    let paying = tokio::spawn(paying);
+    w.host.runtime.settled().await;
+    assert!(call.is_finished());
+    assert!(w.rail.handoff_running(attempt));
+    // At once, and with its own answer.
+    assert!(paying.is_finished());
+    assert_eq!(paying.await.unwrap().unwrap(), None);
+    // The refusal of a first handoff is kept, whichever call made it.
+    w.host.answer(Err(testing::refused())).await;
+    assert_eq!(w.kept(), 1);
+}
+
+#[tokio::test]
+async fn test_driver_pay_that_repeats_a_handoff_waits_outside_the_wallet_too() {
+    let w = World::new();
+    w.resumes_to(Some(OPEN));
+    let method = Arc::clone(&w.host.method);
+    let pay = move || method.start(AttemptId::from_bytes(ATTEMPT));
+    let paying = tokio::spawn(w.pay_with(false, pay));
+    w.host.runtime.settled().await;
+    assert!(!paying.is_finished());
+    w.note("call").await.unwrap().unwrap();
+    w.host.runtime.settled().await;
+    assert!(!paying.is_finished());
+    w.host.answer(Err(testing::refused())).await;
+    let told = Told::Later {
+        entry: Some(OPEN),
+        paid: false,
+    };
+    assert_eq!(paying.await.unwrap().unwrap(), told);
+    // The refusal says nothing of the handoff before it (Paykit spec 7.2).
+    assert_eq!(w.kept(), 0);
+}
+
+#[tokio::test]
 async fn test_driver_pay_limit_counts_from_a_handoff_that_finds_a_call_waiting() {
     let w = World::new();
     let attempt = AttemptId::from_bytes(ATTEMPT);
@@ -414,7 +466,8 @@ async fn test_driver_pay_limit_counts_from_a_handoff_that_finds_a_call_waiting()
     let paying = w.driver.pay(
         move |_| {
             Box::pin(async move {
-                let handed_off = rail.hand_off(attempt, || method.start(attempt)).await;
+                let pay = || method.start(attempt);
+                let handed_off = rail.hand_off(attempt, true, pay).await;
                 // What the paying call still does in the wallet after the handoff.
                 let _ = finished.await;
                 Ok(handed_off)
@@ -552,6 +605,35 @@ async fn test_driver_records_a_late_answer_in_its_turn() {
         assert_eq!(w.log(), ["before", "settle", "after"]);
         assert_eq!(w.kept(), 0);
     }
+}
+
+#[tokio::test]
+async fn test_driver_records_late_answers_that_wait_together_in_one_settle() {
+    let w = World::new();
+    let attempts = [ATTEMPT, [8; 16]].map(AttemptId::from_bytes);
+    for attempt in attempts {
+        w.books.lock().unwrap().journal.insert(attempt, OPEN);
+        let (rail, method) = (Arc::clone(&w.rail), Arc::clone(&w.host.method));
+        let call = w.driver.call(move |_| {
+            let pay = move || method.start(attempt);
+            Box::pin(async move { Ok(rail.hand_off(attempt, true, pay).await) })
+        });
+        let call = tokio::spawn(call);
+        w.host.runtime.pass(PAY_LIMIT_MS).await;
+        let told = call.await.unwrap().unwrap();
+        assert!(matches!(told, Err(RailError::Unavailable(_))), "{told:?}");
+    }
+    w.books.lock().unwrap().resumed = Some(attempts.map(|attempt| (attempt, PAID)).into());
+    let (release, held) = w.hold();
+    w.host.runtime.settled().await;
+    for _ in attempts {
+        w.host.answer(Ok(paid())).await;
+    }
+    assert_eq!((w.resumes(), w.kept()), (0, 2));
+    release.send(()).unwrap();
+    held.await.unwrap().unwrap();
+    w.host.runtime.settled().await;
+    assert_eq!((w.resumes(), w.kept()), (1, 0));
 }
 
 #[tokio::test]

@@ -133,14 +133,23 @@ impl EndpointSupport {
 /// The open wallet a [`HostRail`] pays for.
 struct Payer {
     app: AppId,
-    /// Whether a call that pays runs. Any other call only repeats a handoff.
-    pays: bool,
-    /// The `pay` that call left running, as another call waited for the wallet.
+    /// The `pay` that the latest handoff left running, as another call waited for the wallet.
+    /// [`Driver::pay`](crate::driver::Driver::pay) clears it before its call and takes it after:
+    /// one that any other call left is told by nobody.
     left: Option<StillPaying>,
 }
 
 /// The [`Rail`] of a wallet, on the host's [`PaymentMethod`]. It pays only while the
 /// [`Driver`](crate::driver::Driver) it was given to is open.
+///
+/// It serves one driver at a time, as it holds the state of one open wallet. Give it to another
+/// only once [`Driver::close`](crate::driver::Driver::close) of the one before has ended. With two
+/// at a time:
+///
+/// - a payment of either counts as one of the wallet opened last, so the other wallet never gets
+///   its late answer;
+/// - a call that waits for one wallet can end the other's wait for `pay`, or fail to end its own;
+/// - once either wallet closes, neither can start a payment or a lookup.
 pub struct HostRail {
     method: Arc<dyn PaymentMethod>,
     declaration: RailDeclaration,
@@ -205,11 +214,7 @@ impl HostRail {
     pub(crate) fn opened(&self, app: AppId) {
         self.called.set(false);
         self.closed.set(false);
-        *self.payer() = Some(Payer {
-            app,
-            pays: false,
-            left: None,
-        });
+        *self.payer() = Some(Payer { app, left: None });
     }
 
     /// Say whether another call waits for the wallet, which ends the wait for a `pay`.
@@ -217,14 +222,7 @@ impl HostRail {
         self.called.set(called);
     }
 
-    /// Say whether the wallet's call from now on is one that pays.
-    pub(crate) fn set_pays(&self, pays: bool) {
-        if let Some(payer) = &mut *self.payer() {
-            payer.pays = pays;
-        }
-    }
-
-    /// Take the `pay` that the wallet's call, one that pays, left running.
+    /// Take the `pay` that the latest handoff left running, whichever call made it.
     pub(crate) fn left_paying(&self) -> Option<StillPaying> {
         self.payer().as_mut()?.left.take()
     }
@@ -242,10 +240,11 @@ impl HostRail {
     }
 
     /// Hand `attempt` to the method with `pay`, unless the attempt's `pay` runs already or has
-    /// paid.
+    /// paid. `first` is the SDK's word ([`RailPayment::first_handoff`]).
     pub(crate) async fn hand_off(
         &self,
         attempt: AttemptId,
+        first: bool,
         pay: impl FnOnce() -> BoxFuture<'static, Result<RailOutcome, RailError>>,
     ) -> Result<RailOutcome, RailError> {
         // Without a history, a payment the wallet stopped waiting for is never settled.
@@ -260,7 +259,7 @@ impl HostRail {
             Handoff {
                 attempt,
                 app: payer.app,
-                first: payer.pays,
+                first,
             }
         });
         let Some(handoff) = handoff else {
@@ -273,8 +272,7 @@ impl HostRail {
             Waited::Answered(answer) => return answer,
             Waited::AlreadyRunning => return Ok(RailOutcome::Pending),
             Waited::Called(paying) => {
-                // A payment that is only resumed has no call that waits for it.
-                if let Some(payer) = self.payer().as_mut().filter(|payer| payer.pays) {
+                if let Some(payer) = &mut *self.payer() {
                     payer.left = Some(paying);
                 }
             }
@@ -341,8 +339,8 @@ impl Rail for HostRail {
     }
 
     fn pay(&self, payment: RailPayment) -> BoxFuture<'_, Result<RailOutcome, RailError>> {
-        let attempt = payment.idempotency_key;
-        Box::pin(self.hand_off(attempt, move || self.method.pay(payment)))
+        let (attempt, first) = (payment.idempotency_key, payment.first_handoff);
+        Box::pin(self.hand_off(attempt, first, move || self.method.pay(payment)))
     }
 
     /// The method's history alone. It isn't asked while the attempt's `pay` is in flight. After

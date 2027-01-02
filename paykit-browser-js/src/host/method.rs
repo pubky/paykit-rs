@@ -51,6 +51,9 @@ use crate::method::{EndpointSupport, HostRail, PaymentMethod};
 /// An error with the `code` `"NotSubmitted"` says that nothing was and nothing will be submitted,
 /// and one with `"InvalidSelection"` that the endpoints can't be chosen from. Every other error,
 /// and every answer of another form, `undefined` included, means that the outcome is unknown.
+/// There are two exceptions. An answer of `selectEndpoints` without both lists, or with anything
+/// but IDs in one, counts as `"InvalidSelection"`. A `Paid` whose `paidAtMs` can't be read still
+/// counts as paid, with no time.
 ///
 /// # Errors
 ///

@@ -99,6 +99,16 @@ Use `RailPayment::user_started` to choose the fee limit, even on a repeat.
 A scheduled payment can be automatic without one. Neither field authorizes
 a payment.
 
+In Rust, `RailPayment::first_handoff` says whether this call of `Rail::pay` is the first one
+for its attempt. It is `false` when a resume repeats the handoff, because nothing tells what
+became of the earlier call. Pay a repeat as you pay a first handoff, under the same
+idempotency key. The field matters when your rail keeps an answer that came after the wallet
+stopped waiting, to give it from `Rail::handoff_answer`. Keep a late `Refused` only for a
+first handoff: then no payment started. A refused repeat says nothing of the earlier call,
+which may have paid (Paykit spec 7.2). With the feature `test-support`, for tests only,
+the module `rail::handoff_cases` helps to test such a rail: `handoff_cases` lists what it must
+answer in each situation, and `payment` makes the `RailPayment` to call its `Rail::pay` with.
+
 `RailPayment` and `ProofCheck` name the payer's and the payee's identity, so a payment
 method whose proof is signed can bind both (Paykit spec 7.2). In `ProofCheck`, `payer` is
 the verified sender of the proof message. Check a proof against these two, never against

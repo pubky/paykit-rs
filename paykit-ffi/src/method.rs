@@ -673,12 +673,9 @@ impl Rail for HostRail {
             let method = self.method.clone();
             let pay = async move { method.pay(payment).await };
             let app = crate::wallet::current_app();
-            // A call that pays makes a new attempt or funds one that waits; only a resume
-            // repeats a handoff.
-            let first = crate::wallet::in_payment();
             let waited = self
                 .flights
-                .handoff(attempt, app, p.payer, pay, self.pay_limit, first)
+                .handoff(attempt, app, p.payer, pay, self.pay_limit, p.first_handoff)
                 .await;
             crate::wallet::method_answered();
             match waited {

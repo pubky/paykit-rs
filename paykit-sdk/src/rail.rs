@@ -29,7 +29,8 @@
 //! [`RailError::Refused`] is authoritative, and a first handoff it answers is written
 //! failed.
 //!
-//! `FakeRail` (feature `test-support`, tests only) is an in-memory rail for tests.
+//! For tests only (feature `test-support`), `FakeRail` is an in-memory rail, and
+//! `handoff_cases` lists what a rail over a host's payment method must answer of a handoff.
 
 use paykit_lib::bodies::PaymentProof;
 use paykit_lib::identifiers::SettlementId;
@@ -40,6 +41,8 @@ use serde_json::{Map, Value};
 
 #[cfg(feature = "test-support")]
 mod fake;
+#[cfg(feature = "test-support")]
+pub mod handoff_cases;
 
 #[cfg(feature = "test-support")]
 pub use fake::{
@@ -376,12 +379,33 @@ pub struct RailPayment {
     pub user_started: bool,
     /// The original attempt's Allowance record key, if any. It grants no authority.
     pub allowance_record_key: Option<[u8; 32]>,
+    /// Whether this call is the attempt's first handoff, by the payment journal (Paykit spec
+    /// 7.2, "No second execution").
+    ///
+    /// - `true`: no call of [`Rail::pay`] was made for the attempt before. So it is for a new
+    ///   attempt, and for one that waited before its handoff and is funded now.
+    /// - `false`: a resume repeats the handoff, on an idempotent method, as nothing tells what
+    ///   became of the one before. That one may have paid, and may also never have reached the
+    ///   rail, where the app ended just before the call.
+    ///
+    /// It decides what a refusal that comes after the SDK stopped waiting means, so a rail that
+    /// keeps late answers keeps this with the call. A refusal of the first handoff says that no
+    /// payment started, and [`Rail::handoff_answer`] gives it. A refusal of a repeat says
+    /// nothing of the handoff before it, and is never given there. A rail pays a repeat as it
+    /// pays a first handoff, under the same idempotency key. This authorizes nothing, and it
+    /// isn't evidence that an earlier payment exists.
+    pub first_handoff: bool,
 }
 
 impl std::fmt::Debug for RailPayment {
     // The payload and reference stay out of logs.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RailPayment({})", self.endpoint_id)
+        let handoff = if self.first_handoff {
+            "first handoff"
+        } else {
+            "repeat"
+        };
+        write!(f, "RailPayment({}, {handoff})", self.endpoint_id)
     }
 }
 
@@ -733,6 +757,7 @@ pub trait Rail: Send + Sync {
     fn fraction_digits(&self, endpoint_id: &PaymentEndpointIdentifier) -> Option<u32>;
 
     /// Pay, with the attempt ID as the idempotency key (Paykit spec 7.2 step 2).
+    /// [`RailPayment::first_handoff`] says whether the attempt was handed off before.
     ///
     /// # Errors
     ///
@@ -815,8 +840,9 @@ pub trait Rail: Send + Sync {
     /// method refused the attempt's first handoff, so nothing was and nothing will be submitted:
     /// it is recorded as [`Rail::pay`]'s own refusal is, with no payment started, and the
     /// history isn't asked, unless the payment was seen made or running, over which a refusal
-    /// stands no more than a `Failed` does. A method never gives a repeat's refusal here: it
-    /// says nothing of the handoff before it. Any other error is no answer.
+    /// stands no more than a `Failed` does. A method never gives a repeat's refusal here
+    /// ([`RailPayment::first_handoff`]): it says nothing of the handoff before it. Any other
+    /// error is no answer.
     ///
     /// Such an answer, a refusal included, is newer than a read of the history that began before
     /// it came. A method whose [`Rail::pay`] call can outlive the SDK's wait answers such a read
@@ -1017,7 +1043,7 @@ mod tests {
 
     #[test]
     fn test_rail_payment_debug_hides_the_payload() {
-        let payment = RailPayment {
+        let mut payment = RailPayment {
             payer: [1; 32],
             payee: [2; 32],
             endpoint_id: PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
@@ -1030,8 +1056,17 @@ mod tests {
             payment_reference: Some("order-secret".into()),
             user_started: false,
             allowance_record_key: Some([7; 32]),
+            first_handoff: true,
         };
-        assert_eq!(format!("{payment:?}"), "RailPayment(btc-lightning-bolt11)");
+        assert_eq!(
+            format!("{payment:?}"),
+            "RailPayment(btc-lightning-bolt11, first handoff)"
+        );
+        payment.first_handoff = false;
+        assert_eq!(
+            format!("{payment:?}"),
+            "RailPayment(btc-lightning-bolt11, repeat)"
+        );
     }
 
     #[test]
