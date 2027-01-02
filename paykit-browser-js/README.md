@@ -286,8 +286,8 @@ with `Closed` once the wallet closes, and with `app_removed` once the app was re
   backup and restore.
 - A recurring request isn't listed, and can't be sent, previewed or paid. `rejectRequest`,
   `cancelRequest` and `cancelSentRequest` answer `not_found` for it and send nothing. So the user
-  ends such a request in an app that shows it. `payeeActivity` counts those the user sent in
-  `recurringLeftOut`.
+  ends such a request in an app that shows it. `confirmPossiblyCancelled` answers `not_found` too,
+  and the request stays held. `payeeActivity` counts those the user sent in `recurringLeftOut`.
 - There is no npm package, and no test in a real browser. So opening the durable store through these
   functions isn't tested yet: Node has no Origin Private File System.
 - The browser can't read the payment records that moved to the user's Homeserver (Paykit spec 6.1),

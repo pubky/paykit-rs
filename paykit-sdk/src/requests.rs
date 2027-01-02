@@ -4165,12 +4165,14 @@ impl Paykit {
     }
 
     /// The request as the user is about to answer it, for a host that judges it before it calls
-    /// [`Paykit::reject_request`] or [`Paykit::cancel_request`], such as one that answers no
-    /// recurring request. [`Paykit::request`] only reads, and waits while the records aren't
-    /// listed. This call begins as those two do: it makes the first read a restore owes, lists
+    /// [`Paykit::reject_request`], [`Paykit::cancel_request`] or
+    /// [`Paykit::confirm_possibly_cancelled`], such as one that answers no recurring request.
+    /// [`Paykit::request`] only reads, and waits while the records aren't listed. This call begins
+    /// as the rejection and the cancellation do: it makes the first read a restore owes, lists
     /// the records if they aren't listed, and reads a request the app doesn't hold from the
-    /// Dispatch. So it refuses no request for a reason that they would overcome. It records no
-    /// answer and sends the payee none.
+    /// Dispatch. So it refuses no request for a reason that those two would overcome. The
+    /// confirmation by itself does none of this, so before one, this call may add a wait for the
+    /// listing. It records no answer and sends the payee none.
     ///
     /// # Errors
     ///

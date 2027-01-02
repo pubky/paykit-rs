@@ -15,8 +15,8 @@ use crate::exports::tests::{in_time, run};
 use crate::host::tests::js;
 use crate::input::{bytes_text, pubky_id_text};
 use crate::test_world::{
-    may_be_paid, priced_draft, received, say_it_failed, send, World, BOLT11, PAYLOAD,
-    PUBLIC_PAYLOAD,
+    may_be_paid, priced_draft, received, recurring_draft, say_it_failed, send, World, BOLT11,
+    PAYLOAD, PUBLIC_PAYLOAD,
 };
 
 /// What the payment method answers once it paid.
@@ -461,6 +461,26 @@ async fn test_exports_only_the_hold_shown_now_is_confirmed_as_possibly_cancelled
     )
     .await;
     assert_eq!(told, json!(["held_after_restore", false, true, null]));
+}
+
+#[wasm_bindgen_test]
+async fn test_exports_recurring_request_is_not_found_and_gives_no_hold_to_confirm() {
+    let (mut world, driver) = paying(&format!("() => ({PAID})"), "{}").await;
+    let payer = world.payer.identity().public();
+    world.request = in_time(send(&mut world.shop, payer, recurring_draft())).await;
+    in_time(driver.receive()).await.unwrap();
+    world.miss_a_message();
+    let told = on_page(
+        &world,
+        &page(driver),
+        "await w.receive();
+        // The one-time request, whose hold has the only `ref` a page gets.
+        const [{ held }] = (await w.requests()).entries;
+        const error = await refused(w.confirmPossiblyCancelled(id, held.ref));
+        return [held.code, error.code, error.refusal?.ref ?? null];",
+    )
+    .await;
+    assert_eq!(told, json!(["held_after_restore", "not_found", null]));
 }
 
 #[wasm_bindgen_test]
