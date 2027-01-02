@@ -1,0 +1,51 @@
+# @synonymdev/paykit-browser
+
+The start of the npm package for Paykit in a browser. It has the TypeScript types of what the crate
+[`paykit-browser-js`](../paykit-browser-js/README.md) gives a page and takes from it, and of each of
+its calls.
+
+**It can't be used yet, and isn't published.** It has no code that runs a wallet: no worker, no client
+for the page, no Homeserver reader and no WebAssembly module. `"private": true` in `package.json` makes
+npm refuse to publish it.
+
+What each call does, and what a page must do around it, is in the README of `paykit-browser-js` and in
+the docs of the types:
+
+| File | What it has |
+| --- | --- |
+| [`src/calls.ts`](src/calls.ts) | the functions that give a wallet, the wallet's calls, and the names of their arguments |
+| [`src/types/host.ts`](src/types/host.ts) | what the host gives a wallet: its store, its Homeserver reader and its payment method |
+| [`src/types/inputs.ts`](src/types/inputs.ts) | the objects that a page passes to a call |
+| [`src/types/answers.ts`](src/types/answers.ts) | what the calls answer, and their errors |
+
+## Keep the types right
+
+The types are written by hand, and the Rust tests of `paykit-browser-js` hold them to the crate:
+
+- They write samples of every object that crosses to `test/answers.gen.ts` and `test/inputs.gen.ts`.
+  The compiler checks the types against those. Never edit the two files by hand.
+- They compare the calls and arguments in `src/calls.ts` with those the crate exports, and the names in
+  `src/types/host.ts` with those it reads and writes.
+
+After a change of what crosses, the Rust tests fail until the samples are written again. From the root
+of the repository:
+
+```bash
+PAYKIT_BROWSER_WRITE_SHAPES=1 cargo test --locked -p paykit-browser-js --lib
+```
+
+Then run the checks below, and change the types and their docs until they pass.
+
+## Check it
+
+With the Node version in `.nvmrc`, in this folder:
+
+```bash
+npm ci --ignore-scripts
+npm run typecheck
+npm run lint
+npm test
+```
+
+The `Browser` workflow (`.github/workflows/browser.yml`) runs the same. The Rust tests run with
+`cargo test --locked -p paykit-browser-js`.
