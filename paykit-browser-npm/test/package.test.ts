@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import { VERSION } from "../src/index.js";
 
 // The tests run compiled, from test-out/test.
@@ -73,8 +75,33 @@ function exportProblems({ exports }: Manifest, built: ReadonlySet<string>): stri
 /** The files that the build makes of each source, as `exports` names them. */
 function builtFiles(): Set<string> {
   const sources = readdirSync(new URL("src/", packageRoot), { encoding: "utf8", recursive: true });
-  const names = sources.filter((file) => file.endsWith(".ts")).map((file) => file.slice(0, -3));
+  // A declaration among the sources is only read.
+  const compiled = sources.filter((file) => /(?<!\.d)\.ts$/.test(file));
+  const names = compiled.map((file) => file.slice(0, -3));
   return new Set(names.flatMap((name) => [`./dist/${name}.js`, `./dist/${name}.d.ts`]));
+}
+
+/** The declarations that the build makes, by their path in dist. */
+function declarations(): Map<string, string> {
+  const root = fileURLToPath(packageRoot);
+  const read = ts.readConfigFile(`${root}tsconfig.build.json`, (path) => ts.sys.readFile(path));
+  const { fileNames, options } = ts.parseJsonConfigFileContent(read.config, ts.sys, root);
+  const program = ts.createProgram(fileNames, { ...options, emitDeclarationOnly: true });
+  const made = new Map<string, string>();
+  program.emit(undefined, (path, text) => made.set(path.slice(`${root}dist/`.length), text));
+  return made;
+}
+
+/** The files that declarations import and that aren't among them. */
+function missingImports(made: ReadonlyMap<string, string>): string[] {
+  const missing = [];
+  for (const [path, text] of made) {
+    for (const [, from] of text.matchAll(/(?:from |import\()"(.+?)"/g)) {
+      const file = new URL(from ?? "", `file:///${path}`).pathname.slice(1).replace(/\.js$/, ".d.ts");
+      if (!made.has(file)) missing.push(`${path}: ${from}`);
+    }
+  }
+  return missing;
 }
 
 test("every version is that of the workspace", () => {
@@ -143,4 +170,19 @@ test("an export without its files is found", () => {
   assert.deepEqual(broken({ ".": { types } }), [". default"]);
   assert.deepEqual(broken({ ".": code }), [". types"]);
   assert.deepEqual(broken({ "./package.json": "./a.json" }), ["./package.json types", "./a.json"]);
+});
+
+test("a declaration needs no file that the build doesn't make", () => {
+  const made = declarations();
+  assert(made.has("index.d.ts") && made.has("worker.d.ts"));
+  assert.deepEqual(missingImports(made), []);
+});
+
+test("a declaration that needs another file is found", () => {
+  const made = (text: string) => new Map([["a/b.d.ts", text], ["c.d.ts", ""]]);
+  assert.deepEqual(missingImports(made('export type * from "../c.js";')), []);
+  const other = 'export type * from "./c.js";';
+  assert.deepEqual(missingImports(made(other)), ["a/b.d.ts: ./c.js"]);
+  const inline = 'export declare const c: import("../d.js").D;';
+  assert.deepEqual(missingImports(made(inline)), ["a/b.d.ts: ../d.js"]);
 });
