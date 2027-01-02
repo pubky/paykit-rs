@@ -57,6 +57,9 @@ impl JsWallet {
     /// codes say how the request stands, such as `already_paid`, or `payment_in_progress` while a
     /// payment of it is being made.
     ///
+    /// A recurring request is `not_found`, as for `request`, and nothing is sent. The user ends it in
+    /// an app that shows it.
+    ///
     /// When the Dispatch gives no answer, the error names the batch in `keptBatch`. The wallet sends it
     /// again by itself, so don't make the call again.
     #[wasm_bindgen(js_name = rejectRequest)]
@@ -69,6 +72,9 @@ impl JsWallet {
     /// Cancel the request `id`, also one that is accepted already. Resolves as `rejectRequest` does.
     /// It takes back no payment: while one is being made or may have been, it rejects with
     /// `payment_in_progress` or `may_be_paid_reconcile`.
+    ///
+    /// A recurring request is `not_found` here too, and its subscription goes on. The user ends it in an
+    /// app that shows it.
     #[wasm_bindgen(js_name = cancelRequest)]
     pub fn cancel_request(&self, id: &JsValue, reason: &JsValue) -> Promise {
         let call = answer_of(id, reason)

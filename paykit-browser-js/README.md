@@ -202,6 +202,9 @@ with `Closed` once the wallet closes, and with `app_removed` once the app was re
 
 - Requesting a payment, recurring requests, Allowances, payments without a request, and the user's
   decision on a payment that stays uncertain aren't exported yet.
+- A recurring request isn't listed, and can't be previewed or paid. `rejectRequest` and
+  `cancelRequest` answer `not_found` for its ID and send nothing. So the user ends such a request in
+  an app that shows it.
 - There is no npm package, and no test in a real browser. So opening the durable store through these
   functions isn't tested yet: Node has no Origin Private File System.
 - The browser can't read the payment records that moved to the user's Homeserver (Paykit spec 6.1),

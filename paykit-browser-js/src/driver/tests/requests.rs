@@ -119,15 +119,21 @@ async fn test_driver_pays_only_the_destination_that_was_shown() {
     assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
 }
 
-#[tokio::test]
-async fn test_driver_recurring_request_is_left_out_and_is_no_one_time_request() {
-    let mut p = Payer::new().await;
+/// Have the payee of `p` ask for 0.001 btc a month, and the wallet receive that.
+async fn receive_a_recurring_request(p: &mut Payer) -> RequestRef {
     let rule = AnchoredRule::new(START_MS, 1, Unit::Month).unwrap();
     let schedule = Recurrence::new(rule, START_MS, None).unwrap();
     let payer = p.world.payer.identity().public();
     let recurring = draft(amount("btc", "0.001")).with_recurrence(schedule);
     let recurring = send(&mut p.world.shop, payer, recurring).await;
     p.driver.receive().await.unwrap();
+    recurring
+}
+
+#[tokio::test]
+async fn test_driver_recurring_request_is_left_out_and_is_no_one_time_request() {
+    let mut p = Payer::new().await;
+    let recurring = receive_a_recurring_request(&mut p).await;
 
     let listed = p.driver.requests().await.unwrap().entries;
     let listed: Vec<RequestRef> = listed.iter().map(|view| view.request).collect();
@@ -140,6 +146,32 @@ async fn test_driver_recurring_request_is_left_out_and_is_no_one_time_request() 
     assert_eq!(code(p.driver.request(unknown).await), "not_found");
     let one_time = p.driver.request(p.world.request).await.unwrap();
     assert_eq!(one_time.request, p.world.request);
+}
+
+#[tokio::test]
+async fn test_driver_recurring_request_is_neither_answered_nor_paid() {
+    let mut p = Payer::new().await;
+    let recurring = receive_a_recurring_request(&mut p).await;
+    let d = &p.driver;
+    // As the SDK shows it, which the driver doesn't.
+    let shown =
+        || d.read(move |wallet| Box::pin(async move { Ok(wallet.request(&recurring).await?) }));
+    let before = shown().await.unwrap();
+    assert!(before.recurring);
+    assert_eq!(before.status, RequestStatus::Open);
+
+    assert_eq!(code(d.reject_request(recurring, None).await), "not_found");
+    assert_eq!(code(d.cancel_request(recurring, None).await), "not_found");
+    let preview = d.request_destination_preview(recurring, no_choices());
+    assert_eq!(code(preview.await), "recurring");
+    let paid = d.pay_request(recurring, no_choices()).await.unwrap();
+    assert_eq!(code(paid.outcome), "recurring");
+
+    assert!(shown().await.unwrap() == before);
+    assert!(d.payments().await.unwrap().is_empty());
+    assert_eq!(p.host.method.paid_for(), []);
+    d.flush().await.unwrap();
+    assert_eq!(received(&mut p.world.shop).await, [""; 0]);
 }
 
 #[tokio::test]
