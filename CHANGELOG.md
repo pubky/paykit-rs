@@ -16,6 +16,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `handoff_cases` lists what the rail must answer about a handoff in each situation, and `payment`
   makes the `RailPayment` to call its `pay` with. It needs the feature `test-support`.
 
+### The wallet
+
+- While the Dispatch holds a newer entry of an Allowance that the wallet can't take yet, the
+  Allowance is no longer shown as agreed to. Nothing was paid under it then before either. It shows
+  as agreed to again once the wallet has taken the entry.
+
 ## [0.2.0-rc25] - 2027-01-02
 
 Twenty-fifth published build of Paykit v0.2, for integration work. It is not the launch build.
