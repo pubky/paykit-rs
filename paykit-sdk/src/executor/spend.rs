@@ -350,8 +350,8 @@ pub(crate) fn standing(app: &Paykit, view: &AllowanceView, consent: ConsentState
         None => return Standing::Temporary(read_again("the deny list isn't known")),
     }
     // A known wait comes first: confirming wouldn't lift it.
-    // A missed item or a record not held as executing needs: a flagged record can stay so,
-    // so it is shown, not waited on.
+    // A missed item or a record not held as executing needs: one whose newer write this app
+    // refused or couldn't take can stay so, so it is shown, not waited on.
     if let ConsentState::Waiting(why) = consent {
         return Standing::Temporary(why);
     }

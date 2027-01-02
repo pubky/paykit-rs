@@ -836,6 +836,55 @@ async fn test_allowance_refusals_view_flag_matches_the_payment_refusal() {
     assert!(!shown && paid == Err(Refusal::AllowanceEnded), "{paid:?}");
 }
 
+/// Another own app writes the Allowance's record while the wallet can't look that app up. The
+/// wallet still reads the value before that write, and execution refuses the record: shown by that
+/// value alone, the Allowance would read as consented while nothing is paid under it (Paykit
+/// spec 8.3, "Executor").
+#[tokio::test]
+async fn test_allowance_refusals_view_isnt_consented_under_a_write_not_taken() {
+    let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    w.rail.set_history_payer(payer.identity());
+    let request = Box::pin(one_time(&w, &mut shop, &mut payer, "1")).await;
+    let view = payer.allowance(&key).await.unwrap();
+    assert!(view.consented);
+    let target = crate::allowances::allowances_target(&w.bob_id(), &view.allowance_id);
+    let held = payer.app().shared_record(&key).await.unwrap().unwrap();
+    let value = held.content.value().unwrap().to_vec();
+    let scopes = AppScopes::new().pay().allowance().build().unwrap();
+    let mut tool = Box::pin(crate::allowances::alice_app(&w, "tool", scopes)).await;
+    Box::pin(crate::allowances::write_record(
+        &mut tool,
+        &target,
+        Some(&value),
+    ))
+    .await;
+
+    // The wallet hasn't read of the new app yet, and no Homeserver answers.
+    w.homeserver.set_down(true);
+    payer.app_mut().read_record_fresh(&target).await.unwrap();
+    let held = payer.app().shared_record(&key).await.unwrap().unwrap();
+    assert!(held.not_taken && !held.flagged);
+    assert_eq!(held.content.value(), Some(value.as_slice()));
+    let view = payer.allowance(&key).await.unwrap();
+    assert!(!view.consented && !view.confirmation_needed, "{view:?}");
+    let paid = refused(Box::pin(payer.pay_under_allowance(&request, &key)).await);
+    assert!(
+        matches!(
+            paid,
+            Refusal::HeldForUser(paykit_sdk::HeldForUserReason::AllowanceExecutionHeld(_))
+        ),
+        "{paid:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+
+    // The next read brings the new app, and the write is taken: the consent counts again.
+    w.homeserver.set_down(false);
+    Box::pin(payer.receive(None)).await.unwrap();
+    let held = payer.app().shared_record(&key).await.unwrap().unwrap();
+    assert!(!held.not_taken && !held.flagged);
+    assert!(payer.allowance(&key).await.unwrap().consented);
+}
+
 #[tokio::test]
 async fn test_allowance_refusals_view_flag_is_off_for_a_conflicted_one() {
     let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
