@@ -4,7 +4,8 @@ The Swift package, the Android AAR and the React Native npm package use the
 version in the root Cargo.toml. Build the Swift package and the AAR from a clean
 checkout on macOS; the npm package is built by its publish workflow. Fetch the
 tags and check GitHub Releases, GitHub Packages and npm for the next unused
-version.
+version. The npm package for browsers in `paykit-browser-npm` has the same
+version, and isn't published.
 
 A release, its tag and a package publication are the maintainers' decision.
 Nothing here runs by itself: the build scripts change only your checkout. Two
@@ -95,11 +96,12 @@ Add `--rc` to a patch or minor bump to start that version at `-rc1`. The build
 refuses a version that doesn't come after the current one, such as a candidate
 of a version already final.
 The workspace crates inherit the workspace version. The build updates the exact
-workspace dependency, lockfile, Android version and the React Native package's
+workspace dependency, lockfile, Android version, the React Native package's
 version in `paykit-react-native/package.json`, `package-lock.json` and
-`example/package-lock.json` together, and stops if any of them isn't the
-current version. After both builds succeed, a release build writes
-`Package.swift` at the repository root from
+`example/package-lock.json`, and the browser package's version in
+`paykit-browser-npm/package.json`, `package-lock.json` and `src/version.ts`
+together, and stops if any of them isn't the current version. After both builds
+succeed, a release build writes `Package.swift` at the repository root from
 `paykit-ffi/swift/Package.release.swift`, with the release tag and the archive's
 checksum, and copies the prepared Paykit.swift and WalletRedaction.swift into
 `paykit-ffi/bindings/ios/`, where that package reads them. If either build fails,
@@ -161,8 +163,9 @@ minification. An app that minifies should run its own build against the AAR.
    the workspace format, Clippy, test and documentation checks.
 2. Stage Cargo.toml, Cargo.lock, CHANGELOG.md, Package.swift, the Android
    gradle.properties, the React Native package.json and package-lock.json,
-   paykit-react-native/example/package-lock.json, and both generated Swift
-   files. Create a signed commit with `git commit -S`.
+   paykit-react-native/example/package-lock.json, the package.json,
+   package-lock.json and src/version.ts of paykit-browser-npm, and both
+   generated Swift files. Create a signed commit with `git commit -S`.
 3. Verify the signatures of all commits in the PR range before pushing the
    release branch. Check GitHub verifies every commit and wait for package CI.
 4. On the approved release commit, create a fresh signed tag using

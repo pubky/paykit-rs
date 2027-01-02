@@ -53,6 +53,19 @@ updates:
           - version-update:semver-major
 
   - package-ecosystem: npm
+    directory: /paykit-browser-npm
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      # typescript-eslint accepts only some versions of TypeScript, so a new
+      # major waits until it accepts that one.
+      - dependency-name: "typescript"
+        update-types:
+          - version-update:semver-major
+
+  - package-ecosystem: npm
     directory: /paykit-browser/rig
     # The browser test rig pins Playwright exactly. No other file states the
     # version: CI installs the browser builds that the locked version names.

@@ -68,6 +68,8 @@ manifests=(
     Cargo.toml Cargo.lock paykit-ffi/bindings/android/gradle.properties
     paykit-react-native/package.json paykit-react-native/package-lock.json
     paykit-react-native/example/package-lock.json
+    paykit-browser-npm/package.json paykit-browser-npm/package-lock.json
+    paykit-browser-npm/src/version.ts
 )
 finish() {
     if [[ $restore == true ]]; then
@@ -103,7 +105,11 @@ gradle = Path("paykit-ffi/bindings/android/gradle.properties")
 npm = Path("paykit-react-native/package.json")
 npm_lock = Path("paykit-react-native/package-lock.json")
 example_lock = Path("paykit-react-native/example/package-lock.json")
-files = {path: path.read_text() for path in (cargo, lock, gradle, npm, npm_lock, example_lock)}
+browser = Path("paykit-browser-npm/package.json")
+browser_lock = Path("paykit-browser-npm/package-lock.json")
+browser_version = Path("paykit-browser-npm/src/version.ts")
+paths = (cargo, lock, gradle, npm, npm_lock, example_lock, browser, browser_lock, browser_version)
+files = {path: path.read_text() for path in paths}
 workspace = tomllib.loads(files[cargo])["workspace"]
 old = workspace["package"]["version"]
 number = r"(0|[1-9][0-9]*)"
@@ -149,15 +155,19 @@ for member in workspace["members"]:
     entry = f'[[package]]\nname = "{package["name"]}"\nversion = "%s"\n'
     replace(lock, entry % old, entry % new)
 replace(gradle, f"\nversion={old}\n", f"\nversion={new}\n")
-# The React Native package's version, and its two copies in the lockfile.
-name = json.loads(files[npm])["name"]
-top = '{\n  "name": "%s",\n  "version": "%%s",\n' % name
-root = '"": {\n      "name": "%s",\n      "version": "%%s",\n' % name
-for path, entry in ((npm, top), (npm_lock, top), (npm_lock, root)):
-    replace(path, entry % old, entry % new)
-# The example app's lock entry for the packed package, which
+# The version of each npm package, and its two copies in the lockfile.
+for package, package_lock in ((npm, npm_lock), (browser, browser_lock)):
+    name = json.loads(files[package])["name"]
+    top = '{\n  "name": "%s",\n  "version": "%%s",\n' % name
+    root = '"": {\n      "name": "%s",\n      "version": "%%s",\n' % name
+    for path, entry in ((package, top), (package_lock, top), (package_lock, root)):
+        replace(path, entry % old, entry % new)
+# The browser package's version, as its code has it.
+constant = '\nexport const VERSION = "%s";\n'
+replace(browser_version, constant % old, constant % new)
+# The example app's lock entry for the packed React Native package, which
 # `npm run example:refresh` would otherwise rewrite.
-packed = '"node_modules/%s": {\n      "version": "%%s",\n' % name
+packed = '"node_modules/%s": {\n      "version": "%%s",\n' % json.loads(files[npm])["name"]
 replace(example_lock, packed % old, packed % new)
 if release == "true":
     print(f"Building v{new} from v{old}", flush=True)

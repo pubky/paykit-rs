@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist",
+    "noEmit": false,
+    "declaration": true,
+    // A browser has none of Node's globals, so a source that uses one doesn't compile.
+    "types": []
+  },
+  "include": ["src"]
+}

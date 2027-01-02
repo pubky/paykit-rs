@@ -1,0 +1,12 @@
+# Dependencies
+node_modules/
+
+# What `tsc -p tsconfig.build.json` writes
+dist/
+
+# The compiled sources and tests that `npm test` runs
+test-out/
+
+# Tooling
+.DS_Store
+*.tgz
