@@ -784,7 +784,7 @@ async fn test_events_have_the_families_names_and_fields_of_the_other_bindings() 
     );
     // So their names are checked in the source.
     let source = include_str!("../src/views/event.rs");
-    let (_, families) = source.split_once("    families! {\n").unwrap();
+    let (_, families) = source.split_once("\nfamilies! {\n").unwrap();
     for (family, name) in unbuilt {
         let (_, events) = families.split_once(&format!("{family} {{")).unwrap();
         let (events, _) = events.split_once('}').unwrap();

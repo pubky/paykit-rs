@@ -11,6 +11,7 @@ use pubky_dispatch_client::app::{
 use pubky_dispatch_core::http::NoticeReason;
 use serde::Serialize;
 
+use super::case_names;
 use super::error::ErrorView;
 use crate::input::{bytes_text, event_id_text, pubky_id_text, WholeNumber};
 
@@ -45,52 +46,60 @@ impl From<AppEvent> for EventView {
     }
 }
 
-/// The family of an event in the Swift and Kotlin bindings, and its name there.
+/// The function that gives the family of an event in the Swift and Kotlin bindings and its name there,
+/// and the list of every pair it gives.
 macro_rules! families {
-    ($event:expr, $($family:ident { $($name:ident),+ $(,)? })+) => {
-        match $event {
-            $($(AppEvent::$name { .. } => (stringify!($family), stringify!($name)),)+)+
-            _ => ("Other", "Other"),
+    ($($family:ident { $($name:ident),+ $(,)? })+) => {
+        fn family_and_name(event: &AppEvent) -> (&'static str, &'static str) {
+            match event {
+                $($(AppEvent::$name { .. } => (stringify!($family), stringify!($name)),)+)+
+                _ => OTHER,
+            }
         }
+
+        /// The families and names that [`family_and_name`] gives.
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        pub(super) const EVENTS: &[(&str, &str)] =
+            &[$($((stringify!($family), stringify!($name)),)+)+ OTHER];
     };
 }
 
-fn family_and_name(event: &AppEvent) -> (&'static str, &'static str) {
-    families! {
-        event,
-        Inbox {
-            MessageReceived, MessageDropped, Duplicate, Held, ProtocolDeferred, StoreFailing,
-            Parked, EffectRefused, EffectUncertain, ReleasedDuplicate, StoredEntryDropped,
-            Unparked, Unopenable, Unreadable, OwedCallHeld, HeldCursorAhead, Missed,
-            ContinuityUnverified,
-        }
-        Delivery {
-            MessageAccepted, MessageUndelivered, DeliveryUnknown, UnreachableApp, ResendAfterLoss,
-            KeptBatchApplied, KeptBatchSignedAgain, KeptBatchesWaiting, KeptBatchDropped,
-            BatchRefused, LocalWritesRefused, PushRegistered, PushRemoved,
-        }
-        Record {
-            RecordChanged, WriteNotTaken, RecordShownOlder, WriteFlagged, RecordUncheckable,
-            SeenMarksIncomplete, RecordDivergent, PutBackWaits, PutBackRefused, ClaimChanged,
-            ClaimPinDiffers, AttemptDropped, AttemptNotHeld,
-        }
-        Key {
-            Rotated, RotationLost, KeysDeleted, AwaitingDeviceSync, AwaitingKeys, ReopeningOwed,
-            KeysThrough, BundlePartSkipped, FullBundleRequested, ListingWaitsForKey,
-            ReceiveKeyRolledBack, KeysDestroyed,
-        }
-        Account {
-            Alarm, AlarmEnded, RegisteredElsewhere, IdentityUpdated, RenewalSeen, CertificateTaken,
-            MemberDropped, MemberChanged, CertificateRefused, RecordPublishFailed, RecordEditsHeld,
-            RecordBaseUnread, OwnRecordConflict, Removed, Left, AccountGone, AccountBack, ClockSkew,
-            PeerEquivocation, DenyListChangeRefused, ListsUnverified, ListsDiffer,
-        }
-        Recovery {
-            RecoveryRequired, RecoveryNoticeCleared, BackupRefused, RestoreLeftBehind,
-            MessagesHeldAtRestore, ProviderChanged, ProviderFollowed, ProviderChangeSuperseded,
-            Moved, MoveCancelled, ProviderLost, ProviderRecovered, RecoveryDenyListFull,
-            EvidenceUploaded, EvidenceRefused,
-        }
+/// An event this version doesn't know.
+const OTHER: (&str, &str) = ("Other", "Other");
+
+families! {
+    Inbox {
+        MessageReceived, MessageDropped, Duplicate, Held, ProtocolDeferred, StoreFailing,
+        Parked, EffectRefused, EffectUncertain, ReleasedDuplicate, StoredEntryDropped,
+        Unparked, Unopenable, Unreadable, OwedCallHeld, HeldCursorAhead, Missed,
+        ContinuityUnverified,
+    }
+    Delivery {
+        MessageAccepted, MessageUndelivered, DeliveryUnknown, UnreachableApp, ResendAfterLoss,
+        KeptBatchApplied, KeptBatchSignedAgain, KeptBatchesWaiting, KeptBatchDropped,
+        BatchRefused, LocalWritesRefused, PushRegistered, PushRemoved,
+    }
+    Record {
+        RecordChanged, WriteNotTaken, RecordShownOlder, WriteFlagged, RecordUncheckable,
+        SeenMarksIncomplete, RecordDivergent, PutBackWaits, PutBackRefused, ClaimChanged,
+        ClaimPinDiffers, AttemptDropped, AttemptNotHeld,
+    }
+    Key {
+        Rotated, RotationLost, KeysDeleted, AwaitingDeviceSync, AwaitingKeys, ReopeningOwed,
+        KeysThrough, BundlePartSkipped, FullBundleRequested, ListingWaitsForKey,
+        ReceiveKeyRolledBack, KeysDestroyed,
+    }
+    Account {
+        Alarm, AlarmEnded, RegisteredElsewhere, IdentityUpdated, RenewalSeen, CertificateTaken,
+        MemberDropped, MemberChanged, CertificateRefused, RecordPublishFailed, RecordEditsHeld,
+        RecordBaseUnread, OwnRecordConflict, Removed, Left, AccountGone, AccountBack, ClockSkew,
+        PeerEquivocation, DenyListChangeRefused, ListsUnverified, ListsDiffer,
+    }
+    Recovery {
+        RecoveryRequired, RecoveryNoticeCleared, BackupRefused, RestoreLeftBehind,
+        MessagesHeldAtRestore, ProviderChanged, ProviderFollowed, ProviderChangeSuperseded,
+        Moved, MoveCancelled, ProviderLost, ProviderRecovered, RecoveryDenyListFull,
+        EvidenceUploaded, EvidenceRefused,
     }
 }
 
@@ -426,14 +435,7 @@ impl EventFieldsView {
                 accepts_changed,
             },
             AppEvent::RecordBaseUnread { cause, .. } => Self::RecordBaseUnread {
-                cause: super::case_name!(
-                    cause,
-                    RecordBaseCause {
-                        EntryUnverified,
-                        CertificateRefused,
-                        OtherCertificate,
-                    }
-                ),
+                cause: record_base_cause(cause),
             },
             AppEvent::ListsUnverified {
                 kept,
@@ -445,11 +447,7 @@ impl EventFieldsView {
                 kept: kept.into(),
                 replies: replies.into(),
                 contributed,
-                left_out: match left_out {
-                    ListsLeftOut::Nothing => "Nothing",
-                    ListsLeftOut::KeptAndReplies => "KeptAndReplies",
-                    ListsLeftOut::Everything => "Everything",
-                },
+                left_out: lists_left_out(left_out),
             },
             AppEvent::ListsDiffer {
                 added,
@@ -482,6 +480,31 @@ impl EventFieldsView {
             },
             _ => return None,
         })
+    }
+}
+
+case_names! {
+    fn record_base_cause(RecordBaseCause) in RECORD_BASE_CAUSES {
+        EntryUnverified,
+        CertificateRefused,
+        OtherCertificate,
+        _ => "Other",
+    }
+}
+
+case_names! {
+    fn lists_left_out(ListsLeftOut) in LISTS_LEFT_OUT {
+        Nothing,
+        KeptAndReplies,
+        Everything,
+    }
+}
+
+case_names! {
+    fn recovery_reason(NoticeReason) in RECOVERY_REASONS {
+        Behind,
+        Fork,
+        MarkLost,
     }
 }
 
@@ -715,11 +738,7 @@ impl From<RecoveryNotice> for RecoveryNoticeView {
     fn from(notice: RecoveryNotice) -> Self {
         Self {
             generation: notice.generation.into(),
-            reason: notice.reason.map(|reason| match reason {
-                NoticeReason::Behind => "Behind",
-                NoticeReason::Fork => "Fork",
-                NoticeReason::MarkLost => "MarkLost",
-            }),
+            reason: notice.reason.map(recovery_reason),
             permanent: notice.permanent,
             first_seen_ms: notice.first_seen_ms.into(),
             service_time_ms: notice.service_time_ms.into(),

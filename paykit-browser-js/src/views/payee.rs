@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use super::delivery::MessageDeliveryView;
 use super::request::{deadline_ms, side_name, ConversionView};
-use super::{case_name, identifiers, json_text, ActivityListView, AmountView, RequestIdView};
+use super::{case_names, identifiers, json_text, ActivityListView, AmountView, RequestIdView};
 use crate::input::{bytes_text, pubky_id_text, WholeNumber};
 
 /// A Payment Request that was sent. Never send a second one for it, whatever its `delivery`.
@@ -124,17 +124,7 @@ impl From<PayeeActivity> for PayeeRequestView {
             amount: entry.amount.as_ref().map(Into::into),
             label: entry.label,
             attempt_id: entry.attempt_id.map(|attempt| attempt.to_text()),
-            status: case_name!(
-                entry.status,
-                PayeeStatus {
-                    Requested,
-                    Accepted,
-                    Rejected,
-                    Cancelled,
-                    ProofReceived,
-                    Receipted,
-                }
-            ),
+            status: payee_status(entry.status),
             stop_reason: entry.stop_reason,
             stopped_by: entry.stopped_by.map(side_name),
             divergent: entry.divergent,
@@ -149,6 +139,18 @@ impl From<PayeeActivity> for PayeeRequestView {
             conversion: entry.conversion.map(Into::into),
             metadata_json: entry.metadata.map(json_text),
         }
+    }
+}
+
+case_names! {
+    fn payee_status(PayeeStatus) in PAYEE_STATUSES {
+        Requested,
+        Accepted,
+        Rejected,
+        Cancelled,
+        ProofReceived,
+        Receipted,
+        _ => "Other",
     }
 }
 

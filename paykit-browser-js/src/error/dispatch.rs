@@ -174,26 +174,27 @@ fn service_category(code: ErrorCode) -> Category {
     }
 }
 
+/// The limit names of Dispatch wire 9.3.
+pub(crate) const QUOTA_LIMITS: [&str; 13] = [
+    "inbox",
+    "sender_share",
+    "storage",
+    "record_keys",
+    "claims",
+    "claim_share",
+    "attempts",
+    "open_attempts",
+    "kept_peers",
+    "reply_peers",
+    "deny",
+    "invite_codes",
+    "connect_requests",
+];
+
 /// A limit name of Dispatch wire 9.3, as this crate's own text: a name the answer gives that
 /// isn't one of them is never passed on, since the answer's text is the service's.
 fn known_quota_limit(limit: &str) -> Option<&'static str> {
-    [
-        "inbox",
-        "sender_share",
-        "storage",
-        "record_keys",
-        "claims",
-        "claim_share",
-        "attempts",
-        "open_attempts",
-        "kept_peers",
-        "reply_peers",
-        "deny",
-        "invite_codes",
-        "connect_requests",
-    ]
-    .into_iter()
-    .find(|known| *known == limit)
+    QUOTA_LIMITS.into_iter().find(|known| *known == limit)
 }
 
 /// The case a full quota calls for, by the limit the answer names and what frees it (Dispatch

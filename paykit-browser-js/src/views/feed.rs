@@ -2,6 +2,7 @@
 
 use serde::Serialize;
 
+use super::case_names;
 use super::error::ErrorView;
 use super::receive::ReceiveReportView;
 use crate::feed::{FeedEnd, FeedRead};
@@ -27,12 +28,12 @@ impl FeedReadView {
     }
 }
 
-/// How the loop ended: `Stopped`, `NotTaken` or `AlreadyFollowed` ([`FeedEnd`]).
-pub fn feed_end(end: FeedEnd) -> &'static str {
-    match end {
-        FeedEnd::Stopped => "Stopped",
-        FeedEnd::NotTaken => "NotTaken",
-        FeedEnd::AlreadyFollowed => "AlreadyFollowed",
+case_names! {
+    /// How the loop ended: `Stopped`, `NotTaken` or `AlreadyFollowed` ([`FeedEnd`]).
+    pub fn feed_end(FeedEnd) in FEED_ENDS {
+        Stopped,
+        NotTaken,
+        AlreadyFollowed,
     }
 }
 

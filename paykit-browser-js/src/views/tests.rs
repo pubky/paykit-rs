@@ -38,6 +38,7 @@ use crate::test_world::{
     may_be_paid, priced_draft, send, send_request, world, World, BOLT11, PAYLOAD,
 };
 
+mod answers;
 mod payees;
 mod payments;
 

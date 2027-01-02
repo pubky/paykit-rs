@@ -1,7 +1,9 @@
 //! What the native tests of several modules share.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::{env, fs};
 
 use futures_channel::oneshot;
 use paykit_sdk::rail::ProofCheck;
@@ -22,6 +24,46 @@ use crate::method::{EndpointSupport, HostRail, PaymentMethod};
 use crate::own_dispatch::OwnDispatch;
 use crate::runtime::{within, Runtime};
 use crate::test_world::BOLT11;
+
+/// Check that `text` is the file `name` in `paykit-browser-npm/test`, which the TypeScript tests read.
+/// With `PAYKIT_BROWSER_WRITE_SHAPES=1` in the environment it is written instead.
+pub(crate) fn assert_written(name: &str, text: &str) {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../paykit-browser-npm/test");
+    let asked = env::var("PAYKIT_BROWSER_WRITE_SHAPES").ok();
+    write_or_check(&folder.join(name), text, asked.as_deref());
+}
+
+fn write_or_check(file: &Path, text: &str, asked: Option<&str>) {
+    let text =
+        format!("// Written by the tests of paykit-browser-js. Never edit it by hand.\n{text}");
+    if asked == Some("1") {
+        return fs::write(file, text).unwrap();
+    }
+    // Not `assert_eq!`, which would print both files.
+    assert!(
+        fs::read_to_string(file).is_ok_and(|written| written == text),
+        "{} isn't what this crate gives. Write it again, and fix the types of the package: \
+         PAYKIT_BROWSER_WRITE_SHAPES=1 cargo test --locked -p paykit-browser-js --lib",
+        file.display()
+    );
+}
+
+#[test]
+fn test_testing_file_that_is_old_or_missing_is_refused_and_written_only_if_asked() {
+    let file = env::temp_dir().join(format!("paykit-browser-js-{}.ts", std::process::id()));
+    let refused = |text: &str, asked: Option<&str>| {
+        let check = std::panic::catch_unwind(|| write_or_check(&file, text, asked));
+        let message = *check.unwrap_err().downcast::<String>().unwrap();
+        assert!(message.contains("PAYKIT_BROWSER_WRITE_SHAPES=1 cargo test"));
+    };
+    refused("old", None);
+    refused("old", Some("0"));
+    assert!(!file.exists());
+    write_or_check(&file, "old", Some("1"));
+    refused("new", None);
+    write_or_check(&file, "old", None);
+    fs::remove_file(&file).unwrap();
+}
 
 /// A timer whose waits are over at once.
 pub(crate) struct NoWait;

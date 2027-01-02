@@ -5,19 +5,20 @@ use pubky_dispatch_client::client::answers::{AllowList, Flagged, InviteCodeStatu
 use pubky_dispatch_core::admission::{PeerEntry, ReplyGrant, ReplyOrigin};
 use serde::Serialize;
 
+use super::case_names;
 use super::error::ErrorView;
 use crate::driver::PeerOutcome;
 use crate::input::{bytes_text, pubky_id_text, WholeNumber};
 use crate::refusals::Refusals;
 
-/// Whether the user keeps a contact: `Kept`, `Blocked`, `NotKept`, or `Unknown` until the lists are
-/// read again ([`KeptPeer`]).
-pub fn kept_peer(kept: KeptPeer) -> &'static str {
-    match kept {
-        KeptPeer::Kept => "Kept",
-        KeptPeer::Blocked => "Blocked",
-        KeptPeer::NotKept => "NotKept",
-        KeptPeer::Unknown => "Unknown",
+case_names! {
+    /// Whether the user keeps a contact: `Kept`, `Blocked`, `NotKept`, or `Unknown` until the lists
+    /// are read again ([`KeptPeer`]).
+    pub fn kept_peer(KeptPeer) in KEPT_PEERS {
+        Kept,
+        Blocked,
+        NotKept,
+        Unknown,
     }
 }
 

@@ -2,6 +2,7 @@
 
 use serde::Serialize;
 
+use super::case_names;
 use super::refusal::RefusalView;
 use crate::error::{SettlementWarningOutcome, StorageError, WalletError};
 use crate::input::{bytes_text, WholeNumber};
@@ -48,10 +49,7 @@ impl ErrorView {
             retry_after_ms: failure.retry_after_ms.map(Into::into),
             quota_limit: failure.quota_limit,
             settlement_bucket: failure.settlement_bucket,
-            settlement_warning: failure.settlement_warning.map(|outcome| match outcome {
-                SettlementWarningOutcome::Failed => "Failed",
-                SettlementWarningOutcome::OutcomeUnknown => "OutcomeUnknown",
-            }),
+            settlement_warning: failure.settlement_warning.map(settlement_warning),
             kept_batch: failure.kept_batch.map(|id| bytes_text(&id)),
             refusal: failure
                 .refusal
@@ -76,6 +74,13 @@ impl ErrorView {
             },
             ..Self::default()
         }
+    }
+}
+
+case_names! {
+    fn settlement_warning(SettlementWarningOutcome) in SETTLEMENT_WARNINGS {
+        Failed,
+        OutcomeUnknown,
     }
 }
 

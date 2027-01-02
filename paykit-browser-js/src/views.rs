@@ -33,16 +33,29 @@ use serde_json::{Map, Value};
 
 use crate::input::{bytes_text, pubky_id_text, WholeNumber};
 
-/// The name of a case of an enum that may grow: that of the case in the SDK, or `Other`.
-macro_rules! case_name {
-    ($value:expr, $source:ident { $($case:ident),+ $(,)? }) => {
-        match $value {
-            $($source::$case { .. } => stringify!($case),)+
-            _ => "Other",
+/// A function that names the case of an enum as the enum does, and the list of every name it gives.
+/// Of an enum that may grow, the last arm names the cases this version doesn't know.
+macro_rules! case_names {
+    (
+        $(#[$doc:meta])*
+        $visibility:vis fn $function:ident($source:ident) in $names:ident {
+            $($case:ident,)+ $(_ => $unknown:literal,)?
         }
+    ) => {
+        $(#[$doc])*
+        $visibility fn $function(value: $source) -> &'static str {
+            match value {
+                $($source::$case { .. } => stringify!($case),)+
+                $(_ => $unknown,)?
+            }
+        }
+
+        /// The names that the function above gives.
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        pub(super) const $names: &[&str] = &[$(stringify!($case),)+ $($unknown,)?];
     };
 }
-use case_name;
+use case_names;
 
 /// An amount of an asset, as the SDK's decimal text.
 #[derive(Serialize, Deserialize)]

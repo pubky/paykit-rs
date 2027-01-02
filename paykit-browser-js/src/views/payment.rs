@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::error::ErrorView;
 use super::receipt::ReceiptView;
 use super::refusal::RefusalView;
-use super::{case_name, json_text, AmountView, BillingPeriodView};
+use super::{case_names, json_text, AmountView, BillingPeriodView};
 use crate::error::WalletError;
 use crate::input::{bytes_text, pubky_id_text};
 use crate::payment::PaymentResult;
@@ -74,12 +74,22 @@ impl PaymentOutcomeView {
     /// The view of `case`, of whose outcome the SDK says `was_paid`. One this version doesn't know
     /// may be paid, whatever the SDK says.
     pub(super) fn new(case: PaymentOutcomeCase, was_paid: WasPaid) -> Self {
-        let paid = match (&case, was_paid) {
-            (PaymentOutcomeCase::Other { .. }, _) | (_, WasPaid::Maybe) => "Maybe",
-            (_, WasPaid::Yes) => "Yes",
-            (_, WasPaid::No) => "No",
+        let was_paid = match case {
+            PaymentOutcomeCase::Other { .. } => WasPaid::Maybe,
+            _ => was_paid,
         };
-        Self { case, paid }
+        Self {
+            case,
+            paid: paid(was_paid),
+        }
+    }
+}
+
+case_names! {
+    fn paid(WasPaid) in PAID {
+        Yes,
+        Maybe,
+        No,
     }
 }
 
@@ -248,16 +258,18 @@ impl From<PublicAppFailure> for PublicFailureView {
         Self {
             app_id: bytes_text(&failure.app_id),
             // Its text can quote what a server said.
-            kind: case_name!(
-                failure.reason,
-                PublicAppFailureReason {
-                    Homeserver,
-                    Refused,
-                    Expired,
-                    OverBound,
-                }
-            ),
+            kind: public_failure(failure.reason),
         }
+    }
+}
+
+case_names! {
+    fn public_failure(PublicAppFailureReason) in PUBLIC_FAILURES {
+        Homeserver,
+        Refused,
+        Expired,
+        OverBound,
+        _ => "Other",
     }
 }
 
@@ -316,19 +328,7 @@ impl From<PaymentView> for PaymentEntryView {
             allowance: payment.allowance.map(|record| bytes_text(&record)),
             amount: (&payment.amount).into(),
             endpoint: payment.endpoint_id.as_str().to_owned(),
-            stage: case_name!(
-                payment.stage,
-                Stage {
-                    Recorded,
-                    Attempted,
-                    Paying,
-                    RailPaid,
-                    RailFailed,
-                    AcceptanceOwed,
-                    Finished,
-                    Abandoned,
-                }
-            ),
+            stage: stage(payment.stage),
             commit_pending: payment.commit_pending,
             restored: payment.restored,
             paid_by_method: payment.paid_by_method,
@@ -338,5 +338,19 @@ impl From<PaymentView> for PaymentEntryView {
             rate: payment.rate.as_ref().map(Into::into),
             receipt: payment.receipt.map(Into::into),
         }
+    }
+}
+
+case_names! {
+    fn stage(Stage) in STAGES {
+        Recorded,
+        Attempted,
+        Paying,
+        RailPaid,
+        RailFailed,
+        AcceptanceOwed,
+        Finished,
+        Abandoned,
+        _ => "Other",
     }
 }

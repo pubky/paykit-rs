@@ -16,6 +16,8 @@ use pubky_dispatch_client::app::{AppError, Refusal as AppRefusal};
 use pubky_dispatch_client::error::StoreError;
 
 use dispatch::client_failure;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use dispatch::QUOTA_LIMITS;
 use refusal::refusal_case;
 
 /// A failed call, by what the host does about it.
