@@ -16,6 +16,22 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `handoff_cases` lists what the rail must answer about a handoff in each situation, and `payment`
   makes the `RailPayment` to call its `pay` with. It needs the feature `test-support`.
 
+## [0.2.0-rc24] - 2027-01-01
+
+Twenty-fourth published build of Paykit v0.2, for integration work. It is not the launch build.
+
+### The wallet
+
+- A new wallet is ready sooner. Its first `receive` reads the lists of the account up to four at a
+  time, so a full wallet needs 16 steps there and no longer 32. A Dispatch that wasn't updated yet
+  still answers them one by one.
+
+### Stores and Dispatch
+
+- Dispatch is pinned to `1cef14508465625c806b2e92047bd2a5d8ece4cd` on its `main` branch, and
+  `pubky-swap` moves with it. The stores keep their versions. Update the service to the same commit
+  for the faster start. Its data stays.
+
 ### Local development
 
 - A wallet under development can use a Dispatch on the developer's own machine, over plain HTTP.
