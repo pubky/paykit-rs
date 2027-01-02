@@ -32,12 +32,15 @@ use paykit_sdk::{
 use pubky_dispatch_client::transport::BoxFuture;
 
 use crate::error::WalletError;
+use crate::feed::dispatch_answers;
 use crate::flights::{Answer, AppId, Flights, StillPaying, Wake};
 use crate::method::HostRail;
+use crate::own_dispatch::OwnDispatch;
 use crate::payment::PaymentResult;
 use crate::peer_work::{Peers, Tasks};
 use crate::runtime::{before, refuse_reentry};
 
+mod payee;
 mod payments;
 mod peers;
 mod requests;
@@ -54,6 +57,9 @@ const SETTLE_RETRY_CAP_MS: u64 = 60_000;
 pub trait Wallet: Send + 'static {
     /// The wallet's App ID.
     fn app_id(&self) -> [u8; 16];
+
+    /// The identity of the wallet's user.
+    fn identity(&self) -> [u8; 32];
 
     /// Whether the wallet records no answer any more: its app was removed, or another copy of it
     /// took over.
@@ -130,6 +136,10 @@ impl Entry {
 impl Wallet for Paykit {
     fn app_id(&self) -> [u8; 16] {
         Paykit::app_id(self)
+    }
+
+    fn identity(&self) -> [u8; 32] {
+        Paykit::identity(self)
     }
 
     fn records_no_more(&self) -> bool {
@@ -263,6 +273,7 @@ pub(crate) struct Shared<W> {
     /// The calls and the peer turns that wait for the wallet, but no read of the feed.
     waiting: WaitingCalls,
     rail: Arc<HostRail>,
+    pub(crate) own_dispatch: Arc<OwnDispatch>,
     pub(crate) tasks: Arc<Tasks>,
 }
 
@@ -498,7 +509,7 @@ impl<W: Wallet> Shared<W> {
 }
 
 impl Shared<Paykit> {
-    /// [`Driver::receive`].
+    /// One read of the feed, which asks nothing first ([`Driver::receive`]).
     pub(crate) fn receive(
         &self,
     ) -> impl Future<Output = Result<ReceiveSummary, WalletError>> + Send {
@@ -546,12 +557,14 @@ pub struct Driver<W: Wallet = Paykit> {
 }
 
 impl<W: Wallet> Driver<W> {
-    /// Own `wallet`, whose payment method is `rail`. Late answers kept from an earlier opening in
-    /// this worker are recorded before the first call.
+    /// Own `wallet`, whose payment method is `rail` and whose transport is `own_dispatch`. Late
+    /// answers kept from an earlier opening in this worker are recorded before the first call.
     ///
     /// `rail` must serve no other driver until this one has closed ([`HostRail`] says what goes
-    /// wrong otherwise). Nothing here checks it.
-    pub fn start(wallet: W, rail: Arc<HostRail>) -> Self {
+    /// wrong otherwise). With an `own_dispatch` that isn't the wallet's transport, the reads of the
+    /// feed never learn that the Dispatch doesn't answer. Nothing here checks either.
+    pub fn start(wallet: W, rail: Arc<HostRail>, own_dispatch: Arc<OwnDispatch>) -> Self {
+        own_dispatch.belongs_to(&wallet.identity());
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 queue: VecDeque::new(),
@@ -562,6 +575,7 @@ impl<W: Wallet> Driver<W> {
             }),
             waiting: WaitingCalls::default(),
             rail: Arc::clone(&rail),
+            own_dispatch,
             tasks: Arc::new(Tasks::new(Arc::clone(rail.runtime()))),
         });
         let app = wallet.app_id();
@@ -779,11 +793,30 @@ impl Driver<Paykit> {
     /// Process one bounded read of the feed ([`Paykit::receive_until_called`]). While another
     /// call waits it ends after the message in hand, and the next one goes on from there.
     ///
+    /// After a request to the user's own Dispatch got no answer, it first asks whether the Dispatch
+    /// answers again, and the other calls go on meanwhile. The read is queued only once it does, or to
+    /// follow an account that was started again at another Dispatch or learn that the app was removed
+    /// ([`Self::follow_feed`]). A caller that drops the future before that ends the call, with nothing
+    /// read.
+    ///
     /// # Errors
     ///
-    /// As [`Self::call`].
+    /// As [`Self::call`], and [`WalletError::Closed`] also when the wallet closes while the Dispatch
+    /// is asked. While that gives no answer, the error is that of a read without one.
     pub fn receive(&self) -> impl Future<Output = Result<ReceiveSummary, WalletError>> + Send {
-        self.shared.receive()
+        let shared = Arc::clone(&self.shared);
+        let queued = refuse_reentry().map(|()| {
+            let answers = shared.own_dispatch.unanswered().is_none();
+            answers.then(|| shared.receive())
+        });
+        async move {
+            if let Some(read) = queued? {
+                return read.await;
+            }
+            let answers = shared.tasks.unless_closed(dispatch_answers(&shared));
+            answers.await??;
+            shared.receive().await
+        }
     }
 
     /// Have every queued message tried once ([`Paykit::flush`]), and wait until each was, every
@@ -793,7 +826,7 @@ impl Driver<Paykit> {
     /// The other calls go on meanwhile, and the sends also when the caller drops the future.
     ///
     /// A message that couldn't be delivered is no error: it stays queued, and
-    /// [`Paykit::message_delivery`] says so. Call this before the page goes away.
+    /// [`Paykit::message_delivery`] says so. "When to call `flush`" in the README says when.
     ///
     /// # Errors
     ///

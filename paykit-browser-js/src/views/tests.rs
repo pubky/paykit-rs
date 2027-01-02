@@ -38,6 +38,7 @@ use crate::test_world::{
     may_be_paid, priced_draft, send, send_request, world, World, BOLT11, PAYLOAD,
 };
 
+mod payees;
 mod payments;
 
 /// A flag of a `T`, and the member that shows it.
@@ -51,6 +52,14 @@ fn json_of(view: impl Serialize) -> Value {
 fn text<const N: usize>(byte: u8) -> String {
     bytes_text(&[byte; N])
 }
+
+/// Metadata with a number that JavaScript would round.
+fn metadata() -> Map<String, Value> {
+    let metadata = json!({"order": 9_007_199_254_740_993_u64});
+    metadata.as_object().unwrap().clone()
+}
+
+const METADATA: &str = r#"{"order":9007199254740993}"#;
 
 /// The refusal of a payment of `request`.
 async fn pay_refused(wallet: &mut Paykit, request: RequestRef) -> Refusal {
@@ -316,6 +325,20 @@ fn test_views_refusal_that_cannot_be_confirmed_has_no_reference() {
             Refusal::ScopeMissing("paykit_pay".into()),
             "scope_missing",
             json!({"kind": "ScopeMissing", "scope": "paykit_pay"}),
+        ),
+        // An option of the credit confirms it, for that credit alone.
+        (Refusal::MaybeCredited, "maybe_credited", Value::Null),
+        (
+            Refusal::SettlementBucketFull { bucket: 23 },
+            "settlement_bucket_full",
+            json!({"kind": "SettlementBucketFull", "bucket": 23}),
+        ),
+        (
+            Refusal::EndpointReused {
+                identifier: PaymentEndpointIdentifier::new(BOLT11).unwrap(),
+            },
+            "endpoint_reused",
+            json!({"kind": "EndpointReused", "identifier": BOLT11}),
         ),
     ] {
         let view = json_of(RefusalView::new(&refusal.into(), &mut Refusals::default()));

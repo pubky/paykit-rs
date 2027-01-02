@@ -76,11 +76,7 @@ impl OneTimeRequestView {
             label: request.label,
             proposal_expires_at_ms: request.proposal_expires_at_ms.map(Into::into),
             created_at_ms: request.created_at_ms.into(),
-            payment_deadline_ms: match request.payment_deadline {
-                Some(PaymentDeadline::At(ms)) => Some(ms.into()),
-                // Only a recurring request's deadline counts from a period's start.
-                Some(PaymentDeadline::PeriodStart { .. }) | None => None,
-            },
+            payment_deadline_ms: request.payment_deadline.and_then(deadline_ms),
             accepted_endpoint_identifiers: request
                 .accepted_endpoint_identifiers
                 .as_deref()
@@ -105,10 +101,7 @@ impl OneTimeRequestView {
                 }
             ),
             stop_reason: request.stop_reason,
-            stopped_by: request.stopped_by.map(|side| match side {
-                StoppedBy::Payer => "Payer",
-                StoppedBy::Payee => "Payee",
-            }),
+            stopped_by: request.stopped_by.map(side_name),
             held: request.held.map(|held| {
                 let held = Box::new(held);
                 RefusalView::kept_by(&Refusal::HeldAfterRestore { held }.into(), keep)
@@ -131,6 +124,23 @@ impl ActivityListView<OneTimeRequestView> {
                 OneTimeRequestView::new(request, &mut *keep)
             })
         })
+    }
+}
+
+/// The payment deadline of a one-time request, in Unix milliseconds.
+pub(super) fn deadline_ms(deadline: PaymentDeadline) -> Option<WholeNumber> {
+    match deadline {
+        PaymentDeadline::At(ms) => Some(ms.into()),
+        // Only a recurring request's deadline counts from a period's start.
+        PaymentDeadline::PeriodStart { .. } => None,
+    }
+}
+
+/// The side that stopped a request.
+pub(super) fn side_name(side: StoppedBy) -> &'static str {
+    match side {
+        StoppedBy::Payer => "Payer",
+        StoppedBy::Payee => "Payee",
     }
 }
 

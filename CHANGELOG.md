@@ -24,8 +24,13 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - In Rust, `Paykit::request_to_answer` gives a request to a host that judges it before it rejects or
   cancels it. Unlike `Paykit::request`, it lists the records first if they aren't listed, as the
   rejection and the cancellation do.
+- In Rust, `Paykit::sent_request_is_recurring` tells a host whether a request the user sent is
+  recurring, before the host cancels it: that cancellation ends the whole subscription.
 - In Rust, `payload_hash` gives the hash that names a Payment Endpoint Payload, as
   `ShownDestination::payload_hash` and `PayOptions::expected_payload_hash` have it.
+- In Rust, the module `paykit_lib::opaque` reads the JSON text of a message's metadata and of an
+  extension message's body. It refuses a repeated member, and a number that would be signed with other
+  digits, as the Kotlin and Swift bindings do.
 - Acknowledging a failed payment outcome whose `reason` is empty is refused as a usage error where the
   wallet would have to keep it. Before, it was stored, and then no payment outcome could be listed any
   more. In Rust, a staged payment that is refused or failed with an empty text now returns the reason
@@ -38,6 +43,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - Once a `receive` has returned, a host may also acknowledge the duty events it had listed before, with
   none in that receive's report. Until now the docs allowed only the report's own, so the listed ones
   came back at every start. The host guide has the rule under "Notices and errors".
+- What the user sends while their Dispatch doesn't answer goes by itself once a `receive`, a
+  `resume_payments` or a later write, also a refused one, has reached the Dispatch again. Before, a
+  lone request with `delivery` `Kept` reached the payer only after a `flush`. An app closed before
+  that still calls `flush` after its first `receive` that succeeds. A Rust host does nothing new:
+  `Paykit::kept_to_send` is now `true` then, and `Paykit::send_kept` sends the messages (Paykit spec
+  8.1).
 - In Rust, `delivery_code` gives the stable code of the failure that `MessageDelivery::Queued` or
   `MessageDelivery::Failed` keeps as text, as the Kotlin and Swift bindings show it.
 
@@ -46,8 +57,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - The new crate `paykit-browser-js` is the start of a package for JavaScript in a browser. It enrolls
   an app, opens and closes its wallet, keeps contacts and blocks, follows the feed, and lists and
   acknowledges events and notices. It lists one-time Payment Requests, previews, pays, rejects and
-  cancels them, and lists payments, their outcomes and receipts. It can't request a payment yet, and
-  it isn't published: there is no npm package.
+  cancels them, and lists payments, their outcomes and receipts. It also sends and cancels one-time
+  requests, lists them with their payments, checks and credits a payment, and shares and withdraws
+  Private Payment Lists. While the user's Dispatch doesn't answer, the reads of the feed leave the
+  wallet to the other calls. Its README lists what is missing, such as recurring requests.
+  It isn't published: there is no npm package.
 
 ## [0.2.0-rc25] - 2027-01-02
 

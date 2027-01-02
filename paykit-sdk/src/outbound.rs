@@ -230,16 +230,27 @@ impl Paykit {
         if self.service_time() > known {
             self.observe_service_time();
         }
+        self.note_kept_left(left);
         Ok(left)
     }
 
-    /// Whether a call since the last [`Paykit::send_kept`] saved its write behind earlier ones
-    /// without a try of any, or its try gave way ([`Paykit::requests_give_way_to`],
-    /// [`Paykit::calls_give_way_to`]), or that
-    /// call left some: call [`Paykit::send_kept`] now, and again while this is `true`, so that
-    /// they go without waiting for the next receive. It stays `true` after a receive that sent
-    /// them itself, since the messages that waited for them go only with [`Paykit::send_kept`],
-    /// which any other call may interrupt.
+    /// Whether there is something for [`Paykit::send_kept`] to send now: call it, and again while
+    /// this is `true`, so that what was saved goes without a [`Paykit::flush`]. Ask after each
+    /// call, receives included. It is `true` once
+    ///
+    /// - a call saved its write behind earlier ones without a try of any, or its try gave way
+    ///   ([`Paykit::requests_give_way_to`], [`Paykit::calls_give_way_to`]);
+    /// - a receive, a [`Paykit::resume_payments`], or a later write the Dispatch accepted or refused,
+    ///   sent the writes saved before it: the messages that waited for them go only with
+    ///   [`Paykit::send_kept`];
+    /// - a [`Paykit::send_kept`] didn't get to all of them.
+    ///
+    /// A first try or a receive that got no answer doesn't make it `true`, so a host that asks
+    /// never sends again and again to a Dispatch that is silent.
+    ///
+    /// An app opened again learns of a write that an earlier run saved only from a receive that
+    /// couldn't send it. So its host calls [`Paykit::flush`] after the first receive that succeeds,
+    /// as for every message left in the outbox.
     pub fn kept_to_send(&self) -> bool {
         self.kept_to_send
     }
@@ -248,8 +259,8 @@ impl Paykit {
     /// Dispatch didn't answer, in the order they were saved, a few in one call. Then try the
     /// messages that were waiting for it, without waiting for any contact. A write that can't
     /// be sent now stays saved with those behind it: that is no error, and the next receive
-    /// tries them again. The call can be dropped at any point, and what it left goes with the
-    /// next one.
+    /// tries them again. Once it sent them, [`Paykit::kept_to_send`] asks for this call again. The
+    /// call can be dropped at any point, and what it left goes with the next one.
     ///
     /// # Errors
     ///
@@ -271,6 +282,7 @@ impl Paykit {
         // Set last, so a call dropped before its messages were tried is made again. One that
         // failed isn't.
         self.kept_to_send = matches!(sent, Ok(KeptBatchesLeft::More));
+        self.kept_waits = !matches!(sent, Ok(KeptBatchesLeft::Nothing));
         sent.map(drop)
     }
 
@@ -283,7 +295,10 @@ impl Paykit {
         if let Some(calls) = self.may_end_report() {
             // Only a batch that may wait gives way. With none kept ahead of it that changes
             // nothing else: it would be kept behind one instead of sent after it.
-            if Box::pin(self.app.send_kept_batches()).await? == KeptBatchesLeft::Nothing {
+            let left = Box::pin(self.app.send_kept_batches()).await?;
+            // Now, as the batch itself may fail.
+            self.note_kept_left(left);
+            if left == KeptBatchesLeft::Nothing {
                 batch = batch.may_wait().gives_way_to(&calls);
             }
         }
@@ -314,7 +329,12 @@ impl Paykit {
             // An error that isn't one batch's own is that of each.
             match submitted {
                 Ok(submitted) => {
-                    submitted.iter().for_each(|one| self.note_submitted(one));
+                    // The answers first: they say nothing of a batch kept at the same time.
+                    let (answered, left): (Vec<_>, Vec<_>) = submitted
+                        .iter()
+                        .partition(|one| !matches!(one, Err(AppError::Kept { .. })));
+                    let noted = answered.into_iter().chain(left);
+                    noted.for_each(|one| self.note_submitted(one));
                     (submitted, None)
                 }
                 Err(error) => (Vec::new(), Some(error)),
@@ -335,14 +355,35 @@ impl Paykit {
     /// Note what the answer to a batch says of the service's time and of what is still to send.
     pub(crate) fn note_submitted(&mut self, submitted: &std::result::Result<Submitted, AppError>) {
         match submitted {
-            Ok(_) => self.observe_service_time(),
+            Ok(_) => {
+                self.observe_service_time();
+                // The client sends the batches kept before first.
+                self.kept_went();
+            }
             Err(AppError::Kept { error, .. }) => {
+                self.kept_waits = true;
                 self.kept_to_send |=
                     matches!(**error, AppError::Refused(Refusal::KeptBatchesAhead(_)))
                         || gave_way(error);
             }
+            // Refused for good: with a batch left ahead of it, it would be kept or never sent.
+            Err(AppError::Dispatch(_)) => self.kept_went(),
             Err(_) => {}
         }
+    }
+
+    /// Note what a send of the batches kept from earlier calls left. Where one couldn't be sent, the
+    /// Dispatch may be silent, and nobody is told to send again.
+    fn note_kept_left(&mut self, left: KeptBatchesLeft) {
+        if left != KeptBatchesLeft::Unsent {
+            self.kept_went();
+        }
+    }
+
+    /// Have the messages of the batches kept from earlier calls sent, now that the Dispatch has
+    /// answered these: the client only queued them (Dispatch spec 11).
+    pub(crate) fn kept_went(&mut self) {
+        self.kept_to_send |= std::mem::take(&mut self.kept_waits);
     }
 
     /// Send the message `msg_id` again (Dispatch spec 11).
@@ -379,5 +420,93 @@ pub(crate) fn as_client(error: PaykitError) -> AppError {
         // The client's own word for an app that isn't current any more.
         PaykitError::Refused(crate::error::Refusal::AppRemoved) => AppError::Refused(Refusal::Gone),
         _ => AppError::Store(pubky_dispatch_client::store::StoreError::Corrupt),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pubky_dispatch_client::app::WaitingCalls;
+    use pubky_dispatch_client::testing::Fault;
+    use pubky_dispatch_core::admission::PeerReason;
+    use pubky_dispatch_core::http::ErrorCode;
+    use pubky_dispatch_core::ops::OpKind;
+
+    use super::*;
+    use crate::testkit::Dispatches;
+
+    /// The report of a payment sends the batches kept before it first. Where it then fails itself,
+    /// they went all the same, and what waited for them is to be sent.
+    #[tokio::test]
+    async fn test_outbound_report_that_fails_tells_of_the_batches_it_sent() {
+        // How many batches go before the Dispatch is silent.
+        for (kept, answered, to_send) in [(true, 1, true), (true, 0, false), (false, 0, false)] {
+            let case = format!("kept: {kept}, answered: {answered}");
+            let w = Dispatches::new();
+            let scopes = crate::AppScopes::new().pay().manage_contacts();
+            let mut wallet = Box::pin(w.join(&w.alice, "wallet", scopes.build().unwrap())).await;
+            let silent_after = |after| {
+                let path = "/ops".into();
+                w.alice
+                    .dispatch()
+                    .fail_next(Fault::Unreachable { path, after });
+            };
+            let batch = |byte| OpBatch::new().op(OpKind::DenyPut { pubky: [byte; 32] });
+            if kept {
+                silent_after(0);
+                let error = wallet.submit(batch(8)).await.unwrap_err();
+                assert!(error.kept_batch().is_some(), "{case}: {error:?}");
+            }
+            assert!(!wallet.kept_to_send(), "{case}");
+
+            wallet.calls_give_way_to(&WaitingCalls::default());
+            let _reads = wallet.begin_reads();
+            wallet.begin_write().unwrap();
+            wallet.begin_report();
+            silent_after(answered);
+            silent_after(0);
+            wallet.submit(batch(9)).await.unwrap_err();
+            assert_eq!(wallet.kept_to_send(), to_send, "{case}");
+        }
+    }
+
+    /// The refusal of one batch says nothing of another that was sent at the same time and got no
+    /// answer, in whichever order they were given.
+    #[tokio::test]
+    async fn test_outbound_refusal_says_nothing_of_a_batch_kept_beside_it() {
+        for refused_first in [true, false] {
+            let w = Dispatches::new();
+            let scopes = crate::AppScopes::new().pay().manage_contacts();
+            let mut wallet = Box::pin(w.join(&w.alice, "wallet", scopes.build().unwrap())).await;
+            let path = || String::from("/ops");
+            let mut faults = [
+                Fault::Error {
+                    path: path(),
+                    code: ErrorCode::QuotaExceeded,
+                    current: serde_json::json!({ "limit": "allow" }),
+                },
+                Fault::Unreachable {
+                    path: path(),
+                    after: 0,
+                },
+            ];
+            if !refused_first {
+                faults.reverse();
+            }
+            for fault in faults {
+                w.alice.dispatch().fail_next(fault);
+            }
+            let batch = |byte| {
+                let (pubky, reason) = ([byte; 32], PeerReason::Kept);
+                OpBatch::new().op(OpKind::AllowDelete { pubky, reason })
+            };
+            let answers = wallet.submit_at_once(vec![batch(8), batch(9)]).await;
+            let kept = answers.iter().map(|one| {
+                let error = one.as_ref().unwrap_err();
+                error.kept_batch().is_some()
+            });
+            let kept: Vec<_> = kept.collect();
+            assert_eq!(kept, [!refused_first, refused_first]);
+            assert!(!wallet.kept_to_send(), "refused first: {refused_first}");
+        }
     }
 }

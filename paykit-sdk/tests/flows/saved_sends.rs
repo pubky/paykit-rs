@@ -8,8 +8,8 @@ use paykit_lib::AttemptId;
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
     AllowanceRole, AllowanceStatus, AppScopes, CommitOutcome, ExecutorDecision, ExecutorPayOptions,
-    HeldForUserReason, MessageDelivery, PayOptions, PayOutcome, Paykit, PaykitConfig, Refusal,
-    RequestRef, RequestStatus, UserConfirmed,
+    HeldForUserReason, MessageDelivery, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError,
+    Refusal, RequestRef, RequestStatus, UserConfirmed,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, KeptBatchStatus};
 use pubky_dispatch_client::clock::{Clock, TestClock};
@@ -18,7 +18,7 @@ use pubky_dispatch_client::testing::TestSigner;
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 
 use crate::allowances::{accepted, alice_app, proposed, shop, terms};
-use crate::common::{draft, request_from, World, ALICE_ORIGIN, BOB_ORIGIN};
+use crate::common::{draft, request_from, FailingRecordReads, World, ALICE_ORIGIN, BOB_ORIGIN};
 use crate::periods::{january, monthly};
 use crate::removed_app::remove;
 
@@ -445,16 +445,7 @@ async fn test_saved_sends_request_over_an_old_deny_list() {
 async fn test_saved_sends_that_cannot_go_yet_stay_saved() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
-    let store = crate::common::store();
-    let scopes = AppScopes::new().request().build().unwrap();
-    let joined = w.join_with(
-        &w.bob,
-        "shop",
-        scopes,
-        Default::default(),
-        Arc::clone(&store),
-    );
-    let mut shop = joined.await;
+    let (mut shop, store) = Box::pin(stored_shop(&w)).await;
     let stall = Stall::before(&w, &w.bob, BOB_ORIGIN);
     stall.set(ALL);
     let mut batches = Vec::new();
@@ -507,6 +498,264 @@ async fn test_saved_sends_that_a_receive_sent_have_their_messages_sent_after_it(
         received(&mut wallet).await,
         ["paykit.payment_request", "paykit.payment_request"]
     );
+}
+
+/// A shop on a store of its own, so that it can be opened again.
+async fn stored_shop(w: &World) -> (Paykit, Arc<dyn StateStore>) {
+    let store = crate::common::store();
+    let scopes = AppScopes::new().request().build().unwrap();
+    let joined = w.join_with(
+        &w.bob,
+        "shop",
+        scopes,
+        Default::default(),
+        Arc::clone(&store),
+    );
+    (joined.await, store)
+}
+
+/// Requests whose batches a try couldn't send go with no flush once a read has sent the batches,
+/// also in an app opened again. No read that fails or leaves them asks for a send.
+#[tokio::test]
+async fn test_saved_sends_go_by_themselves_once_a_read_sent_them() {
+    for (requests, opened_again) in [(2, false), (1, false), (1, true), (2, true)] {
+        let case = format!("{requests} requests, opened again: {opened_again}");
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let (mut shop, store) = Box::pin(stored_shop(&w)).await;
+        let stall = Stall::before(&w, &w.bob, BOB_ORIGIN);
+        stall.set(ALL);
+        let mut batches = Vec::new();
+        for _ in 0..requests {
+            let draft = draft("1", w.clock.now_ms());
+            let sent = shop.send_request(w.alice_id(), draft).await.unwrap();
+            batches.push(saved(&w, &shop, &sent.msg_id, &sent.delivery).await);
+        }
+        // As a host does after its calls. The first try of the only one isn't made again.
+        assert_eq!(shop.kept_to_send(), requests == 2, "{case}");
+        if shop.kept_to_send() {
+            shop.send_kept().await.unwrap();
+        }
+        if opened_again {
+            let id = shop.app_id();
+            drop(shop);
+            let clock = Arc::clone(&w.clock);
+            shop = w.load_on_clock(&w.bob, store, id, clock).await;
+        }
+        assert!(!shop.kept_to_send(), "{case}");
+        shop.receive(None).await.unwrap_err();
+        assert!(!shop.kept_to_send(), "{case}");
+        stall.set(WRITES);
+        let read = shop.receive(None).await.unwrap().report;
+        let waits = |event: &AppEvent| matches!(event, AppEvent::KeptBatchesWaiting { .. });
+        assert!(read.events.iter().any(waits), "{case}");
+        assert!(!shop.kept_to_send(), "{case}");
+        assert_batches(&shop, &batches, false).await;
+
+        stall.set(None);
+        shop.receive(None).await.unwrap();
+        assert_batches(&shop, &batches, true).await;
+        assert!(shop.kept_to_send(), "{case}");
+        shop.send_kept().await.unwrap();
+        assert!(!shop.kept_to_send(), "{case}");
+        let all = vec!["paykit.payment_request"; requests];
+        assert_eq!(received(&mut wallet).await, all, "{case}");
+        // Nothing waits any more.
+        shop.receive(None).await.unwrap();
+        assert!(!shop.kept_to_send(), "{case}");
+    }
+}
+
+/// Only what a [`Paykit::send_kept`] leaves is to be sent after the next read.
+#[tokio::test]
+async fn test_saved_sends_left_by_a_send_go_after_the_next_read() {
+    for answers in [true, false] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = Box::pin(shop(&w)).await;
+        let stall = Stall::before(&w, &w.bob, BOB_ORIGIN);
+        stall.set(ALL);
+        for _ in 0..2 {
+            let draft = draft("1", w.clock.now_ms());
+            shop.send_request(w.alice_id(), draft).await.unwrap();
+        }
+        if answers {
+            stall.set(None);
+        }
+        shop.send_kept().await.unwrap();
+        assert!(!shop.kept_to_send(), "{answers}");
+        stall.set(None);
+        shop.receive(None).await.unwrap();
+        assert_eq!(shop.kept_to_send(), !answers);
+        shop.send_kept().await.unwrap();
+        let both = ["paykit.payment_request"; 2];
+        assert_eq!(received(&mut wallet).await, both, "{answers}");
+    }
+}
+
+/// A [`Paykit::send_kept`] that fails once the saved writes went is asked for again after the next
+/// read, and the message goes once.
+#[tokio::test]
+async fn test_saved_sends_left_by_a_send_that_failed_go_after_the_next_read() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let store = Arc::new(FailingRecordReads::default());
+    let scopes = AppScopes::new().request().build().unwrap();
+    let shared = Arc::clone(&store) as Arc<dyn StateStore>;
+    let joined = w.join_with(&w.bob, "shop", scopes, Default::default(), shared);
+    let mut shop = Box::pin(joined).await;
+    let stall = Stall::before(&w, &w.bob, BOB_ORIGIN);
+    stall.set(ALL);
+    let draft = draft("1", w.clock.now_ms());
+    let sent = shop.send_request(w.alice_id(), draft).await.unwrap();
+    let batch = saved(&w, &shop, &sent.msg_id, &sent.delivery).await;
+    stall.set(None);
+
+    // The messages that wait can't be listed.
+    store.fail_next_scan(b"out/");
+    let error = shop.send_kept().await.unwrap_err();
+    assert!(
+        matches!(error, PaykitError::Client(AppError::Store(_))),
+        "{error:?}"
+    );
+    assert_batches(&shop, &[batch], true).await;
+    assert!(!shop.kept_to_send());
+    assert!(received(&mut wallet).await.is_empty());
+
+    shop.receive(None).await.unwrap();
+    assert!(shop.kept_to_send());
+    shop.send_kept().await.unwrap();
+    assert!(!shop.kept_to_send());
+    assert_eq!(received(&mut wallet).await, ["paykit.payment_request"]);
+    shop.receive(None).await.unwrap();
+    assert!(!shop.kept_to_send());
+    shop.flush().await.unwrap();
+    assert!(received(&mut wallet).await.is_empty());
+}
+
+/// A later call whose write is accepted has sent what was saved before it: the message that waited
+/// goes with no read and no flush.
+#[tokio::test]
+async fn test_saved_sends_go_by_themselves_once_a_later_write_sent_them() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = Box::pin(shop(&w)).await;
+    let sale = draft("1", w.clock.now_ms());
+    let request = request_from(&mut shop, w.alice_id(), sale).await;
+    let sale = shop.payee_activity().await.unwrap()[0].record;
+    received(&mut wallet).await;
+    let paid = wallet.pay_request(&request, PayOptions::default());
+    let paid = Box::pin(paid).await.outcome.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    received(&mut shop).await;
+    let stall = Stall::before(&w, &w.bob, BOB_ORIGIN);
+    stall.set(ALL);
+    let draft = draft("2", w.clock.now_ms());
+    let sent = shop.send_request(w.alice_id(), draft).await.unwrap();
+    let batch = saved(&w, &shop, &sent.msg_id, &sent.delivery).await;
+    assert!(!shop.kept_to_send());
+
+    stall.set(None);
+    assert!(shop.confirm_payment(&sale).await.unwrap().is_some());
+    assert_batches(&shop, &[batch], true).await;
+    assert!(shop.kept_to_send());
+    shop.send_kept().await.unwrap();
+    assert!(!shop.kept_to_send());
+    let got = received(&mut wallet).await;
+    assert!(
+        got.iter().any(|kind| kind == "paykit.payment_request"),
+        "{got:?}"
+    );
+}
+
+/// Bringing the payments up to date sends what was saved as a receive does: the messages that waited
+/// go with no read and no flush, also where it didn't get to all that was saved.
+#[tokio::test]
+async fn test_saved_sends_go_by_themselves_once_a_resume_sent_them() {
+    // A resume tries the saved writes twice, four each time.
+    for requests in [1, 10] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = Box::pin(shop(&w)).await;
+        let stall = Stall::before(&w, &w.bob, BOB_ORIGIN);
+        stall.set(ALL);
+        let (mut messages, mut batches) = (Vec::new(), Vec::new());
+        for _ in 0..requests {
+            let draft = draft("1", w.clock.now_ms());
+            let sent = shop.send_request(w.alice_id(), draft).await.unwrap();
+            batches.push(saved(&w, &shop, &sent.msg_id, &sent.delivery).await);
+            messages.push(sent.msg_id);
+        }
+        if shop.kept_to_send() {
+            shop.send_kept().await.unwrap();
+        }
+        // While the Dispatch is silent, no resume asks for a send.
+        for _ in 0..2 {
+            shop.resume_payments().await.unwrap();
+            assert!(!shop.kept_to_send(), "{requests}");
+        }
+        assert_batches(&shop, &batches, false).await;
+
+        stall.set(None);
+        shop.resume_payments().await.unwrap();
+        let (went, left) = batches.split_at(requests.min(8));
+        assert_batches(&shop, went, true).await;
+        assert_batches(&shop, left, false).await;
+        assert!(received(&mut wallet).await.is_empty(), "{requests}");
+        assert!(shop.kept_to_send(), "{requests}");
+        send_saved(&mut shop, left, &messages).await;
+        let all = vec!["paykit.payment_request"; requests];
+        assert_eq!(received(&mut wallet).await, all);
+        // Nothing waits any more.
+        shop.resume_payments().await.unwrap();
+        assert!(!shop.kept_to_send(), "{requests}");
+    }
+}
+
+/// With nothing saved, a resume asks for no send, whether the Dispatch answers or not.
+#[tokio::test]
+async fn test_saved_sends_resume_with_nothing_saved_asks_for_none() {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let stall = Stall::before(&w, &w.bob, BOB_ORIGIN);
+    for part in [None, ALL] {
+        stall.set(part);
+        shop.resume_payments().await.unwrap();
+        assert!(!shop.kept_to_send(), "{part:?}");
+    }
+}
+
+/// A cancellation made again sends the saved one, which the payee then gets with no read and no
+/// flush, though the call itself is refused.
+#[tokio::test]
+async fn test_saved_sends_cancellation_made_again_goes_by_itself() {
+    for recurring in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let now = w.clock.now_ms();
+        let asked = match recurring {
+            true => monthly(now, None),
+            false => draft("1", now),
+        };
+        let request = request_from(&mut shop, w.alice_id(), asked).await;
+        received(&mut wallet).await;
+        let stall = Stall::before(&w, &w.alice, ALICE_ORIGIN);
+        stall.set(WRITES);
+        let kept = Box::pin(wallet.cancel_request(&request, None)).await;
+        assert!(kept.unwrap_err().kept_batch().is_some(), "{recurring}");
+        assert!(!wallet.kept_to_send(), "{recurring}");
+
+        stall.set(None);
+        let again = Box::pin(wallet.cancel_request(&request, None)).await;
+        assert_eq!(again.unwrap_err().refusal(), Some(&Refusal::Cancelled));
+        assert!(received(&mut shop).await.is_empty(), "{recurring}");
+        assert!(wallet.kept_to_send(), "{recurring}");
+        wallet.send_kept().await.unwrap();
+        assert!(!wallet.kept_to_send(), "{recurring}");
+        let cancellation = ["paykit.payment_request_cancellation"];
+        assert_eq!(received(&mut shop).await, cancellation, "{recurring}");
+    }
 }
 
 /// A payee unblocks a payer and sends them a request in one stall: once it ends, the request

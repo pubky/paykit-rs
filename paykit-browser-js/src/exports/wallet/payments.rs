@@ -8,7 +8,7 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::JsValue;
 
 use super::super::{answer, argument, json, nothing, plain, with};
-use super::JsWallet;
+use super::{reason_of, JsWallet};
 use crate::error::WalletError;
 use crate::input;
 use crate::payment::PaymentResult;
@@ -60,8 +60,16 @@ impl JsWallet {
     /// A recurring request is `not_found`, as for `request`, and nothing is sent. The user ends it in
     /// an app that shows it.
     ///
-    /// When the Dispatch gives no answer, the error names the batch in `keptBatch`. The wallet sends it
-    /// again by itself, so don't make the call again.
+    /// # When it rejects
+    ///
+    /// - If the error names a batch in `keptBatch`, as when the Dispatch gives no answer, the wallet
+    ///   kept the answer and sends it by itself: don't make the call again;
+    /// - with the `serviceCode` `quota_exceeded`, the Dispatch has no room for it. The wallet records
+    ///   and sends it with a later `receive` or `resumePayments`, once there is room. Show it as not
+    ///   recorded yet;
+    /// - with the `kind` `Storage`, it may have been recorded. Look at the `status` of the request
+    ///   after a `receive`;
+    /// - after any other error this call recorded nothing.
     #[wasm_bindgen(js_name = rejectRequest)]
     pub fn reject_request(&self, id: &JsValue, reason: &JsValue) -> Promise {
         let call = answer_of(id, reason)
@@ -69,7 +77,8 @@ impl JsWallet {
         self.promise(call, plain(|message: String| message))
     }
 
-    /// Cancel the request `id`, also one that is accepted already. Resolves as `rejectRequest` does.
+    /// Cancel the request `id`, also one that is accepted already. Resolves as `rejectRequest` does, and
+    /// what an error leaves is the same: the docs of `rejectRequest` say when not to call again.
     /// It takes back no payment: while one is being made or may have been, it rejects with
     /// `payment_in_progress` or `may_be_paid_reconcile`.
     ///
@@ -147,6 +156,9 @@ impl JsWallet {
     ///   for them;
     /// - `waiting_for_list_clock_behind` says that the device's clock is behind. Ask the user to
     ///   correct it;
+    /// - `divergent` says that the user first has to confirm a record the payment depends on. This package
+    ///   has no call for that yet, so previewing again doesn't help. The user can pay the request in
+    ///   another of their apps that can confirm the record;
     /// - `counterparty_blocked` says that the user blocks the payee. Call `unblock` if they want that;
     /// - `scope_missing` and `app_removed` need the user's signer: to approve the scope that the
     ///   `evidence` names, or to connect the app again;
@@ -196,7 +208,9 @@ impl JsWallet {
     ///
     /// - `Paid`: it is paid;
     /// - `PaidUnreported`, `PaidOutcomeUnwritten`, `RecordHeld`, `RecordDivergent`: it is paid too,
-    ///   and only the wallet's record of it is late. Show it as paid;
+    ///   and only the wallet's record of it is late. Show it as paid. After `RecordDivergent` the payee
+    ///   gets no proof from this wallet until the user confirmed the record, for which this package has
+    ///   no call yet;
     /// - `Pending`: it isn't known yet, and may still be paid. Show it as under way.
     ///   `resumePayments` brings it up to date;
     /// - `Uncertain`, `Resolved`, `Other`, and every kind the page doesn't know: it may be paid. Say
@@ -212,8 +226,8 @@ impl JsWallet {
     /// - `already_paid` says that it is paid, and `payment_in_progress`,
     ///   `being_handled_by_other_wallet`, `may_be_paid` and `may_be_paid_reconcile` that an earlier
     ///   attempt is paying it or may have paid it;
-    /// - with the `kind` `OutcomeUnknown` or `Storage`, an attempt may be recorded and still open. Call
-    ///   `resumePayments`, and look at the request's `status`, before the user decides again;
+    /// - with the `kind` `OutcomeUnknown`, `Storage` or `Recovery`, an attempt may be recorded and still
+    ///   open. Call `resumePayments`, and look at the request's `status`, before the user decides again;
     /// - `destination_changed`, and for a public endpoint also `public_endpoint_changed` and
     ///   `no_destination`, say that the user approved something that isn't so any more. Preview again;
     /// - `attempt_failed` says that the payment ended just before the payment method was given it. The
@@ -329,8 +343,7 @@ fn request_of(id: &JsValue) -> Result<RequestRef, WalletError> {
 
 /// The request an answer is for, and the user's reason if there is one.
 fn answer_of(id: &JsValue, reason: &JsValue) -> Result<(RequestRef, Option<String>), WalletError> {
-    let none = reason.is_undefined() || reason.is_null();
-    let reason = (!none).then(|| argument(reason, "reason")).transpose()?;
+    let reason = reason_of(reason)?;
     Ok((request_of(id)?, reason))
 }
 

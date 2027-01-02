@@ -543,7 +543,7 @@ async fn unanswered_write_counts_too(world: &World) -> TestResult {
     way.line.send_replace(Line::Answers);
     as_time_passes(world, wallet.receive()).await?;
     assert_eq!(way.questions(), [0]);
-    soon(wallet.flush()).await?;
+    // The write goes with the read, and its message after it with no flush.
     received(&mut payer, "paykit.payment_request", 1).await?;
     wallet.shutdown().await?;
     Ok(())

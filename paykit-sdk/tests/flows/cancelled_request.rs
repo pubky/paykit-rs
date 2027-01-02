@@ -16,7 +16,7 @@ use paykit_sdk::{
 use pubky_dispatch_client::app::{AppEvent, UNDELIVERABLE_TRY_SPACING_MS};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::StateStore;
-use pubky_dispatch_client::testing::Fault;
+use pubky_dispatch_client::testing::{Fault, START_MS};
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::AppCert;
@@ -1647,4 +1647,88 @@ async fn test_cancelled_request_paid_once_doesnt_go_again() {
     shop.flush().await.unwrap();
     assert_eq!(only(&shop).await.1, PayeeStatus::ProofReceived);
     assert_eq!(from_bob(&w), before);
+}
+
+#[tokio::test]
+async fn test_sent_request_is_recurring_tells_what_a_cancellation_would_end() {
+    for (terms, recurring) in [(draft("1", START_MS), false), (monthly(), true)] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let request = requested(&w, &mut shop, &mut wallet, terms).await;
+        let (record, _) = only(&shop).await;
+        let asked = shop.sent_request_is_recurring(&record).await.unwrap();
+        assert_eq!(asked, recurring);
+        // It cancels nothing by itself.
+        assert!(owed(&shop).await.is_empty());
+        assert_eq!(only(&shop).await.1, PayeeStatus::Requested);
+        assert_eq!(status(&mut wallet, &request).await, RequestStatus::Open);
+    }
+}
+
+#[tokio::test]
+async fn test_sent_request_is_recurring_is_told_of_no_other_record() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = requested(&w, &mut shop, &mut wallet, monthly()).await;
+    wallet.accept_subscription(&request).await.unwrap();
+    by_policy(&mut wallet, &request, january()).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let period = shop.payee_activity().await.unwrap()[0].periods[0].record;
+    for record in [period, [0; 32]] {
+        let asked = shop.sent_request_is_recurring(&record).await.unwrap_err();
+        assert_eq!(asked.refusal(), Some(&Refusal::NotFound));
+    }
+    // Nor is an app that couldn't cancel it.
+    let (record, _) = only(&shop).await;
+    let asked = wallet.sent_request_is_recurring(&record).await.unwrap_err();
+    let refused = wallet.cancel_sent_request(&record, None).await.unwrap_err();
+    assert!(matches!(asked.refusal(), Some(Refusal::ScopeMissing(_))));
+    assert_eq!(asked.refusal(), refused.refusal());
+}
+
+#[tokio::test]
+async fn test_sent_request_is_recurring_lists_the_records_as_a_cancellation_does() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    requested(&w, &mut shop, &mut wallet, draft("1", START_MS)).await;
+    let (record, _) = only(&shop).await;
+    let now = w.clock.now_ms();
+    w.bob.dispatch().push_missed(1, now - 1_000, now);
+    let lose_a_listing = |after| {
+        let path = "records?collection".into();
+        w.bob
+            .dispatch()
+            .fail_next(Fault::Unreachable { path, after });
+    };
+    // The client's own listing goes through, and Paykit's gets no answer.
+    lose_a_listing(4);
+    let read = shop.receive(None).await.unwrap();
+    assert!(read.records_unlisted.is_some());
+    lose_a_listing(0);
+    let unlisted = shop.sent_request_is_recurring(&record).await.unwrap_err();
+    let waits = Refusal::NotNow(paykit_sdk::NotNowReason::RecordsNotListed);
+    assert_eq!(unlisted.refusal(), Some(&waits));
+    assert!(!shop.sent_request_is_recurring(&record).await.unwrap());
+    assert!(shop.payee_activity().await.unwrap().complete);
+}
+
+#[tokio::test]
+async fn test_sent_request_is_recurring_makes_the_first_read_a_restore_owes() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = seller(&w, "shop", store()).await;
+    requested(&w, &mut shop, &mut wallet, draft("1", START_MS)).await;
+    let (record, _) = only(&shop).await;
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let mut shop = restored(&w, store(), &backup).await;
+    w.bob.dispatch().fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        after: 0,
+    });
+    shop.sent_request_is_recurring(&record).await.unwrap_err();
+    assert!(!shop.sent_request_is_recurring(&record).await.unwrap());
 }

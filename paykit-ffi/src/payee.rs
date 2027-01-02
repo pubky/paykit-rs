@@ -258,8 +258,7 @@ fn timestamp(ms: u64, field: &str) -> Result<u64, WalletError> {
 }
 
 fn metadata(bytes: &[u8]) -> Result<Map<String, Value>, WalletError> {
-    crate::opaque::object(bytes, crate::opaque::Place::Metadata)
-        .ok_or_else(|| WalletError::invalid("metadata_json"))
+    paykit_lib::opaque::metadata(bytes).map_err(|_| WalletError::invalid("metadata_json"))
 }
 
 impl TryFrom<RequestDraft> for sdk::RequestDraft {

@@ -21,6 +21,7 @@ use wasm_bindgen_futures::future_to_promise;
 
 use crate::error::WalletError;
 use crate::host::{list, text};
+use crate::input;
 use crate::refusals::Refusals;
 use crate::runtime::refuse_reentry;
 use crate::views::error::ErrorView;
@@ -84,6 +85,11 @@ fn nothing((): (), _: &mut Refusals) -> Result<JsValue, JsValue> {
 /// The text of the argument `field`.
 fn argument(value: &JsValue, field: &'static str) -> Result<String, WalletError> {
     value.as_string().ok_or(WalletError::InvalidInput { field })
+}
+
+/// The Pubky ID that the argument `field` is.
+fn pubky_id_of(value: &JsValue, field: &'static str) -> Result<[u8; 32], WalletError> {
+    input::pubky_id(&argument(value, field)?, field)
 }
 
 /// The JSON text of an argument, empty for what has none. A parser of [`input`](crate::input) then

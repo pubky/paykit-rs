@@ -10,14 +10,18 @@ use crate::input::{bytes_text, pubky_id_text, WholeNumber};
 use crate::refusals::Refusals;
 
 /// What was refused. Only a refusal whose `ref` isn't `null` can be confirmed, whatever its `code`
-/// or `evidence`, with one exception: `identity_unconfirmed` always has the `ref` `null`, and the
-/// user confirms it by the option `unconfirmedIdentity` of a preview and of a payment.
+/// or `evidence`, with three exceptions. They always have the `ref` `null`, and the user confirms
+/// them by an option of the call:
+///
+/// - `identity_unconfirmed` by `unconfirmedIdentity` of a preview and of a payment;
+/// - `maybe_credited` by `maybeCreditedConfirmed` of a credit, and `settlement_bucket_full` by its
+///   `unmarkedCreditConfirmed` ([`receipt_options`](crate::input::receipt_options)).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefusalView {
     /// What the page passes back once the user confirmed exactly this refusal
-    /// ([`Refusals::get`]). `null` for every refusal that can't be confirmed, and for
-    /// `identity_unconfirmed`. It may also be `null` for one that usually has it: the user then
+    /// ([`Refusals::get`]). `null` for every refusal that can't be confirmed, and for the three
+    /// that an option confirms. It may also be `null` for one that usually has it: the user then
     /// can't confirm this one.
     #[serde(rename = "ref")]
     pub reference: Option<String>,
@@ -132,6 +136,16 @@ pub enum EvidenceView {
         /// The scope.
         scope: String,
     },
+    /// The user's credits that fall in one bucket have filled it, so this one can't be marked.
+    SettlementBucketFull {
+        /// The bucket's number.
+        bucket: u16,
+    },
+    /// A list offers a payload twice, or one that a list held offers, where either is single-use.
+    EndpointReused {
+        /// The Payment Endpoint Identifier that needs a new payload.
+        identifier: String,
+    },
 }
 
 impl EvidenceView {
@@ -182,6 +196,12 @@ impl EvidenceView {
             },
             Refusal::ScopeMissing(scope) => Self::ScopeMissing {
                 scope: scope.clone(),
+            },
+            Refusal::SettlementBucketFull { bucket } => {
+                Self::SettlementBucketFull { bucket: *bucket }
+            }
+            Refusal::EndpointReused { identifier } => Self::EndpointReused {
+                identifier: identifier.as_str().to_owned(),
             },
             _ => return None,
         })

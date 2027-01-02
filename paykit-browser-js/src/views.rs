@@ -17,6 +17,7 @@ pub mod feed;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod js;
 pub mod notice;
+pub mod payee;
 pub mod payment;
 pub mod peer;
 pub mod receipt;

@@ -19,7 +19,8 @@ use serde_json::{Map, Value};
 use crate::driver::Driver;
 use crate::flights::{Answer, AppId, Flights};
 use crate::method::{EndpointSupport, HostRail, PaymentMethod};
-use crate::runtime::Runtime;
+use crate::own_dispatch::OwnDispatch;
+use crate::runtime::{within, Runtime};
 use crate::test_world::BOLT11;
 
 /// A timer whose waits are over at once.
@@ -222,8 +223,9 @@ impl TestHost {
     }
 
     /// Load the wallet of `app` from the store of `env`, and give it a driver.
-    pub(crate) async fn load(&self, env: AppEnv, app: AppId) -> Driver {
+    pub(crate) async fn load(&self, mut env: AppEnv, app: AppId) -> Driver {
         let rail = self.rail();
+        let own_dispatch = OwnDispatch::before(&mut env);
         let loaded = Paykit::load(
             env,
             PaykitConfig::default(),
@@ -231,7 +233,7 @@ impl TestHost {
             Arc::clone(&rail) as Arc<_>,
             Arc::new(self.runtime.clone()),
         );
-        Driver::start(Box::pin(loaded).await.unwrap(), rail)
+        Driver::start(Box::pin(loaded).await.unwrap(), rail, own_dispatch)
     }
 
     /// Have the latest `pay` answer, and let the wallet act on it.
@@ -291,6 +293,11 @@ impl HomeserverReader for SlowHomeserver {
     }
 }
 
+/// For a wallet whose feed no loop follows: it is no wallet's transport.
+pub(crate) fn no_dispatch() -> Arc<OwnDispatch> {
+    OwnDispatch::over(Arc::new(Router::new()))
+}
+
 /// A Dispatch that answers nothing while it is held.
 pub(crate) struct SlowDispatch {
     inner: Arc<dyn Transport>,
@@ -299,20 +306,37 @@ pub(crate) struct SlowDispatch {
     pub(crate) panics: AtomicBool,
     pub(crate) asked: AtomicUsize,
     pub(crate) under_way: AtomicUsize,
+    /// The time limit of a request, none by default.
+    limit: Mutex<Option<(TestRuntime, u64)>>,
 }
 
 impl SlowDispatch {
     /// One before that of `signer`, not held yet.
     pub(crate) fn before(signer: &TestSigner, router: &Router) -> Arc<Self> {
+        Self::over(signer.dispatch().transport(), signer, router)
+    }
+
+    /// As [`Self::before`], where `inner` leads to the Dispatch of `signer`.
+    pub(crate) fn over(
+        inner: Arc<dyn Transport>,
+        signer: &TestSigner,
+        router: &Router,
+    ) -> Arc<Self> {
         let slow = Arc::new(Self {
-            inner: signer.dispatch().transport(),
+            inner,
             held: AtomicBool::new(false),
             panics: AtomicBool::new(false),
             asked: AtomicUsize::new(0),
             under_way: AtomicUsize::new(0),
+            limit: Mutex::default(),
         });
         router.add(signer.origin(), Arc::clone(&slow) as Arc<_>);
         slow
+    }
+
+    /// Have each request without an answer after `ms` of the test's time end as timed out.
+    pub(crate) fn times_out_after(&self, runtime: &TestRuntime, ms: u64) {
+        *self.limit.lock().unwrap() = Some((runtime.clone(), ms));
     }
 }
 
@@ -336,10 +360,18 @@ impl Transport for SlowDispatch {
             self.under_way.fetch_add(1, Ordering::SeqCst);
             let _under_way = UnderWay(&self.under_way);
             assert!(!self.panics.load(Ordering::SeqCst), "the host panics");
-            while self.held.load(Ordering::SeqCst) {
-                tokio::task::yield_now().await;
-            }
-            self.inner.send(request).await
+            let answer = async {
+                while self.held.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+                self.inner.send(request).await
+            };
+            let limit = self.limit.lock().unwrap().clone();
+            let Some((runtime, ms)) = limit else {
+                return answer.await;
+            };
+            let answer = within(&runtime, ms, answer).await;
+            answer.unwrap_or(Err(TransportError::Timeout))
         })
     }
 }

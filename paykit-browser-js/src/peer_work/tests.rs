@@ -4,7 +4,7 @@
 use super::*;
 use crate::driver::Driver;
 use crate::test_world::{
-    self, ask_to_pay, invite, kinds, received, send_request, World, REJECTION, REQUEST,
+    self, ask_to_pay, invite, kinds, received, send_apart, send_request, World, REJECTION, REQUEST,
 };
 use crate::testing::{SlowDispatch, SlowHomeserver, TestHost, TestRuntime};
 use paykit_sdk::{AppEnv, PayOptions, Refusal, RequestRef, RequestStatus};
@@ -38,6 +38,8 @@ impl Payer {
         let other_request = ask_to_pay(&mut other_shop, &mut wallet).await;
         let slow = SlowDispatch::before(&world.payee, &world.router);
         wallet.send_apart(true);
+        let (id, app) = (wallet.identity(), wallet.app_id());
+        let driver = Driver::start(wallet, rail, Arc::clone(&world.own_dispatch));
         Self {
             host,
             runtime,
@@ -45,9 +47,9 @@ impl Payer {
             slow,
             other_shop,
             other_request,
-            id: wallet.identity(),
-            app: wallet.app_id(),
-            driver: Driver::start(wallet, rail),
+            id,
+            app,
+            driver,
         }
     }
 
@@ -55,11 +57,7 @@ impl Payer {
     async fn reopen_on(&mut self, env: AppEnv) {
         self.driver.close().await.unwrap();
         self.driver = self.host.load(env, self.app).await;
-        let apart = self.driver.call(|wallet| {
-            wallet.send_apart(true);
-            Box::pin(async { Ok(()) })
-        });
-        apart.await.unwrap();
+        send_apart(&self.driver).await;
     }
 
     fn hold(&self, held: bool) {

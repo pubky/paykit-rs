@@ -6,14 +6,15 @@
 //!
 //! - [`error`]: what a failed call means for the host, by the same cases and codes as the Swift
 //!   and Kotlin bindings (`paykit-ffi`);
-//! - [`input`]: how IDs, amounts and whole numbers are written in JavaScript, and the options of a
-//!   payment and of its preview;
+//! - [`input`]: how IDs, amounts and whole numbers are written in JavaScript, the options of a
+//!   payment and of its preview, and what a payee passes: a request, a credit's options, a list;
 //! - [`views`]: the shapes of what a page gets, such as a request, a payment or an error;
 //! - [`refusals`]: the refusals a page was shown, kept for the user to confirm;
 //! - [`enrollment`]: an app's request, its approval and its join, kept in the host's store;
 //! - [`driver`]: the one owner of a wallet, which runs the page's calls in their order, and its
 //!   requests to other people's servers in tasks beside them;
 //! - [`feed`]: the loop that waits on the feed beside the calls, and hands the host what it reads;
+//! - [`own_dispatch`]: whether the user's own Dispatch answers, which that loop goes by;
 //! - [`method`]: the host's payment method as the SDK's `Rail`, which never lets a payment that
 //!   may still be made be made again;
 //! - [`payment`]: what a call that pays answers;
@@ -54,6 +55,7 @@ mod flights;
 pub mod host;
 pub mod input;
 pub mod method;
+pub mod own_dispatch;
 pub mod payment;
 mod peer_work;
 pub mod refusals;

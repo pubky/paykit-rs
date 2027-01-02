@@ -195,6 +195,24 @@ async fn test_many_contacts_unanswered_wait_once_and_go_later() {
     }
 }
 
+/// A batch without an answer isn't tried again at once for the answer to one sent with it.
+#[tokio::test]
+async fn test_many_contacts_unanswered_are_not_tried_again_at_once() {
+    let w = World::new();
+    let mut shop = contacts_shop(&w, store()).await;
+    let contacts = contacts(&w, 16);
+    w.bob.dispatch().fail_next(Fault::Unanswered {
+        path: "/ops".into(),
+        after: 0,
+    });
+    let added = keep(&mut shop, &contacts).await;
+    assert_eq!(refused(&contacts, &added), all(8));
+    assert!(!shop.kept_to_send());
+    shop.receive(None).await.unwrap();
+    assert!(shop.kept_to_send());
+    assert_eq!(admitted(&shop, &contacts).await, all(16));
+}
+
 /// While the own Dispatch can't be reached, a call for many waits as long as one for a single
 /// contact: only the batches of its first turn try, at the same time.
 #[tokio::test]

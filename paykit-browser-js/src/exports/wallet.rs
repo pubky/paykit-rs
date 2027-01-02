@@ -8,7 +8,7 @@ use pubky_dispatch_client::transport::BoxFuture;
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
 
-use super::{argument, entries, nothing, plain, promise, with, SharedRefusals};
+use super::{argument, entries, nothing, plain, promise, pubky_id_of, with, SharedRefusals};
 use crate::driver::{Driver, PeerOutcome};
 use crate::error::WalletError;
 use crate::feed::FeedRead;
@@ -23,6 +23,7 @@ use crate::views::notice::NoticeView;
 use crate::views::peer::{kept_peer, pubky_ids, AllowListView, PeerAnswerView};
 use crate::views::receive::ReceiveReportView;
 
+mod payee;
 mod payments;
 
 /// An open wallet, in the worker that opened it. `completeEnrollment` and `openWallet` make one.
@@ -39,8 +40,8 @@ mod payments;
 /// those that only read or acknowledge what the wallet holds: `keptPeer`,
 /// `blockedCounterparties`, `unacknowledgedEvents`, `acknowledgeEvents`, `notices`,
 /// `acknowledgeNotice`, `messageDelivery`, `messageDeliveryAfterTry`, `requests`, `request`,
-/// `payments`, `payment`, `paymentOutcomes`, `acknowledgePaymentOutcome`, `receipts` and
-/// `requestReceipts`.
+/// `payments`, `payment`, `paymentOutcomes`, `acknowledgePaymentOutcome`, `receipts`,
+/// `requestReceipts`, `payeeActivity` and `retainedPayeeReceipts`.
 ///
 /// # Payments
 ///
@@ -56,6 +57,11 @@ mod payments;
 /// that gave it, until that wallet closes. The wallet keeps the latest 256, and apart from them
 /// every `ref` of the latest `requests`. A later `requests` replaces those, and a refusal that still
 /// stands keeps its `ref`.
+///
+/// # Asking for a payment
+///
+/// The page calls `sendRequest` once for an order, follows the request with `payeeActivity`, and has
+/// its payment credited with `confirmPayment`: the docs of each say what the page must not do.
 ///
 /// # Events
 ///
@@ -138,7 +144,7 @@ impl JsWallet {
     /// asks no service.
     #[wasm_bindgen(js_name = keptPeer)]
     pub fn kept_peer(&self, peer: &JsValue) -> Promise {
-        let call = peer_of(peer).map(|peer| {
+        let call = pubky_id_of(peer, "peer").map(|peer| {
             self.driver
                 .read(move |wallet| Box::pin(async move { Ok(wallet.kept_peer(&peer).await?) }))
         });
@@ -148,7 +154,7 @@ impl JsWallet {
     /// Add `peer` as a contact. For several contacts, call `keepPeers` once.
     #[wasm_bindgen(js_name = keepPeer)]
     pub fn keep_peer(&self, peer: &JsValue) -> Promise {
-        let call = peer_of(peer).map(|peer| {
+        let call = pubky_id_of(peer, "peer").map(|peer| {
             self.driver
                 .call(move |wallet| Box::pin(async move { Ok(wallet.keep_peer(&peer).await?) }))
         });
@@ -181,7 +187,7 @@ impl JsWallet {
     /// Remove `peer` as a contact. A grant to reply stays, until `removeReply`.
     #[wasm_bindgen(js_name = removeKeptPeer)]
     pub fn remove_kept_peer(&self, peer: &JsValue) -> Promise {
-        let call = peer_of(peer).map(|peer| {
+        let call = pubky_id_of(peer, "peer").map(|peer| {
             self.driver.call(move |wallet| {
                 Box::pin(async move {
                     let contacts = wallet.manage_contacts().await?;
@@ -195,7 +201,7 @@ impl JsWallet {
     /// Remove the grant of `peer` to reply. A contact stays one, until `removeKeptPeer`.
     #[wasm_bindgen(js_name = removeReply)]
     pub fn remove_reply(&self, peer: &JsValue) -> Promise {
-        let call = peer_of(peer).map(|peer| {
+        let call = pubky_id_of(peer, "peer").map(|peer| {
             self.driver.call(move |wallet| {
                 Box::pin(async move {
                     let contacts = wallet.manage_contacts().await?;
@@ -208,7 +214,7 @@ impl JsWallet {
 
     /// Block `peer`, which also holds every automatic payment to them.
     pub fn block(&self, peer: &JsValue) -> Promise {
-        let call = peer_of(peer).map(|peer| {
+        let call = pubky_id_of(peer, "peer").map(|peer| {
             self.driver
                 .call(move |wallet| Box::pin(async move { Ok(wallet.block(&peer).await?) }))
         });
@@ -217,7 +223,7 @@ impl JsWallet {
 
     /// Unblock `peer`.
     pub fn unblock(&self, peer: &JsValue) -> Promise {
-        let call = peer_of(peer).map(|peer| {
+        let call = pubky_id_of(peer, "peer").map(|peer| {
             self.driver
                 .call(move |wallet| Box::pin(async move { Ok(wallet.unblock(&peer).await?) }))
         });
@@ -240,6 +246,12 @@ impl JsWallet {
     /// with an `id`, or, if none has one, up to the last that was listed before this call, and no
     /// further. If it fails, acknowledge nothing until a later read succeeds: "Events" in the docs of
     /// `Wallet` has the whole rule.
+    ///
+    /// After a request that the user's Dispatch didn't answer, this first asks whether it answers
+    /// again, and the other calls go on meanwhile. If it doesn't, this rejects with the error of a
+    /// read without an answer. Call it again later all the same: if the account was started again at
+    /// another Dispatch, or the app was removed, a later call finds that out without an answer. To read
+    /// again and again, call `followFeed`.
     pub fn receive(&self) -> Promise {
         self.promise(Ok(self.driver.receive()), |summary, refusals| {
             js_value(&ReceiveReportView::new(summary, refusals))
@@ -251,6 +263,11 @@ impl JsWallet {
     /// "Events" in the docs of `Wallet` says, and answers `true`, or a promise of it, for the next
     /// read. Any other answer and every error end the loop. It may call the wallet and wait for
     /// that, unlike the other callbacks. A failed read is tried again after a pause.
+    ///
+    /// After a request that the user's Dispatch didn't answer, the loop first asks whether it answers
+    /// again, which holds up no other call. While it doesn't, `onRead` gets the error of a read
+    /// without an answer. Answer `true` all the same: if the account was started again at another
+    /// Dispatch, the loop finds that out and goes on there, and if the app was removed, it ends.
     ///
     /// `signal` is an `AbortSignal` that stops the loop, or left out. A read under way is still
     /// given to `onRead` then, but the loop doesn't wait for its answer.
@@ -327,8 +344,9 @@ impl JsWallet {
         self.promise(call, nothing)
     }
 
-    /// Have every queued message tried once, and wait for that. Call it before the page goes away. A
-    /// message that couldn't be delivered is no error, and stays queued.
+    /// Have every queued message tried once, and wait for that. A message that couldn't be delivered is
+    /// no error, and stays queued. "When to call `flush`" in the README says when: after some reads of
+    /// the feed too, since only this sends what a read queued by itself.
     pub fn flush(&self) -> Promise {
         self.promise(Ok(self.driver.flush()), nothing)
     }
@@ -360,8 +378,10 @@ impl JsWallet {
     }
 }
 
-fn peer_of(peer: &JsValue) -> Result<[u8; 32], WalletError> {
-    input::pubky_id(&argument(peer, "peer")?, "peer")
+/// The reason the user gives with an answer, a string or left out.
+fn reason_of(reason: &JsValue) -> Result<Option<String>, WalletError> {
+    let given = !(reason.is_undefined() || reason.is_null());
+    given.then(|| argument(reason, "reason")).transpose()
 }
 
 /// One that is no Pubky ID has an answer of its own, but the answer needs its text.

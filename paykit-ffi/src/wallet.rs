@@ -1312,9 +1312,9 @@ async fn passed(mut cut: watch::Receiver<Option<Instant>>) {
 /// Run the wallet's commands in their order until one ends the wallet, and a turn of its sends
 /// ([`Senders`]) whenever none waits, or before one that can wait ([`Command::CanWait`]). In
 /// between, a late answer from the host's `pay` for its App ID wakes it to settle, at most one
-/// settle queued at a time, and an unrecorded answer is retried with a growing wait. After a call
-/// whose write was only saved, behind earlier ones the Dispatch hadn't answered, it sends them
-/// while nothing else waits ([`Paykit::send_kept`]).
+/// settle queued at a time, and an unrecorded answer is retried with a growing wait. What calls
+/// saved while the Dispatch didn't answer it sends while nothing else waits
+/// ([`Paykit::kept_to_send`]).
 async fn serve(
     mut app: Paykit,
     id: AppId,

@@ -43,6 +43,7 @@ use crate::driver::Driver;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::error::WalletError;
 use crate::input;
+use crate::own_dispatch::OwnDispatch;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::testing::{NoWait, TestRuntime};
 
@@ -74,12 +75,16 @@ pub(crate) struct World {
     pub(crate) payer: TestSigner,
     pub(crate) payee: TestSigner,
     pub(crate) router: Arc<Router>,
+    /// The transport of the wallet that [`Self::new`] gives, for its driver.
+    pub(crate) own_dispatch: Arc<OwnDispatch>,
     /// The wallet's store.
     pub(crate) store: Arc<FaultStore>,
     /// The payee's app, whose calls send their messages before they return.
     pub(crate) shop: Paykit,
     /// The payment method of the payee's app.
     pub(crate) shop_rail: Arc<FakeRail>,
+    /// The store of the payee's app, to load it again.
+    pub(crate) shop_store: Arc<MemoryStore>,
     pub(crate) request: RequestRef,
 }
 
@@ -93,21 +98,26 @@ impl World {
         let router = Arc::new(Router::new());
         let payer = signer("payer", &clock, &homeserver, &router);
         let store = Arc::new(FaultStore::new(Arc::new(MemoryStore::new()), Fault::None));
-        let env = payer.env_with(Arc::clone(&store) as Arc<_>, Arc::clone(&router) as Arc<_>);
+        let transport = Arc::clone(&router) as Arc<_>;
+        let mut env = payer.env_with(Arc::clone(&store) as Arc<_>, transport);
+        let own_dispatch = OwnDispatch::before(&mut env);
         let pay = AppScopes::new().pay().manage_contacts();
         let config = PaykitConfig::default();
         let mut wallet = join(&payer, env, config, pay, rail, Arc::clone(&timer)).await;
 
         let payee = signer("payee", &clock, &homeserver, &router);
-        let (mut shop, shop_rail) = shop(&payee, &router, timer).await;
+        let shop_store = Arc::new(MemoryStore::new());
+        let (mut shop, shop_rail) = shop(&payee, &shop_store, &router, timer).await;
         let request = ask_to_pay(&mut shop, &mut wallet).await;
         let world = Self {
             payer,
             payee,
             router,
+            own_dispatch,
             store,
             shop,
             shop_rail,
+            shop_store,
             request,
         };
         (world, wallet)
@@ -118,7 +128,8 @@ impl World {
     pub(crate) async fn another_shop(&self, name: &str, timer: Arc<dyn Timer>) -> Paykit {
         let (clock, homeserver) = (self.payer.clock(), self.payer.homeserver());
         let payee = signer(name, clock, homeserver, &self.router);
-        shop(&payee, &self.router, timer).await.0
+        let store = Arc::new(MemoryStore::new());
+        shop(&payee, &store, &self.router, timer).await.0
     }
 
     /// The payer's Dispatch.
@@ -207,25 +218,30 @@ impl World {
     }
 
     /// The Dispatch takes the payer's `app` no more, and nothing says that it was removed.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn revoke(&self, app: [u8; 16]) {
         self.payer.dispatch().revoke(app).unwrap();
     }
 
-    /// The payer's signer removes `app`: revoked at the Dispatch, then published (Dispatch spec
-    /// 12.2).
+    /// The payer's signer removes `app` ([`remove_app`]).
     pub(crate) fn remove(&self, app: [u8; 16]) {
-        self.revoke(app);
-        let removed = RemovedApp {
-            app_id: app,
-            distrust_from: START_MS,
-        };
-        let published = self.payer.next_doc(|body| {
-            body.apps.retain(|listed| listed.app_id != app);
-            body.removed.push(removed);
-            body.data_epoch += 1;
-        });
-        published.unwrap();
+        remove_app(&self.payer, app);
     }
+}
+
+/// `signer` removes its `app`: revoked at the Dispatch, then published (Dispatch spec 12.2).
+pub(crate) fn remove_app(signer: &TestSigner, app: [u8; 16]) {
+    signer.dispatch().revoke(app).unwrap();
+    let removed = RemovedApp {
+        app_id: app,
+        distrust_from: START_MS,
+    };
+    let published = signer.next_doc(|body| {
+        body.apps.retain(|listed| listed.app_id != app);
+        body.removed.push(removed);
+        body.data_epoch += 1;
+    });
+    published.unwrap();
 }
 
 /// A [`World`], the payer's wallet, and its payment method.
@@ -297,13 +313,14 @@ pub(crate) fn approve(
     claim.plaintext()
 }
 
-/// The app of `payee`, which publishes its record at the Homeserver, and its payment method.
+/// The app of `payee` on `store`, which publishes its record at the Homeserver, and its payment method.
 async fn shop(
     payee: &TestSigner,
+    store: &Arc<MemoryStore>,
     router: &Arc<Router>,
     timer: Arc<dyn Timer>,
 ) -> (Paykit, Arc<FakeRail>) {
-    let env = payee.env_with(Arc::new(MemoryStore::new()), Arc::clone(router) as Arc<_>);
+    let env = payee.env_with(Arc::clone(store) as Arc<_>, Arc::clone(router) as Arc<_>);
     let clock = Arc::clone(payee.clock()) as Arc<dyn Clock>;
     let rail = Arc::new(FakeRail::with_clock(clock));
     let scopes = AppScopes::new().request();
@@ -408,6 +425,16 @@ pub(crate) async fn pay_unreadable_payee() -> PayResult {
     let payment = UnrequestedPayment::new(world.request.payee, amount("btc", "0.001"))
         .with_options(PayOptions::default().with_mode(public));
     Box::pin(wallet.pay_without_request(payment)).await
+}
+
+/// Have the wallet of `driver` send nothing inside its calls from now on, as outside of tests
+/// ([`Paykit::send_apart`]).
+pub(crate) async fn send_apart(driver: &Driver) {
+    let apart = driver.call(|wallet| {
+        wallet.send_apart(true);
+        Box::pin(async { Ok(()) })
+    });
+    apart.await.unwrap();
 }
 
 /// A call made on the Dispatch client itself, which the Dispatch answers.

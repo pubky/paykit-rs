@@ -4,12 +4,13 @@
 use super::*;
 use crate::runtime::PAY_LIMIT_MS;
 use crate::test_world;
-use crate::testing::{self, paid, TestHost, TestMethod, TestRuntime};
+use crate::testing::{self, no_dispatch, paid, TestHost, TestMethod, TestRuntime};
 use paykit_sdk::app_records::PublicAppFailure;
 use paykit_sdk::{PaykitError, RailError, Refusal};
 use std::collections::HashMap;
 use tokio::task::JoinHandle;
 
+mod payee;
 mod payee_turns;
 mod payments;
 mod peers;
@@ -64,6 +65,10 @@ impl Drop for TestWallet {
 impl Wallet for TestWallet {
     fn app_id(&self) -> [u8; 16] {
         APP
+    }
+
+    fn identity(&self) -> [u8; 32] {
+        [2; 32]
     }
 
     fn records_no_more(&self) -> bool {
@@ -207,7 +212,8 @@ impl World {
         let host = TestHost::default();
         let books = Arc::new(Mutex::new(Books::default()));
         let rail = host.rail();
-        let driver = Driver::start(TestWallet(Arc::clone(&books)), Arc::clone(&rail));
+        let wallet = TestWallet(Arc::clone(&books));
+        let driver = Driver::start(wallet, Arc::clone(&rail), no_dispatch());
         Self {
             host,
             rail,
@@ -220,7 +226,7 @@ impl World {
     fn reopen(&mut self) {
         self.rail = self.host.rail();
         let wallet = TestWallet(Arc::clone(&self.books));
-        self.driver = Arc::new(Driver::start(wallet, Arc::clone(&self.rail)));
+        self.driver = Arc::new(Driver::start(wallet, Arc::clone(&self.rail), no_dispatch()));
     }
 
     /// A call that notes its turn.
@@ -876,7 +882,8 @@ async fn test_driver_pay_needs_a_method_that_looks_payments_up() {
         Arc::new(runtime.clone()),
     );
     let books = Arc::new(Mutex::new(Books::default()));
-    let driver = Driver::start(TestWallet(Arc::clone(&books)), Arc::new(rail.unwrap()));
+    let wallet = TestWallet(Arc::clone(&books));
+    let driver = Driver::start(wallet, Arc::new(rail.unwrap()), no_dispatch());
     let paid = driver.pay(no_handoff).await;
     assert_eq!(refused(paid), "PaymentMethodWithoutLookup");
     driver.call(|_| Box::pin(async { Ok(()) })).await.unwrap();

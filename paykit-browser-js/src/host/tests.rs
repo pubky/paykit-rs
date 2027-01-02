@@ -470,7 +470,8 @@ async fn test_host_method_error_codes() {
 pub(crate) async fn payer(members: &str) -> (World, Driver) {
     let rail = Arc::new(rail(members));
     let (world, wallet) = World::new(Arc::clone(&rail) as Arc<_>, Arc::new(WorkerRuntime)).await;
-    (world, Driver::start(wallet, rail))
+    let driver = Driver::start(wallet, rail, Arc::clone(&world.own_dispatch));
+    (world, driver)
 }
 
 async fn pay(world: &World, driver: &Driver) -> PayOutcome {
@@ -530,7 +531,7 @@ async fn test_host_worker_sends_a_message_with_no_further_call() {
     let (mut world, mut wallet) =
         World::new(Arc::clone(&rail) as Arc<_>, Arc::new(WorkerRuntime)).await;
     wallet.send_apart(true);
-    let driver = Driver::start(wallet, rail);
+    let driver = Driver::start(wallet, rail, Arc::clone(&world.own_dispatch));
     let rejected = driver.reject_request(world.request, None);
     rejected.await.unwrap();
     for _ in 0..100 {

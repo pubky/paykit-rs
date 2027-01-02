@@ -29,7 +29,7 @@ async fn check_send_inputs(wallet: &NativeWallet, payee: &[u8]) {
         (KIND, "{", "body_json"),
         (KIND, r#"{"x":1,"x":2}"#, "body_json"),
         (KIND, r#"{"price":2.5}"#, "body_json"),
-        // Under opaque metadata the wire check passes, so the number reaches the bindings' own.
+        // Under opaque metadata the wire check passes, so the number reaches Paykit's own.
         (KIND, r#"{"metadata":{"price":1.50}}"#, "body_json"),
     ] {
         let result = wallet
