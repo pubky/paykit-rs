@@ -38,7 +38,10 @@ export interface WalletHost extends StoreHost {
  */
 export type HomeserverErrorCode = "Refused" | "Timeout" | "TooLarge";
 
-/** The reader of public Homeserver files. */
+/**
+ * The reader of public Homeserver files. `pubkyHomeserver` of the package's `homeserver` entry makes one
+ * on `@synonymdev/pubky`.
+ */
 export interface WalletHomeserver {
   /**
    * Read the file `path` of `identity`, a Pubky ID. Answer its bytes, or `null` only for a file that is
