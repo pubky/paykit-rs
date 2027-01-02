@@ -156,9 +156,10 @@ fn is_final(error: &WalletError) -> bool {
 /// that document at the Homeserver, at most every ten minutes, as the Dispatch client does in a read.
 ///
 /// Once it found one of the two, it looks no more, and lets reads go on until the wallet holds that
-/// document. It lets two go on, which is what the client needs to take the document, and then none
-/// for ten minutes: if the client can't read the document, each would hold the wallet until its time
-/// limit.
+/// document: two at once, which mostly is what the client needs to take it, and then one every three
+/// minutes. Each that doesn't take it holds the wallet until its time limit. That happens while the
+/// client can't read the document, and for up to ten minutes after the client looked for it itself, as
+/// it does for a payment.
 pub(crate) async fn dispatch_answers(shared: &Shared<Paykit>) -> Result<(), WalletError> {
     let dispatch = &shared.own_dispatch;
     if dispatch.unanswered().is_none() {

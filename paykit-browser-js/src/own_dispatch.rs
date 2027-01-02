@@ -11,10 +11,16 @@ use pubky_dispatch_core::records::{IdentityDoc, VersionOrder};
 
 use crate::input::pubky_id_text;
 
-/// How many reads of the feed go on without an answer for one look, until [`DOC_CACHE_MS`] after the
-/// last of them. The Dispatch client needs two: it looks for the own `identity.json` itself, and only
-/// in a read that begins after another of its requests got no answer.
-const READS_PER_LOOK: u8 = 2;
+/// How many reads of the feed go on without an answer as soon as a look found news. The Dispatch client
+/// looks for the own `identity.json` itself, and only in a read that begins after another of its
+/// requests got no answer, so mostly the second one takes the document.
+const READS_AT_ONCE: u8 = 2;
+
+/// How long after the last of these reads another one goes on, while the wallet still lacks the
+/// document. The client looks for it at most every [`DOC_CACHE_MS`], also for a payment. After one that
+/// was tried during the silence, the reads at once come too early, and one of the later ones takes the
+/// document.
+pub(crate) const READ_INTERVAL_MS: u64 = 3 * 60_000;
 
 /// A wallet's transport, which notes whether the last request to the user's own account got an
 /// answer. After one that didn't, the Dispatch is asked without the wallet before the feed is read
@@ -35,19 +41,15 @@ pub struct OwnDispatch {
 /// The last look for the own `identity.json` at the Homeserver, while the Dispatch doesn't answer.
 #[derive(Default)]
 struct Look {
-    /// When it was made, or the last read went on for it, by the worker's monotonic clock.
-    last_ms: Option<u64>,
+    /// When it was made, by the worker's monotonic clock.
+    made_ms: Option<u64>,
     found: Option<IdentityDoc>,
-    /// The reads that went on for it, up to [`READS_PER_LOOK`].
+    /// How many reads went on for it, and when the last one did.
     reads: u8,
+    last_read_ms: u64,
 }
 
 impl Look {
-    fn is_over(&self, now_ms: u64) -> bool {
-        self.last_ms
-            .is_none_or(|at| now_ms.saturating_sub(at) >= DOC_CACHE_MS)
-    }
-
     fn found_news(&self, held: &Held) -> bool {
         self.found.as_ref().is_some_and(|doc| held.lacks(doc))
     }
@@ -103,10 +105,11 @@ impl OwnDispatch {
     /// counts as done, whatever comes of it.
     pub(crate) fn look_due(&self, held: &Held, now_ms: u64) -> bool {
         let mut look = self.look();
-        let due = look.is_over(now_ms) && !look.found_news(held);
+        let over = |made_ms| now_ms.saturating_sub(made_ms) >= DOC_CACHE_MS;
+        let due = look.made_ms.is_none_or(over) && !look.found_news(held);
         if due {
             *look = Look {
-                last_ms: Some(now_ms),
+                made_ms: Some(now_ms),
                 ..Look::default()
             };
         }
@@ -119,20 +122,19 @@ impl OwnDispatch {
     }
 
     /// Whether a read of the feed goes on at `now_ms` though the Dispatch doesn't answer, because the
-    /// last look found what the wallet still lacks. If so, it counts as one of [`READS_PER_LOOK`]:
-    /// each can hold the wallet until its time limit.
+    /// last look found what the wallet still lacks: [`READS_AT_ONCE`], and then one every
+    /// [`READ_INTERVAL_MS`], since each can hold the wallet until its time limit. If so, it counts as
+    /// one of them.
     pub(crate) fn reads_on(&self, held: &Held, now_ms: u64) -> bool {
         let mut look = self.look();
         if !look.found_news(held) {
             return false;
         }
-        if look.is_over(now_ms) {
-            look.reads = 0;
-        }
-        let reads_on = look.reads < READS_PER_LOOK;
+        let since_ms = now_ms.saturating_sub(look.last_read_ms);
+        let reads_on = look.reads < READS_AT_ONCE || since_ms >= READ_INTERVAL_MS;
         if reads_on {
-            look.reads += 1;
-            look.last_ms = Some(now_ms);
+            look.reads = look.reads.saturating_add(1);
+            look.last_read_ms = now_ms;
         }
         reads_on
     }

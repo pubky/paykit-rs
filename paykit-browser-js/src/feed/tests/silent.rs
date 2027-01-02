@@ -1,7 +1,9 @@
 //! The reads of the feed while the user's own Dispatch doesn't answer.
 
 use super::*;
+use crate::own_dispatch::READ_INTERVAL_MS;
 use crate::testing::SlowHomeserver;
+use paykit_sdk::PayOptions;
 use pubky_dispatch_client::app::{OpBatch, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::{Fault, ScriptedDispatch, Seeds, TestIdentity, START_MS};
@@ -15,11 +17,18 @@ use serde_json::Value;
 /// The time limit of a request here.
 const LIMIT_MS: u64 = 41_000;
 
+/// How much time passes at once where a test waits for something.
+const STEP_MS: u64 = 5_000;
+
 /// The feed reads of the loop: a read, its question, which the Dispatch may hold for a second, and a
 /// wait.
 const READ: &str = "read";
 const ASK: &str = "ask";
 const WAIT: &str = "wait";
+
+/// How long it takes at most, after the client looked for the own `identity.json` in vain, until a read
+/// has it look again and ends. A pause and a question may come before that read.
+const FOLLOWED_MS: u64 = DOC_CACHE_MS + READ_INTERVAL_MS + MAX_PAUSE_MS + 2 * LIMIT_MS;
 
 /// Where the account goes on after the loss of its Dispatch.
 const NEXT: &str = "https://next-dispatch.example";
@@ -70,8 +79,31 @@ impl Silent {
         follower
     }
 
+    /// Let `ms` pass on the worker's timers. The wall clock stands still, by which the client counts
+    /// its ten minutes, and the Dispatch ends a wait it holds.
     async fn pass(&self, ms: u64) {
         self.p.host.runtime.pass(ms).await;
+    }
+
+    /// Let `ms` pass on the wall clock too.
+    async fn pass_for_all(&self, ms: u64) {
+        self.p.world.clock().advance_ms(ms);
+        self.pass(ms).await;
+    }
+
+    /// Let time pass for all until `done`, and tell how much did.
+    ///
+    /// # Panics
+    ///
+    /// Once more than `latest_ms` passed.
+    async fn pass_until(&mut self, latest_ms: u64, mut done: impl FnMut(&mut Self) -> bool) -> u64 {
+        let mut passed_ms = 0;
+        while !done(self) {
+            passed_ms += STEP_MS;
+            assert!(passed_ms <= latest_ms, "not within {latest_ms} ms");
+            self.pass_for_all(STEP_MS).await;
+        }
+        passed_ms
     }
 
     fn under_way(&self) -> usize {
@@ -119,6 +151,21 @@ impl Silent {
         next.deliver_identity(&doc.unwrap()).unwrap();
     }
 
+    /// The signer removes the app, and can't reach the Dispatch either.
+    fn remove(&self) {
+        let app_id = self.p.app;
+        let removed = self.p.world.payer.sign_next(|doc| {
+            doc.apps.retain(|listed| listed.app_id != app_id);
+            let distrust_from = START_MS;
+            doc.removed.push(RemovedApp {
+                app_id,
+                distrust_from,
+            });
+            doc.data_epoch += 1;
+        });
+        removed.unwrap();
+    }
+
     /// A `receive`, whose requests without an answer all reach their time limit.
     async fn receive(&self) -> FeedRead {
         let read = tokio::spawn(self.p.driver.receive());
@@ -151,9 +198,16 @@ fn unanswered_write() -> Fault {
     }
 }
 
-fn recovered<'a>(events: impl IntoIterator<Item = &'a AppEvent>) -> bool {
-    let recovered = |event: &AppEvent| matches!(event, AppEvent::ProviderRecovered { .. });
-    events.into_iter().any(recovered)
+/// Whether the wallet went on at the next Dispatch of the account.
+fn followed<'a>(events: impl IntoIterator<Item = &'a AppEvent>) -> bool {
+    let followed = |event: &AppEvent| matches!(event, AppEvent::ProviderChanged { .. });
+    events.into_iter().any(followed)
+}
+
+/// As [`followed`], in a read since the last look.
+fn has_followed(follower: &Follower) -> bool {
+    let reads = follower.reads.lock().unwrap();
+    followed(reads.iter().flatten().flat_map(|read| &read.report.events))
 }
 
 /// The case and the code of each failed read since the last look.
@@ -329,7 +383,7 @@ async fn test_feed_account_that_left_its_dispatch_is_read_without_its_answer() {
     assert_eq!(follower.failed(), [false; 0]);
     s.pass(LIMIT_MS).await;
     let events: Vec<_> = follower.events().into_iter().flatten().collect();
-    assert!(recovered(&events), "{events:?}");
+    assert!(followed(&events), "{events:?}");
 }
 
 /// The client looks for the document itself only in the second read.
@@ -350,7 +404,7 @@ async fn test_feed_account_that_left_before_a_wait_ended_is_followed_after_the_u
     assert_eq!((s.feed_reads(), s.looks()), (vec![ASK, READ], looks + 2));
     s.pass(LIMIT_MS).await;
     let events: Vec<_> = follower.events().into_iter().flatten().collect();
-    assert!(recovered(&events), "{events:?}");
+    assert!(followed(&events), "{events:?}");
 }
 
 #[tokio::test]
@@ -362,57 +416,96 @@ async fn test_feed_account_that_leaves_after_a_look_is_followed_from_the_next_on
     assert_eq!((follower.failed(), s.looks()), (vec![true], looks + 1));
     s.leave();
     s.feed_reads();
-    let mut passed_ms = 0;
-    while s.looks() == looks + 1 {
-        assert!(!s.feed_reads().contains(&READ));
-        s.pass(MIN_PAUSE_MS).await;
-        passed_ms += MIN_PAUSE_MS;
-    }
     // A pause and a question may have been under way.
     let latest_ms = DOC_CACHE_MS + MAX_PAUSE_MS + LIMIT_MS;
-    assert!((DOC_CACHE_MS..=latest_ms).contains(&passed_ms));
-    assert_eq!(s.feed_reads().last(), Some(&READ));
-    follower.failed();
-    for pass_ms in [LIMIT_MS, MAX_PAUSE_MS, LIMIT_MS, LIMIT_MS] {
-        s.pass(pass_ms).await;
-    }
-    let reads = std::mem::take(&mut *follower.reads.lock().unwrap());
-    let read = reads.iter().flatten().flat_map(|read| &read.report.events);
-    assert!(recovered(read), "{reads:?}");
+    let looked = |s: &mut Silent| {
+        let looked = s.looks() > looks + 1;
+        assert!(looked || !s.feed_reads().contains(&READ));
+        looked
+    };
+    let passed_ms = s.pass_until(latest_ms, looked).await;
+    assert!(passed_ms >= DOC_CACHE_MS, "{passed_ms}");
+    // The two reads at once, and the pause and the question between them.
+    let latest_ms = MAX_PAUSE_MS + 4 * LIMIT_MS;
+    s.pass_until(latest_ms, |_| has_followed(&follower)).await;
 }
 
 /// Each read that goes on without the answer can hold the wallet until its time limit.
 #[tokio::test]
-async fn test_feed_account_whose_document_the_client_cannot_read_gets_two_reads_in_ten_minutes() {
+async fn test_feed_account_whose_document_the_client_cannot_read_gets_few_reads() {
     let (mut s, follower) = Silent::during_a_wait().await;
     s.leave();
     s.pass(LIMIT_MS).await;
     s.pass(LIMIT_MS).await;
+    assert_eq!(s.feed_reads(), [ASK, READ]);
     let homeserver = Arc::clone(s.p.world.payer.homeserver());
     homeserver.set_down(true);
     let looks = s.looks();
-    for _ in 0..8 {
-        s.pass(MAX_PAUSE_MS).await;
+    let mut read_at_ms = vec![0];
+    for passed_ms in (0..DOC_CACHE_MS).step_by(STEP_MS as usize) {
+        if s.feed_reads().contains(&READ) {
+            read_at_ms.push(passed_ms);
+        }
+        s.pass_for_all(STEP_MS).await;
     }
-    let count = |reads: &[&str]| reads.iter().filter(|read| **read == READ).count();
-    let reads = s.feed_reads();
-    assert_eq!((count(&reads), reads.last()), (2, Some(&ASK)), "{reads:?}");
+    // The two at once, and the later ones.
+    assert_eq!(read_at_ms.len(), 4, "{read_at_ms:?}");
+    let later = read_at_ms[1..].windows(2).map(|reads| reads[1] - reads[0]);
+    for interval_ms in later {
+        let latest_ms = READ_INTERVAL_MS + MAX_PAUSE_MS + LIMIT_MS;
+        assert!((READ_INTERVAL_MS..=latest_ms).contains(&interval_ms));
+    }
     // That one is the client's.
     assert_eq!(s.looks(), looks + 1);
     assert!(follower.failed().iter().all(|failed| *failed));
 
     homeserver.set_down(false);
-    s.p.world.clock().advance_ms(DOC_CACHE_MS);
-    while count(&s.feed_reads()) == 0 {
-        assert_eq!(s.looks(), looks + 1);
-        s.pass(MIN_PAUSE_MS).await;
+    s.pass_until(FOLLOWED_MS, |_| has_followed(&follower)).await;
+}
+
+/// A payment that is tried during the silence has the client look for the document, and for ten minutes
+/// no read does then. So the two reads at once are in vain.
+#[tokio::test]
+async fn test_feed_news_after_a_payment_in_the_silence_are_found_by_a_later_read() {
+    for removes in [false, true] {
+        let (mut s, follower) = Silent::during_a_wait().await;
+        s.pass(LIMIT_MS).await;
+        s.pass(LIMIT_MS).await;
+        // The first look found no news. The next one isn't due yet.
+        assert_eq!(follower.failed(), [true]);
+        s.pass_for_all(DOC_CACHE_MS / 2).await;
+        let request = s.p.world.request;
+        let paying = tokio::spawn(s.p.driver.pay_request(request, PayOptions::default()));
+        let looks = s.looks();
+        s.p.host.runtime.settled().await;
+        assert_eq!(s.looks(), looks + 1, "removes: {removes}");
+        let paid = |_: &mut Silent| paying.is_finished();
+        let paying_ms = s.pass_until(3 * LIMIT_MS, paid).await;
+        let error = paying.await.unwrap().unwrap().outcome.unwrap_err();
+        assert_eq!(error.case(), "OutcomeUnknown");
+
+        if removes {
+            s.remove();
+        } else {
+            s.leave();
+        }
+        s.feed_reads();
+        let mut reads = 0;
+        let over = |s: &mut Silent| {
+            let new = s.feed_reads();
+            reads += new.iter().filter(|read| **read == READ).count();
+            if removes {
+                follower.ended.is_finished()
+            } else {
+                has_followed(&follower)
+            }
+        };
+        let passed_ms = s.pass_until(FOLLOWED_MS - paying_ms, over).await;
+        assert!(reads > 2, "{reads} in {passed_ms} ms, removes: {removes}");
+        if removes {
+            assert!(follower.end().await.unwrap_err().is_app_removed());
+        }
     }
-    // The client's again.
-    assert_eq!(s.looks(), looks + 2);
-    s.pass(LIMIT_MS).await;
-    let reads = std::mem::take(&mut *follower.reads.lock().unwrap());
-    let read = reads.iter().flatten().flat_map(|read| &read.report.events);
-    assert!(recovered(read), "{reads:?}");
 }
 
 #[tokio::test]
@@ -435,25 +528,14 @@ async fn test_feed_receive_follows_an_account_that_left_its_dispatch() {
         }
         s.receive().await.unwrap_err();
         let read = s.receive().await.unwrap();
-        assert!(recovered(&read.report.events), "{leaves_first}: {read:?}");
+        assert!(followed(&read.report.events), "{leaves_first}: {read:?}");
     }
 }
 
 #[tokio::test]
 async fn test_feed_loop_ends_once_the_app_is_removed_during_the_silence() {
     let (mut s, follower) = Silent::during_a_wait().await;
-    // The signer can't reach the Dispatch either.
-    let app_id = s.p.app;
-    let removed = s.p.world.payer.sign_next(|doc| {
-        doc.apps.retain(|listed| listed.app_id != app_id);
-        let distrust_from = START_MS;
-        doc.removed.push(RemovedApp {
-            app_id,
-            distrust_from,
-        });
-        doc.data_epoch += 1;
-    });
-    removed.unwrap();
+    s.remove();
     for _ in 0..2 {
         s.pass(LIMIT_MS).await;
         s.pass(LIMIT_MS).await;

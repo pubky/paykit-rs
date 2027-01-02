@@ -200,36 +200,58 @@ fn test_own_dispatch_look_that_finds_nothing_new_is_due_every_ten_minutes() {
 }
 
 #[test]
-fn test_own_dispatch_look_that_finds_news_lets_two_reads_go_on_every_ten_minutes() {
+fn test_own_dispatch_look_that_finds_news_lets_two_reads_go_on_at_once_and_then_one_at_a_time() {
     let before = held(document(5, 2, true));
     let dispatch = own(Ok(200), None);
     assert!(dispatch.look_due(&before, 5));
     dispatch.found(Some(document(6, 3, true)));
-    let again = 7 + DOC_CACHE_MS;
+    let third = 7 + READ_INTERVAL_MS;
+    // Later than it could be, and the time of the next begins with it.
+    let fourth = third + READ_INTERVAL_MS + 9;
+    let fifth = fourth + READ_INTERVAL_MS;
+    let long_after = fifth + 2 * DOC_CACHE_MS;
     for (now_ms, reads_on) in [
         (5, true),
         (7, true),
         (7, false),
-        // The ten minutes begin with the last read that went on.
-        (again - 1, false),
-        (again, true),
-        (again, true),
-        (again, false),
-        (again + DOC_CACHE_MS, true),
+        (third - 1, false),
+        (third, true),
+        (third, false),
+        (fourth, true),
+        (fifth - 1, false),
+        (fifth, true),
+        (long_after, true),
+        (long_after, false),
     ] {
+        // Not even ten minutes after the last one.
         assert!(!dispatch.look_due(&before, now_ms), "{now_ms}");
         assert_eq!(dispatch.reads_on(&before, now_ms), reads_on, "{now_ms}");
     }
     // It ends once the wallet holds the document, or a later one.
+    let now_ms = long_after + READ_INTERVAL_MS;
     for version in [6, 7] {
         let after = held(document(version, 3, true));
-        let now_ms = again + 2 * DOC_CACHE_MS;
         assert!(!dispatch.reads_on(&after, now_ms), "{version}");
-        assert!(!dispatch.look_due(&after, now_ms - 1), "{version}");
     }
-    assert!(dispatch.look_due(&held(document(6, 3, true)), again + 2 * DOC_CACHE_MS));
+    assert!(dispatch.look_due(&held(document(6, 3, true)), now_ms));
     // What an earlier look found doesn't count any more.
-    assert!(!dispatch.reads_on(&before, again + 2 * DOC_CACHE_MS));
+    assert!(!dispatch.reads_on(&before, now_ms));
+}
+
+/// News found later have their own two reads, whatever went on for earlier ones.
+#[test]
+fn test_own_dispatch_each_look_that_finds_news_lets_two_reads_go_on_at_once() {
+    let dispatch = own(Ok(200), None);
+    let mut now_ms = 5;
+    for version in [5, 6] {
+        let before = held(document(version, version, true));
+        assert!(dispatch.look_due(&before, now_ms));
+        dispatch.found(Some(document(version + 1, version + 1, true)));
+        for reads_on in [true, true, false] {
+            assert_eq!(dispatch.reads_on(&before, now_ms), reads_on, "{version}");
+        }
+        now_ms += DOC_CACHE_MS;
+    }
 }
 
 #[tokio::test]

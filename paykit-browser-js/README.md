@@ -259,7 +259,8 @@ Three things still hold the wallet until their time limit, up to 40 seconds:
 
 - a read that is under way, or that begins without that question, for a waiting message whose sender
   was looked up;
-- up to two reads in ten minutes, to follow the account or learn that the app was removed;
+- a read that is to follow the account, or learn that the app was removed: two at once, and then one
+  every three minutes until it did;
 - a call that asks the Dispatch itself, such as the first try of a new request.
 
 After each read that succeeded, the host stores what the events say, and only then acknowledges up to
