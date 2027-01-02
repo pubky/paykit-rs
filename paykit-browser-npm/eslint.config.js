@@ -2,6 +2,13 @@ import js from "@eslint/js";
 import { defineConfig, globalIgnores } from "eslint/config";
 import tseslint from "typescript-eslint";
 
+/** What the scripts use of Node's globals. */
+const nodeGlobals = Object.fromEntries(
+  ["Buffer", "console", "EventTarget", "MessageEvent", "process", "Response", "structuredClone", "URL"].map(
+    (name) => [name, "readonly"],
+  ),
+);
+
 export default defineConfig([
   globalIgnores(["dist/", "test-out/", "**/*.gen.ts"]),
   js.configs.recommended,
@@ -11,6 +18,10 @@ export default defineConfig([
     languageOptions: {
       parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname },
     },
+  },
+  {
+    files: ["scripts/**/*.mjs"],
+    languageOptions: { globals: nodeGlobals },
   },
   {
     files: ["src/**"],

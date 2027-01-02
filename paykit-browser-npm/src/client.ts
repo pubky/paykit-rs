@@ -13,6 +13,7 @@ import {
 } from "./bridge/protocol.js";
 import { paykitCalls, walletCalls, type PaykitCalls, type WalletCalls } from "./calls.js";
 import { walletError } from "./errors.js";
+import { maxFileBytes } from "./limits.js";
 import type { WalletError } from "./types/errors.js";
 import type { MethodDeclaration, PaymentMethod, WalletHost } from "./types/host.js";
 import { VERSION } from "./version.js";
@@ -62,9 +63,6 @@ export interface Paykit extends PaykitCalls {
  * than the page's, or its WebAssembly module didn't load.
  */
 export type ConnectErrorCode = StartFailure | "worker_unavailable";
-
-/** The largest file that the wallet takes of a Homeserver, in bytes. */
-const maxFileBytes = 524_288;
 
 const startFailures: Readonly<Record<ConnectErrorCode, string>> = {
   worker_unavailable: "the worker didn't start",

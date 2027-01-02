@@ -26,7 +26,10 @@
   "scripts": {
     "typecheck": "tsc && tsc -p tsconfig.build.json --noEmit",
     "lint": "eslint --max-warnings 0 .",
-    "test": "rm -rf test-out && tsc --noEmit false --outDir test-out && node --test \"test-out/test/**/*.test.js\""
+    "test": "rm -rf test-out && tsc --noEmit false --outDir test-out && node --test \"test-out/test/**/*.test.js\"",
+    "build": "scripts/build.sh",
+    "module:check": "node scripts/module-check.mjs",
+    "pack:check": "node scripts/pack-check.mjs"
   },
   "keywords": [
     "paykit",

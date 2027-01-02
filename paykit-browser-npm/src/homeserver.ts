@@ -1,3 +1,4 @@
+import { maxFileBytes } from "./limits.js";
 import type { HomeserverErrorCode, WalletHomeserver } from "./types/host.js";
 
 /** What `pubkyHomeserver` uses of a `Client` of `@synonymdev/pubky`. */
@@ -16,9 +17,6 @@ export interface PubkySdk {
 
 /** The longest that a read takes, in milliseconds. The wallet waits no longer either. */
 const longestReadMs = 10_000;
-
-/** The largest file that the wallet takes of a Homeserver, in bytes. */
-const maxFileBytes = 524_288;
 
 const failures: Readonly<Record<HomeserverErrorCode, string>> = {
   Refused: "the Homeserver refused access",
