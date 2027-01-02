@@ -24,6 +24,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - In Rust, `Paykit::request_to_answer` gives a request to a host that judges it before it rejects or
   cancels it. Unlike `Paykit::request`, it lists the records first if they aren't listed, as the
   rejection and the cancellation do.
+- In Rust, `Paykit::sent_request_is_recurring` tells a host whether a request the user sent is
+  recurring, before the host cancels it: that cancellation ends the whole subscription.
 - In Rust, `payload_hash` gives the hash that names a Payment Endpoint Payload, as
   `ShownDestination::payload_hash` and `PayOptions::expected_payload_hash` have it.
 - Acknowledging a failed payment outcome whose `reason` is empty is refused as a usage error where the
@@ -46,8 +48,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - The new crate `paykit-browser-js` is the start of a package for JavaScript in a browser. It enrolls
   an app, opens and closes its wallet, keeps contacts and blocks, follows the feed, and lists and
   acknowledges events and notices. It lists one-time Payment Requests, previews, pays, rejects and
-  cancels them, and lists payments, their outcomes and receipts. It can't request a payment yet, and
-  it isn't published: there is no npm package.
+  cancels them, and lists payments, their outcomes and receipts. It also sends and cancels one-time
+  requests, lists them with their payments, checks and credits a payment, and shares and withdraws
+  Private Payment Lists. Its README lists what is missing, such as recurring requests. It isn't
+  published: there is no npm package.
 
 ## [0.2.0-rc24] - 2027-01-01
 

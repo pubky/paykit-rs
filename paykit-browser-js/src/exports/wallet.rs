@@ -23,6 +23,7 @@ use crate::views::notice::NoticeView;
 use crate::views::peer::{kept_peer, pubky_ids, AllowListView, PeerAnswerView};
 use crate::views::receive::ReceiveReportView;
 
+mod payee;
 mod payments;
 
 /// An open wallet, in the worker that opened it. `completeEnrollment` and `openWallet` make one.
@@ -39,8 +40,8 @@ mod payments;
 /// those that only read or acknowledge what the wallet holds: `keptPeer`,
 /// `blockedCounterparties`, `unacknowledgedEvents`, `acknowledgeEvents`, `notices`,
 /// `acknowledgeNotice`, `messageDelivery`, `messageDeliveryAfterTry`, `requests`, `request`,
-/// `payments`, `payment`, `paymentOutcomes`, `acknowledgePaymentOutcome`, `receipts` and
-/// `requestReceipts`.
+/// `payments`, `payment`, `paymentOutcomes`, `acknowledgePaymentOutcome`, `receipts`,
+/// `requestReceipts`, `payeeActivity` and `retainedPayeeReceipts`.
 ///
 /// # Payments
 ///
@@ -56,6 +57,14 @@ mod payments;
 /// that gave it, until that wallet closes. The wallet keeps the latest 256, and apart from them
 /// every `ref` of the latest `requests`. A later `requests` replaces those, and a refusal that still
 /// stands keeps its `ref`.
+///
+/// # Asking for a payment
+///
+/// The page saves the order with a `paymentReference` of its own, and then calls `sendRequest` once.
+/// After a `receive`, `payeeActivity` shows how the request stands. Once it shows `ProofReceived`,
+/// `confirmPayment` credits the payment and sends the payer a receipt. Only the `status` `Receipted`
+/// says that a payment is credited. The docs of `sendRequest` say when the page must not ask again,
+/// and those of `confirmPayment` what it never confirms by itself.
 ///
 /// # Events
 ///
@@ -362,6 +371,12 @@ impl JsWallet {
 
 fn peer_of(peer: &JsValue) -> Result<[u8; 32], WalletError> {
     input::pubky_id(&argument(peer, "peer")?, "peer")
+}
+
+/// The reason the user gives with an answer, a string or left out.
+fn reason_of(reason: &JsValue) -> Result<Option<String>, WalletError> {
+    let given = !(reason.is_undefined() || reason.is_null());
+    given.then(|| argument(reason, "reason")).transpose()
 }
 
 /// One that is no Pubky ID has an answer of its own, but the answer needs its text.

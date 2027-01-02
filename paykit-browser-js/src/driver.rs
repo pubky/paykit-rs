@@ -38,6 +38,7 @@ use crate::payment::PaymentResult;
 use crate::peer_work::{Peers, Tasks};
 use crate::runtime::{before, refuse_reentry};
 
+mod payee;
 mod payments;
 mod peers;
 mod requests;

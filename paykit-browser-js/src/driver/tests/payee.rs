@@ -1,19 +1,24 @@
-//! What a payee sends through the driver: a request and a Private Payment List. The wallet sends
+//! What a payee does through the driver: requests, credits and Private Payment Lists. The wallet sends
 //! nothing inside its calls here ([`Paykit::send_apart`]), as outside of tests.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 use paykit_lib::bodies::ListEndpoint;
-use paykit_sdk::{ListCall, PaymentEndpointIdentifier, PaymentEndpointPayload, SentRequest};
-use pubky_dispatch_client::testing::{Router, TestSigner};
+use paykit_lib::periods::{AnchoredRule, Recurrence, Unit};
+use paykit_sdk::{
+    PayeeActivity, PayeeStatus, PaymentEndpointIdentifier, PaymentEndpointPayload, ReceiptDetails,
+    SentRequest,
+};
+use pubky_dispatch_client::testing::{Router, TestSigner, START_MS};
 
 use super::removed_app::code;
 use super::*;
-use crate::test_world::{amount, draft, received, World, BOLT11, REQUEST};
+use crate::test_world::{amount, draft, invite, received, remove_app, World, BOLT11, REQUEST};
 use crate::testing::SlowDispatch;
 
 const LIST: &str = "paykit.private_payment_list";
+const CANCELLATION: &str = "paykit.payment_request_cancellation";
 
 /// The payee of a [`World`], whose wallet has the driver, and the wallet of its payer.
 struct Payee {
@@ -21,6 +26,8 @@ struct Payee {
     router: Arc<Router>,
     runtime: TestRuntime,
     payer: Paykit,
+    /// The App ID of the payee's wallet.
+    app: [u8; 16],
     driver: Driver,
 }
 
@@ -42,25 +49,20 @@ impl Payee {
             router,
             runtime,
             payer,
+            app: shop.app_id(),
             driver: Driver::start(shop, rail),
         }
     }
 
     /// Ask the payer for 0.002 btc.
     fn send(&self) -> impl Future<Output = Result<SentRequest, WalletError>> + Send {
-        let payer = self.payer.identity();
-        self.driver.call(move |wallet| {
-            let draft = draft(amount("btc", "0.002"));
-            Box::pin(async move { Ok(wallet.send_request(payer, draft).await?) })
-        })
+        let draft = draft(amount("btc", "0.002"));
+        self.driver.send_request(self.payer.identity(), draft)
     }
 
-    /// How many requests the payee's list has. One is the world's.
-    async fn requests(&self) -> usize {
-        let listed = self
-            .driver
-            .read(|wallet| Box::pin(async move { Ok(wallet.payee_activity().await?.len()) }));
-        listed.await.unwrap()
+    /// What the payee's list has. One of its requests is the world's.
+    async fn listed(&self) -> Vec<PayeeActivity> {
+        self.driver.payee_activity().await.unwrap().entries
     }
 
     /// What the payer receives once the tasks have run as far as they get.
@@ -105,7 +107,7 @@ async fn test_driver_request_kept_for_a_lost_dispatch_goes_once_with_a_later_flu
     // The read records the request and queues its message.
     p.driver.receive().await.unwrap();
     assert!(p.payer_receives().await.is_empty());
-    assert_eq!(p.requests().await, 2);
+    assert_eq!(p.listed().await.len(), 2);
     p.driver.flush().await.unwrap();
     assert_eq!(p.payer_receives().await, [REQUEST]);
     p.driver.flush().await.unwrap();
@@ -115,18 +117,14 @@ async fn test_driver_request_kept_for_a_lost_dispatch_goes_once_with_a_later_flu
 #[tokio::test]
 async fn test_driver_request_that_fails_never_goes() {
     let mut p = Payee::new().await;
-    let payer = p.payer.identity();
-    let too_long = p.driver.call(move |wallet| {
-        let note = "a".repeat(20_000);
-        let metadata = serde_json::Map::from_iter([("note".to_owned(), note.into())]);
-        let draft = draft(amount("btc", "0.002")).with_metadata(metadata);
-        Box::pin(async move { Ok(wallet.send_request(payer, draft).await?) })
-    });
+    let metadata = serde_json::Map::from_iter([("note".to_owned(), "a".repeat(20_000).into())]);
+    let too_long = draft(amount("btc", "0.002")).with_metadata(metadata);
+    let too_long = p.driver.send_request(p.payer.identity(), too_long);
     assert_eq!(code(too_long.await), "message_too_large");
     p.driver.flush().await.unwrap();
     p.driver.receive().await.unwrap();
     assert!(p.payer_receives().await.is_empty());
-    assert_eq!(p.requests().await, 1);
+    assert_eq!(p.listed().await.len(), 1);
 }
 
 #[tokio::test]
@@ -147,30 +145,83 @@ async fn test_driver_closing_during_a_send_tells_what_became_of_the_request() {
 }
 
 #[tokio::test]
-async fn test_driver_list_goes_by_itself_unless_it_is_only_queued() {
+async fn test_driver_cancelled_request_is_over_and_its_payer_told() {
+    let mut p = Payee::new().await;
+    let record = p.listed().await[0].record;
+    p.driver.cancel_sent_request(record, None).await.unwrap();
+    assert_eq!(p.listed().await[0].status, PayeeStatus::Cancelled);
+    assert_eq!(p.payer_receives().await, [CANCELLATION]);
+    let again = p.driver.cancel_sent_request(record, None);
+    assert_eq!(code(again.await), "cancelled");
+}
+
+#[tokio::test]
+async fn test_driver_recurring_request_is_not_cancelled() {
+    let mut p = Payee::new().await;
+    let monthly = AnchoredRule::new(START_MS, 1, Unit::Month).unwrap();
+    let monthly = Recurrence::new(monthly, START_MS, None).unwrap();
+    let recurring = draft(amount("btc", "0.002")).with_recurrence(monthly);
+    let sent = p.driver.send_request(p.payer.identity(), recurring);
+    sent.await.unwrap();
+    assert_eq!(p.payer_receives().await, [REQUEST]);
+    let recurring = |listed: Vec<PayeeActivity>| listed.into_iter().find(|entry| entry.recurring);
+    let record = recurring(p.listed().await).unwrap().record;
+
+    let cancelled = p.driver.cancel_sent_request(record, None);
+    assert_eq!(code(cancelled.await), "not_found");
+    let listed = recurring(p.listed().await).unwrap();
+    assert_eq!(listed.status, PayeeStatus::Requested);
+    p.driver.flush().await.unwrap();
+    assert!(p.payer_receives().await.is_empty());
+}
+
+#[tokio::test]
+async fn test_driver_list_goes_with_the_next_flush() {
     let mut p = Payee::new().await;
     let payer = p.payer.identity();
-    let published = p.driver.call(move |wallet| {
-        Box::pin(async move { Ok(wallet.publish_list_to(payer, list("lnbc1one")).await?) })
-    });
+    let published = p.driver.publish_list_to(payer, list("lnbc1one"));
     published.await.unwrap();
-    assert_eq!(p.payer_receives().await, [LIST]);
-
-    let queued = p.driver.call(move |wallet| {
-        let call = ListCall::Publish {
-            recipient: payer,
-            endpoints: list("lnbc1two"),
-        };
-        Box::pin(async move { Ok(wallet.queue_list(call).await?) })
-    });
-    queued.await.unwrap();
     assert!(p.payer_receives().await.is_empty());
     p.driver.flush().await.unwrap();
     assert_eq!(p.payer_receives().await, [LIST]);
 
-    let withdrawn = p
-        .driver
-        .call(move |wallet| Box::pin(async move { Ok(wallet.withdraw_list_from(payer).await?) }));
-    withdrawn.await.unwrap();
+    p.driver.withdraw_list_from(payer).await.unwrap();
+    assert!(p.payer_receives().await.is_empty());
+    p.driver.flush().await.unwrap();
     assert_eq!(p.payer_receives().await, [LIST]);
+}
+
+#[tokio::test]
+async fn test_driver_list_that_never_left_is_withdrawn_with_nothing_sent() {
+    let mut p = Payee::new().await;
+    let payer = p.payer.identity();
+    let published = p.driver.publish_list_to(payer, list("lnbc1one"));
+    published.await.unwrap();
+    p.driver.withdraw_list_from(payer).await.unwrap();
+    p.driver.flush().await.unwrap();
+    assert!(p.payer_receives().await.is_empty());
+}
+
+#[tokio::test]
+async fn test_driver_removed_app_of_a_payee_only_reads() {
+    let mut p = Payee::new().await;
+    let (payer, record) = (p.payer.identity(), p.listed().await[0].record);
+    remove_app(&p.signer, p.app);
+    assert_eq!(code(invite(&p.driver).await), "app_removed");
+
+    assert_eq!(p.listed().await.len(), 1);
+    let receipts = p.driver.retained_payee_receipts().await.unwrap();
+    assert!(receipts.is_empty());
+
+    let d = &p.driver;
+    assert_eq!(code(p.send().await), "app_removed");
+    let cancelled = d.cancel_sent_request(record, None);
+    assert_eq!(code(cancelled.await), "app_removed");
+    assert_eq!(code(d.verify_payment(record).await), "app_removed");
+    let credited = d.confirm_payment(record, ReceiptDetails::new());
+    assert_eq!(code(credited.await), "app_removed");
+    let published = d.publish_list_to(payer, list("lnbc1one"));
+    assert_eq!(code(published.await), "app_removed");
+    assert_eq!(code(d.withdraw_list_from(payer).await), "app_removed");
+    assert!(p.payer_receives().await.is_empty());
 }

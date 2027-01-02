@@ -1,8 +1,10 @@
 # paykit-browser-js
 
 `paykit-browser-js` is the start of Paykit's browser package: the Rust binding crate between
-[`paykit-sdk`](../paykit-sdk) and JavaScript in a browser. It enrolls an app, opens its wallet,
-receives with it, and pays one-time Payment Requests. It isn't published, and [what is missing](#what-is-missing) is below.
+[`paykit-sdk`](../paykit-sdk) and JavaScript in a browser. It enrolls an app, opens its wallet and
+receives with it. It pays one-time Payment Requests, sends them and credits their payments, and
+shares Private Payment Lists. It isn't published, and [what is missing](#what-is-missing) is
+below.
 
 The crate docs in [`src/lib.rs`](src/lib.rs) list its modules. Only `exports`, which is what
 JavaScript calls, and `host`, which calls the host's JavaScript, are for `wasm32-unknown-unknown`
@@ -55,6 +57,13 @@ A `Wallet` has these calls:
 | `paymentOutcomes()`, `acknowledgePaymentOutcome(outcome)` | lists the outcomes the host still has to acknowledge, and acknowledges one |
 | `payments()`, `payment(attemptId)` | lists the payments in the wallet's journal, and reads one |
 | `receipts()`, `requestReceipts(id)` | lists the receipts of the payees, all or those for one request |
+| `sendRequest(to, draft)` | asks someone for a payment ([Asking for a payment](#asking-for-a-payment)) |
+| `cancelSentRequest(record, reason)` | cancels a one-time request the user sent |
+| `payeeActivity()` | lists the one-time requests the user sent, and the payments they received without one |
+| `verifyPayment(record)` | tells when a payment was made, and credits nothing |
+| `confirmPayment(record, options)` | credits a payment, and sends the payer a receipt |
+| `retainedPayeeReceipts()` | lists the receipts the user issued |
+| `publishListTo(recipient, endpoints)`, `withdrawListFrom(recipient)` | shares a Private Payment List with one contact, or ends that ([Sharing a Private Payment List](#sharing-a-private-payment-list)) |
 
 - Each returns a promise. It rejects with an error's plain object ([Errors](#errors)), and none
   throws.
@@ -125,8 +134,8 @@ identity secret.
 ### Messages and look-ups
 
 A call only queues its messages. Tasks beside the calls send them with no further call, one task
-for each contact, so a contact that can't be reached holds up nobody else. The same tasks look up
-the senders that received messages wait for.
+for each contact, so a contact that can't be reached holds up nobody else. Only a Private Payment List
+waits for the next `flush`. The same tasks look up the senders that received messages wait for.
 
 - `flush` has every queued message tried once, also those whose contact couldn't be reached
   before, and waits for that. Call it before the page goes away.
@@ -162,6 +171,68 @@ again. A payment that wasn't started yet takes the same `ref` in `confirmed`.
 The docs of `payRequest` in
 [`src/exports/wallet/payments.rs`](src/exports/wallet/payments.rs) list each outcome. What the page
 does when a call rejects is there, and in the docs of `requestDestinationPreview`.
+
+### Asking for a payment
+
+1. Save the order with a Payment Reference of its own, which no other order has. Take a payment
+   endpoint of its own too: where two payers can pay one address, one of them can claim the other's
+   payment.
+2. Call `sendRequest(to, draft)` once, where `draft` is such as
+   `{ amount: { asset: "btc", value: "0.001" }, paymentReference, destination: { kind: "Endpoints",
+   endpoints: [{ identifier, payload }] } }`. Once it resolved, the request is made. Store the
+   `requestHash` of its `request` on the order, and never send a second one, whatever its `delivery`
+   says: the payer could pay both. One that is `Kept` goes with a `flush` after the next `receive`
+   that succeeds.
+3. After a `receive`, find the order in the `entries` of `payeeActivity` by that hash. Its `status`
+   says how it stands. `ProofReceived` is only the payer's word that they paid.
+4. Call `confirmPayment(record, {})` with the `record` of that entry. An ID says that the payment is
+   credited and its receipt goes to the payer, and the entry becomes `Receipted`. To call it again is
+   safe: one payment is credited once. `verifyPayment(record)` looks at the payment the same way, and
+   credits nothing.
+
+**If `sendRequest` rejects, no request was made and none goes out later, except with the code
+`maybe_sent`.** That one doesn't say, and neither does a page or worker that ended during the call.
+Then:
+
+1. Open the wallet again if it isn't open, and call `receive` until a report has neither `more` nor
+   `stopped`, and no event `KeptBatchesWaiting`.
+2. Look for the order's Payment Reference in `payeeActivity`. If an entry has it, the request was
+   made.
+3. If none has it, show the order as not sent only when `leftOut` is 0 and `complete` is `true`.
+   Otherwise it isn't known yet.
+4. Let a person decide whether to ask again, and save a new Payment Reference first. The package
+   never sends a request again by itself, and the page must not either.
+
+**A `null` of `confirmPayment` or `verifyPayment` doesn't say that nothing was paid.** The payment
+method may not confirm the payment yet, the proof may not be what the request asks for, or a receipt
+the wallet kept may credit it already. In one case there is a notice, `SettlementCreditedElsewhere`:
+the payment is credited to another request or payment. Never tell the user that it wasn't paid.
+
+With `maybe_credited` the wallet can't tell whether the payment is credited already, and with
+`settlement_bucket_full` it can't mark the credit, so the payment could be credited again later. Show
+the payment as received and not confirmed. The one who runs the shop may credit it by hand, once the
+page showed them that risk: `confirmPayment` takes `maybeCreditedConfirmed: true` for the first and
+`unmarkedCreditConfirmed: true` for the second. Each lifts only its own refusal, and is for that one
+`record`. Never pass one the user wasn't asked about. A payment without a request is never credited by
+hand.
+
+`cancelSentRequest` stops no payment that the payer already started. Its proof can still come, and
+counts. So before the page asks for the same order again, it waits, and takes a new Payment Reference.
+
+Everything the payer wrote, such as a `stopReason`, is their text: show it as text, never as markup,
+and keep it out of logs. The docs of each call are in
+[`src/exports/wallet/payee.rs`](src/exports/wallet/payee.rs). What a draft, the options and a list
+may have is in [`src/input/payee.rs`](src/input/payee.rs).
+
+### Sharing a Private Payment List
+
+`publishListTo(recipient, endpoints)` gives one contact their whole list, an array of
+`{ identifier, payload, singleUse }`, in place of an earlier one. `singleUse` is always there, and
+`true` for an address or an invoice made for one payment of this contact. Take a new one for each
+list that changes, and never give one to two contacts. `endpoint_reused` refuses one that is in a list
+shared now. `withdrawListFrom(recipient)` ends the sharing.
+
+Both only queue the list. Call `flush` after the last one to send them.
 
 ### Previews and payments in the driver
 
@@ -201,11 +272,15 @@ with `Closed` once the wallet closes, and with `app_removed` once the app was re
 
 ## What is missing
 
-- Requesting a payment, recurring requests, Allowances, payments without a request, and the user's
-  decision on a payment that stays uncertain aren't exported yet.
-- A recurring request isn't listed, and can't be previewed or paid. `rejectRequest` and
-  `cancelRequest` answer `not_found` for its ID and send nothing. So the user ends such a request in
-  an app that shows it.
+- These aren't exported yet: recurring requests and their Billing Periods, Allowances, sending a
+  payment without a request (`payeeActivity` still lists those the user received), the user's
+  decision on a payment that stays uncertain, public endpoints, lists for many contacts in one call
+  (`queue_lists` in the SDK), asking a contact to send messages again (`request_resend`), push, and
+  backup and restore.
+- A recurring request isn't listed, and can't be sent, previewed or paid. `rejectRequest`,
+  `cancelRequest` and `cancelSentRequest` answer `not_found` for it and send nothing. So the user
+  ends such a request in an app that shows it. `payeeActivity` counts those the user sent in
+  `recurringLeftOut`.
 - There is no npm package, and no test in a real browser. So opening the durable store through these
   functions isn't tested yet: Node has no Origin Private File System.
 - The browser can't read the payment records that moved to the user's Homeserver (Paykit spec 6.1),
@@ -213,7 +288,9 @@ with `Closed` once the wallet closes, and with `app_removed` once the app was re
   payment are judged without them. The lists count such payments in `notLoaded`. A request that one
   of them may have paid is refused as `may_be_paid`, with `mayBeMoved` in the refusal's `doubt`, and
   is paid only once the user confirms that. Don't confirm it in the user's place: it is what keeps a
-  request from being paid twice.
+  request from being paid twice. In the same way, `confirmPayment` refuses a payment that one of them
+  may have credited as `maybe_credited`, until the user confirms that. Without that record nobody can
+  tell, so a credit confirmed there can be the second one of the payment.
 - While the Dispatch doesn't answer, each read that `followFeed` tries again holds the
   wallet until that read's own time limit, and the other calls wait. After a request without an
   answer, `paykit-ffi` asks the Dispatch outside the wallet before it reads.
@@ -272,7 +349,8 @@ The second command runs the tests of `exports` and `host` under Node, with the `
 version in `Cargo.lock`. Opening a durable store needs a browser: the tests check the arguments up to
 there, and go on with a store in memory.
 
-`tests/errors.rs` maps the same SDK errors through this crate and through `paykit-ffi`, and
+`tests/exports.rs` compares the names in the tables under [Calls](#calls) with those the sources
+export. `tests/errors.rs` maps the same SDK errors through this crate and through `paykit-ffi`, and
 compares them with each other and with the host guide's table. The `Browser` workflow
 (`.github/workflows/browser.yml`) checks the `wasm32-unknown-unknown` build, and links the
 WebAssembly module in the `browser-release` profile.

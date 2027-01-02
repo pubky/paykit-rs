@@ -8,7 +8,7 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::JsValue;
 
 use super::super::{answer, argument, json, nothing, plain, with};
-use super::JsWallet;
+use super::{reason_of, JsWallet};
 use crate::error::WalletError;
 use crate::input;
 use crate::payment::PaymentResult;
@@ -327,8 +327,7 @@ fn request_of(id: &JsValue) -> Result<RequestRef, WalletError> {
 
 /// The request an answer is for, and the user's reason if there is one.
 fn answer_of(id: &JsValue, reason: &JsValue) -> Result<(RequestRef, Option<String>), WalletError> {
-    let none = reason.is_undefined() || reason.is_null();
-    let reason = (!none).then(|| argument(reason, "reason")).transpose()?;
+    let reason = reason_of(reason)?;
     Ok((request_of(id)?, reason))
 }
 

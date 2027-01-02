@@ -3072,6 +3072,31 @@ impl Paykit {
         Ok(msg_id)
     }
 
+    /// Whether the request the payee sent in `record` is recurring, for a host that judges it
+    /// before it calls [`Paykit::cancel_sent_request`], such as one that shows no recurring
+    /// request: that call ends a whole subscription. This one begins as it does: it makes the
+    /// first read a restore owes, and lists the records if they aren't listed. It records and
+    /// sends nothing.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Paykit::cancel_sent_request`] before it judges whether the request can still
+    /// be cancelled: [`Refusal::NotNow`] while the records can't be listed;
+    /// [`Refusal::ScopeMissing`] without `paykit_request`; [`Refusal::NotFound`], also for a
+    /// record that holds no request, such as a Billing Period's; the client's errors.
+    pub async fn sent_request_is_recurring(&mut self, record: &[u8; 32]) -> Result<bool> {
+        // A delivery operation for the whole call (Paykit spec 8.1).
+        let _delivery = self.delivery_operation();
+        self.refresh_own()?;
+        on_heap(|| self.first_read_before_writing()).await?;
+        self.refresh_own()?;
+        self.records_known().await?;
+        self.require_payee()?;
+        let (_, bound) = self.payee_record(record).await?;
+        let (_, request) = request_of(&bound).ok_or(Refusal::NotFound)?;
+        Ok(request.is_recurring())
+    }
+
     /// Sign the payee's cancellation of the request `request_hash`, whose record is at
     /// `target`, with the write its delivery needs beside it: the side it is sent from, for
     /// the label rule of senders (Paykit spec 3.4).

@@ -206,25 +206,30 @@ impl World {
     }
 
     /// The Dispatch takes the payer's `app` no more, and nothing says that it was removed.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn revoke(&self, app: [u8; 16]) {
         self.payer.dispatch().revoke(app).unwrap();
     }
 
-    /// The payer's signer removes `app`: revoked at the Dispatch, then published (Dispatch spec
-    /// 12.2).
+    /// The payer's signer removes `app` ([`remove_app`]).
     pub(crate) fn remove(&self, app: [u8; 16]) {
-        self.revoke(app);
-        let removed = RemovedApp {
-            app_id: app,
-            distrust_from: START_MS,
-        };
-        let published = self.payer.next_doc(|body| {
-            body.apps.retain(|listed| listed.app_id != app);
-            body.removed.push(removed);
-            body.data_epoch += 1;
-        });
-        published.unwrap();
+        remove_app(&self.payer, app);
     }
+}
+
+/// `signer` removes its `app`: revoked at the Dispatch, then published (Dispatch spec 12.2).
+pub(crate) fn remove_app(signer: &TestSigner, app: [u8; 16]) {
+    signer.dispatch().revoke(app).unwrap();
+    let removed = RemovedApp {
+        app_id: app,
+        distrust_from: START_MS,
+    };
+    let published = signer.next_doc(|body| {
+        body.apps.retain(|listed| listed.app_id != app);
+        body.removed.push(removed);
+        body.data_epoch += 1;
+    });
+    published.unwrap();
 }
 
 /// A [`World`], the payer's wallet, and its payment method.

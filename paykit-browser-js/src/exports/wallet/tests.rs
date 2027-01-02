@@ -50,15 +50,22 @@ pub(super) fn a_destination() -> Value {
     })
 }
 
+/// A request to send, and a Private Payment List.
+const A_DRAFT: &str = "{ amount: { asset: 'btc', value: '1' }, paymentReference: 'order-1',
+    destination: { kind: 'Any' } }";
+const A_LIST: &str =
+    "[{ identifier: 'btc-lightning-bolt11', payload: 'lnbc1invoice', singleUse: true }]";
+
 /// Every call of a wallet but `close`, with good arguments. But no wallet here has given the `ref`
 /// of `confirmPossiblyCancelled`, so that one is refused before its turn.
 fn calls() -> Vec<(&'static str, String)> {
     let one = someone("one");
     let of = |arguments: &str| arguments.to_owned();
     let event = format!("'{}'", "A".repeat(32));
-    // A request and a payment that the wallet doesn't know.
+    // A request, a payment and a record that the wallet doesn't know.
     let request = format!("{{ payee: {one}, requestHash: '{}' }}", "A".repeat(43));
     let attempt = format!("'{}'", "A".repeat(22));
+    let record = format!("'{}'", "A".repeat(43));
     let pay = format!("{request}, {{ destination: {} }}", a_destination());
     vec![
         ("allowList", of("")),
@@ -69,7 +76,7 @@ fn calls() -> Vec<(&'static str, String)> {
         ("removeKeptPeer", one.clone()),
         ("removeReply", one.clone()),
         ("block", one.clone()),
-        ("unblock", one),
+        ("unblock", one.clone()),
         ("blockedCounterparties", of("")),
         ("receive", of("")),
         ("followFeed", of("() => false")),
@@ -97,6 +104,14 @@ fn calls() -> Vec<(&'static str, String)> {
         ),
         ("receipts", of("")),
         ("requestReceipts", request),
+        ("sendRequest", format!("{one}, {A_DRAFT}")),
+        ("cancelSentRequest", record.clone()),
+        ("payeeActivity", of("")),
+        ("verifyPayment", record.clone()),
+        ("confirmPayment", format!("{record}, {{}}")),
+        ("retainedPayeeReceipts", of("")),
+        ("publishListTo", format!("{one}, {A_LIST}")),
+        ("withdrawListFrom", one),
     ]
 }
 
@@ -207,7 +222,9 @@ async fn test_exports_removed_app_still_reads_and_acknowledges() {
             | "paymentOutcomes"
             | "acknowledgePaymentOutcome"
             | "receipts"
-            | "requestReceipts" => {
+            | "requestReceipts"
+            | "payeeActivity"
+            | "retainedPayeeReceipts" => {
                 assert_eq!(error, &Value::Null, "{name}");
                 continue;
             }
@@ -305,6 +322,31 @@ async fn test_exports_argument_of_another_form_is_named() {
     }
     for value in ["undefined", "'hidden'", "{}"] {
         wrong.push((format!("acknowledgePaymentOutcome({value})"), "outcome"));
+    }
+    for value in ["undefined", "7", "'hidden'"] {
+        wrong.push((format!("sendRequest({value}, {A_DRAFT})"), "to"));
+        wrong.push((format!("publishListTo({value}, {A_LIST})"), "recipient"));
+        wrong.push((format!("withdrawListFrom({value})"), "recipient"));
+        wrong.push((format!("sendRequest({one}, {value})"), "draft"));
+        for (name, options) in [
+            ("cancelSentRequest", ""),
+            ("verifyPayment", ""),
+            ("confirmPayment", ", {}"),
+        ] {
+            wrong.push((format!("{name}({value}{options})"), "record"));
+        }
+    }
+    let recurring = format!("{{ ...{A_DRAFT}, recurrence: {{}} }}");
+    wrong.push((format!("sendRequest({one}, {recurring})"), "draft"));
+    let record = format!("'{}'", "A".repeat(43));
+    for value in ["7", "{}", "false"] {
+        wrong.push((format!("cancelSentRequest({record}, {value})"), "reason"));
+    }
+    for value in ["undefined", "null", "'hidden'", "{ hidden: 1 }"] {
+        wrong.push((format!("confirmPayment({record}, {value})"), "options"));
+    }
+    for value in ["undefined", "'hidden'", "{}", "[]"] {
+        wrong.push((format!("publishListTo({one}, {value})"), "endpoints"));
     }
     for (call, argument) in wrong {
         let error = run(&wallet, &format!("return await refused(w.{call});")).await;
@@ -669,15 +711,19 @@ async fn test_exports_feed_callback_may_make_every_call_before_it_returns() {
     for (name, answer) in by_call(&told[1]) {
         let expected = match name {
             "followFeed" => json!("AlreadyFollowed"),
-            // They run, and know no such event, notice or request.
+            // They run, and know no such event, notice, request or record.
             "acknowledgeEvents" => json!("NotSent"),
             "acknowledgeNotice"
             | "request"
             | "rejectRequest"
             | "cancelRequest"
             | "requestDestinationPreview"
-            | "payRequest" => json!("Permanent"),
+            | "payRequest"
+            | "verifyPayment"
+            | "confirmPayment" => json!("Permanent"),
             "confirmPossiblyCancelled" => json!("InvalidInput"),
+            // This app may not ask for payments.
+            "sendRequest" | "cancelSentRequest" | "publishListTo" => json!("NeedsUser"),
             _ => Value::Null,
         };
         assert_eq!(answer, &expected, "{name}");
