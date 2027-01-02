@@ -10,6 +10,7 @@ import type {
   DispatchAlarm,
   Divergence,
   DropReason,
+  EndpointCandidate,
   EnrollmentInfo,
   EnrollmentRequest,
   EntryReceipt,
@@ -20,6 +21,8 @@ import type {
   InviteCodeStatus,
   KeptPeer,
   MessageDelivery,
+  MethodPayment,
+  MethodProof,
   NoticeSubject,
   OneTimeRequest,
   PayeeActivityList,
@@ -431,6 +434,24 @@ export const receipts = [
   {"record":"text","payee":"text","requestHash":"text","period":{"startsAt":5,"endsAt":5},"attemptId":"text","messageId":"text","acceptedAtMs":null,"paymentReference":"text","metadataJson":"text"},
 ] as const satisfies readonly Receipt[];
 
+export const endpointCandidates = [
+  {"id":2,"identifier":"text","payload":"text","source":"Request","paidFor":"Request"},
+  {"id":2,"identifier":"text","payload":"text","source":"PeriodDetails","paidFor":"BillingPeriod"},
+  {"id":2,"identifier":"text","payload":"text","source":"PrivatePaymentList","paidFor":"Unrequested"},
+  {"id":2,"identifier":"text","payload":"text","source":"Public","paidFor":"Request"},
+] as const satisfies readonly EndpointCandidate[];
+
+export const methodPayments = [
+  {"payer":"text","payee":"text","identifier":"text","payload":"text","amount":{"asset":"text","value":"text"},"attemptId":"text","paymentReference":"text","userStarted":true,"allowanceRecordKey":"text"},
+  {"payer":"text","payee":"text","identifier":"text","payload":"text","amount":{"asset":"text","value":"text"},"attemptId":"text","paymentReference":null,"userStarted":false,"allowanceRecordKey":null},
+] as const satisfies readonly MethodPayment[];
+
+export const methodProofs = [
+  {"payer":"text","payee":"text","identifier":"text","payload":"text","amount":{"asset":"text","value":"text"},"paidFor":"Request","attemptId":"text","proofJson":"text"},
+  {"payer":"text","payee":"text","identifier":"text","payload":null,"amount":{"asset":"text","value":"text"},"paidFor":"BillingPeriod","attemptId":"text","proofJson":"text"},
+  {"payer":"text","payee":"text","identifier":"text","payload":"text","amount":{"asset":"text","value":"text"},"paidFor":"Unrequested","attemptId":"text","proofJson":"text"},
+] as const satisfies readonly MethodProof[];
+
 export const sentRequests = [
   {"messageId":"text","delivery":{"kind":"Kept","batchId":"text"},"request":{"payee":"text","requestHash":"text"}},
   {"messageId":"text","delivery":{"kind":"Queued","tries":5,"lastError":"text"},"request":null},
@@ -766,6 +787,9 @@ export interface SampleTypes {
   paymentEntries: PaymentEntry;
   receiptLists: ActivityList<Receipt>;
   receipts: Receipt;
+  endpointCandidates: EndpointCandidate;
+  methodPayments: MethodPayment;
+  methodProofs: MethodProof;
   sentRequests: SentRequest;
   payeeActivityLists: PayeeActivityList;
   payeeRequests: PayeeRequest;

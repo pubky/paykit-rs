@@ -1,5 +1,6 @@
-//! Samples of every shape a page gets, as the TypeScript of `paykit-browser-npm/test/answers.gen.ts`.
-//! The compiler checks there that the package's types say exactly what the shapes here are.
+//! Samples of every shape a page or its payment method gets, as the TypeScript of
+//! `paykit-browser-npm/test/answers.gen.ts`. The compiler checks there that the package's types say
+//! exactly what the shapes here are.
 //!
 //! The samples follow from the types of the members, so that none is left out: a member that may be
 //! `null` is so in one sample and isn't in another, a whole number comes as a number and as text, and
@@ -17,6 +18,7 @@ use super::super::enrollment::*;
 use super::super::error::*;
 use super::super::event::*;
 use super::super::feed::*;
+use super::super::method::*;
 use super::super::notice::*;
 use super::super::payee::*;
 use super::super::payment::*;
@@ -375,6 +377,18 @@ samples! {
     receipts: "Receipt" = ReceiptView {
         record, payee, request_hash, period, attempt_id, message_id, accepted_at_ms,
         payment_reference, metadata_json,
+    }
+
+    endpointCandidates: "EndpointCandidate" = EndpointCandidateView {
+        id, identifier, payload, source = ENDPOINT_SOURCES.to_vec(), paid_for = PAID_FOR.to_vec(),
+    }
+    methodPayments: "MethodPayment" = MethodPaymentView {
+        payer, payee, identifier, payload, amount, attempt_id, payment_reference, user_started,
+        allowance_record_key,
+    }
+    methodProofs: "MethodProof" = MethodProofView {
+        payer, payee, identifier, payload, amount, paid_for = PAID_FOR.to_vec(), attempt_id,
+        proof_json,
     }
 
     sentRequests: "SentRequest" = SentRequestView { message_id, delivery, request }

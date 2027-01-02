@@ -39,6 +39,7 @@ use crate::test_world::{
 };
 
 mod answers;
+mod method;
 mod payees;
 mod payments;
 

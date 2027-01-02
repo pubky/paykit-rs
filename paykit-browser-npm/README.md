@@ -26,7 +26,8 @@ The types are written by hand, and the Rust tests of `paykit-browser-js` hold th
   The compiler checks the types against those.
 - They write the calls that the crate exports, with their arguments, to `src/calls.gen.ts`. The compiler
   checks the interfaces in `src/calls.ts` against those.
-- They compare the names in `src/types/host.ts` with those the crate reads and writes.
+- Of what the host gives a wallet, they compare only the names: those in `src/types/host.ts` with those
+  the crate reads.
 
 Never edit the three files by hand. After a change of what crosses, the Rust tests fail until the files
 are written again. From the root of the repository:

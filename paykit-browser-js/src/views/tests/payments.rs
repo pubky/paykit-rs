@@ -31,7 +31,7 @@ fn request_json(request: RequestView) -> Value {
 
 /// A world whose request is paid, with the payee's receipt received. With it, the payment as the
 /// journal has it, whose proof stands for the text of the method's proof.
-async fn with_receipt() -> (World, Paykit, PaymentView) {
+pub(super) async fn with_receipt() -> (World, Paykit, PaymentView) {
     let (mut world, mut wallet, _) = world().await;
     let paid = Box::pin(wallet.pay_request(&world.request, PayOptions::default())).await;
     let attempt = paid.outcome.unwrap().attempt_id();

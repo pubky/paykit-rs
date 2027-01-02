@@ -1,4 +1,5 @@
-//! The values a page gets: plain data that a worker can post to its page.
+//! The values a page gets, and those its payment method gets: plain data that a worker can post to its
+//! page.
 //!
 //! Each shape is a struct or an enum that `serde` writes as JSON, in the encodings of
 //! [`input`](crate::input), and `js`, on `wasm32-unknown-unknown` only, makes a JavaScript value of
@@ -16,6 +17,7 @@ pub mod event;
 pub mod feed;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod js;
+pub mod method;
 pub mod notice;
 pub mod payee;
 pub mod payment;
