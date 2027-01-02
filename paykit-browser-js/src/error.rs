@@ -138,6 +138,27 @@ impl WalletError {
         }
     }
 
+    /// Whether the failure says that this app was removed, or that the Dispatch or its client no
+    /// longer takes it, as after a removal, but also for other reasons (Dispatch wire 7.2).
+    pub fn refuses_app(&self) -> bool {
+        self.failure().is_some_and(|failure| {
+            matches!(
+                failure.code.as_str(),
+                "app_removed"
+                    | "gone"
+                    | "not_current"
+                    | "dispatch_not_current"
+                    | "dispatch_cert_expired"
+            )
+        })
+    }
+
+    /// Whether the identity's signer removed this app.
+    pub(crate) fn is_app_removed(&self) -> bool {
+        self.failure()
+            .is_some_and(|failure| failure.code == "app_removed")
+    }
+
     /// This error of a step before the call wrote, sent or kept anything, such as a read: one
     /// that leaves open what that step's own request did comes as `NotSent`, since the call did
     /// nothing.
@@ -270,6 +291,11 @@ impl PaymentRefusal {
         &self.0
     }
 
+    /// What was refused, as a stable snake_case name: the code of the failure it comes as.
+    pub fn code(&self) -> &'static str {
+        refusal_case(&self.0).1
+    }
+
     /// A fixed description for display: the refusal's code and what its case means.
     pub fn reason(&self) -> String {
         let (category, code) = refusal_case(&self.0);
@@ -285,12 +311,16 @@ impl PaymentRefusal {
     }
 }
 
+impl From<Refusal> for PaymentRefusal {
+    fn from(refusal: Refusal) -> Self {
+        Self(refusal)
+    }
+}
+
 /// Only the code: the SDK's refusal text can quote what the Dispatch or the network said.
 impl std::fmt::Debug for PaymentRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("PaymentRefusal")
-            .field(&refusal_case(&self.0).1)
-            .finish()
+        f.debug_tuple("PaymentRefusal").field(&self.code()).finish()
     }
 }
 

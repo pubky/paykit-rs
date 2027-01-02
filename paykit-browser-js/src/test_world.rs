@@ -2,22 +2,45 @@
 //! tests that need the SDK's own wallet. It builds on every target.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
 
 use paykit_lib::scopes::{keyed_scopes, PAYKIT_SCOPE_NAMES};
 use paykit_sdk::rail::FakeRail;
 use paykit_sdk::{
-    AppEnv, AppScopes, Asset, Decimal, Paykit, PaykitConfig, PaymentAmount,
+    AppEnv, AppScopes, Asset, Decimal, PayOptions, Paykit, PaykitConfig, PaymentAmount,
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Rail, RequestDestination,
-    RequestDraft, RequestRef, Timer,
+    RequestDraft, RequestRef, RequestedScopes, Timer,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use paykit_sdk::{PayResult, PaymentMode, RequestStatus, UnrequestedPayment};
+use pubky_dispatch_client::app::AppEvent;
+#[cfg(not(target_arch = "wasm32"))]
+use pubky_dispatch_client::app::{EventId, UserConfirmed};
 use pubky_dispatch_client::clock::{Clock, TestClock};
-use pubky_dispatch_client::store::{MemoryStore, StateStore};
+use pubky_dispatch_client::store::{Fault, FaultStore, MemoryStore};
+#[cfg(not(target_arch = "wasm32"))]
+use pubky_dispatch_client::testing::ScriptedDispatch;
 use pubky_dispatch_client::testing::{
     AppSpec, ProtocolSpec, Router, Seeds, TestHomeserver, TestIdentity, TestSigner, START_MS,
 };
+use pubky_dispatch_core::records::{
+    AppCert, AppCertBody, AppRequest, Approval, ApprovalClaim, AuthRequest, ListedApp, RemovedApp,
+    DEFAULT_CERT_LIFETIME_MS,
+};
+
+use crate::driver::Driver;
+use crate::error::WalletError;
+use crate::payment::PaymentResult;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::testing::TestRuntime;
 
 const DAY_MS: u64 = 86_400_000;
+
+/// The kinds of a request, and of its rejection.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const REQUEST: &str = "paykit.payment_request";
+pub(crate) const REJECTION: &str = "paykit.payment_request_rejection";
 
 /// The endpoint the request is paid to.
 pub(crate) const BOLT11: &str = "btc-lightning-bolt11";
@@ -32,81 +55,308 @@ pub(crate) fn paykit_spec() -> ProtocolSpec {
 }
 
 /// The payer, and the payee's request for 0.001 btc.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // Only native tests load a wallet again.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // Only native tests use all of it.
 pub(crate) struct World {
-    payer: TestSigner,
-    router: Arc<Router>,
+    pub(crate) payer: TestSigner,
+    pub(crate) payee: TestSigner,
+    pub(crate) router: Arc<Router>,
     /// The wallet's store.
-    store: Arc<dyn StateStore>,
+    pub(crate) store: Arc<FaultStore>,
+    /// The payee's app, whose calls send their messages before they return.
+    pub(crate) shop: Paykit,
     pub(crate) request: RequestRef,
 }
 
 impl World {
     /// The world, and the payer's wallet on `rail`, which has received the request. Its calls
-    /// send their messages before they return.
+    /// send their messages before they return, unless it is told to [`Paykit::send_apart`].
     pub(crate) async fn new(rail: Arc<dyn Rail>, timer: Arc<dyn Timer>) -> (Self, Paykit) {
         paykit_sdk::send_before_return();
         let clock = Arc::new(TestClock::new(START_MS));
         let homeserver = Arc::new(TestHomeserver::new());
         let router = Arc::new(Router::new());
-        let signer = |name: &str| {
-            let signer = TestSigner::at(
-                TestIdentity::new(&Seeds::default(), name),
-                &format!("https://{name}-dispatch.example"),
-                Arc::clone(&clock),
-                Arc::clone(&homeserver),
-                paykit_spec(),
-            );
-            router.add_dispatch(signer.origin(), signer.dispatch());
-            signer
-        };
-        let (payer, payee) = (signer("payer"), signer("payee"));
-        let store: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
-        let env = payer.env_with(Arc::clone(&store), Arc::clone(&router) as Arc<_>);
-        let pay = AppScopes::new().pay();
+        let payer = signer("payer", &clock, &homeserver, &router);
+        let store = Arc::new(FaultStore::new(Arc::new(MemoryStore::new()), Fault::None));
+        let env = payer.env_with(Arc::clone(&store) as Arc<_>, Arc::clone(&router) as Arc<_>);
+        let pay = AppScopes::new().pay().manage_contacts();
         let mut wallet = join(&payer, env, pay, rail, Arc::clone(&timer)).await;
-        // The payer starts the conversation, so the payee's request is admitted (Paykit spec 1).
-        let payee_id = payee.identity().public();
-        wallet.app_mut().invite(&payee_id).await.unwrap();
 
-        let env = payee.env_with(Arc::new(MemoryStore::new()), Arc::clone(&router) as Arc<_>);
-        let rail = Arc::new(FakeRail::with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
-        let mut shop = join(&payee, env, AppScopes::new().request(), rail, timer).await;
-        let endpoint = (
-            PaymentEndpointIdentifier::new(BOLT11).unwrap(),
-            PaymentEndpointPayload::new(PAYLOAD).unwrap(),
-        );
-        let draft = RequestDraft::new(
-            PaymentAmount {
-                value: Decimal::new("0.001").unwrap(),
-                asset: Asset::new("btc").unwrap(),
-            },
-            PaymentReference::new("order-1").unwrap(),
-            RequestDestination::Endpoints(BTreeMap::from([endpoint])),
-        )
-        .with_proposal_expires_at_ms(START_MS + DAY_MS);
-        let sent = Box::pin(shop.send_request(wallet.identity(), draft)).await;
-        let request = sent.unwrap().request.unwrap();
-        Box::pin(wallet.receive(None)).await.unwrap();
+        let payee = signer("payee", &clock, &homeserver, &router);
+        let mut shop = shop(&payee, &router, timer).await;
+        let request = ask_to_pay(&mut shop, &mut wallet).await;
         let world = Self {
             payer,
+            payee,
             router,
             store,
+            shop,
             request,
         };
         (world, wallet)
     }
 
-    /// What the wallet runs on, to load it again.
+    /// Another payee, `name`, with its app.
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn another_shop(&self, name: &str, timer: Arc<dyn Timer>) -> Paykit {
+        let (clock, homeserver) = (self.payer.clock(), self.payer.homeserver());
+        let payee = signer(name, clock, homeserver, &self.router);
+        shop(&payee, &self.router, timer).await
+    }
+
+    /// The payer's Dispatch.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn own_dispatch(&self) -> &ScriptedDispatch {
+        self.payer.dispatch()
+    }
+
+    /// Have the payer's Dispatch hold a wait on the feed, as the service does, until the feed shows
+    /// something or the wait has passed by [`Self::clock`]
+    /// ([`ScriptedDispatch::release_held_reads`]). Without this it answers every wait at once.
+    pub(crate) fn hold_feed_waits(&self) {
+        let dispatch = self.payer.dispatch().holding_transport();
+        self.router.add(self.payer.origin(), dispatch);
+    }
+
+    /// The payer's Dispatch can't be reached.
+    pub(crate) fn lose_own_dispatch(&self) {
+        self.router.remove(self.payer.origin());
+    }
+
+    /// The wall clock of everyone here.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn clock(&self) -> &TestClock {
+        self.payer.clock()
+    }
+
+    /// What the wallet runs on, to load it again.
     pub(crate) fn env(&self) -> AppEnv {
         let router = Arc::clone(&self.router) as Arc<_>;
-        self.payer.env_with(Arc::clone(&self.store), router)
+        self.payer
+            .env_with(Arc::clone(&self.store) as Arc<_>, router)
+    }
+
+    /// The Dispatch takes the payer's `app` no more, and nothing says that it was removed.
+    pub(crate) fn revoke(&self, app: [u8; 16]) {
+        self.payer.dispatch().revoke(app).unwrap();
+    }
+
+    /// The payer's signer removes `app`: revoked at the Dispatch, then published (Dispatch spec
+    /// 12.2).
+    pub(crate) fn remove(&self, app: [u8; 16]) {
+        self.revoke(app);
+        let removed = RemovedApp {
+            app_id: app,
+            distrust_from: START_MS,
+        };
+        let published = self.payer.next_doc(|body| {
+            body.apps.retain(|listed| listed.app_id != app);
+            body.removed.push(removed);
+            body.data_epoch += 1;
+        });
+        published.unwrap();
     }
 }
 
+/// The signer of `name`, whose account has a Dispatch of its own.
+fn signer(
+    name: &str,
+    clock: &Arc<TestClock>,
+    homeserver: &Arc<TestHomeserver>,
+    router: &Router,
+) -> TestSigner {
+    let signer = TestSigner::at(
+        TestIdentity::new(&Seeds::default(), name),
+        &format!("https://{name}-dispatch.example"),
+        Arc::clone(clock),
+        Arc::clone(homeserver),
+        paykit_spec(),
+    );
+    router.add_dispatch(signer.origin(), signer.dispatch());
+    signer
+}
+
+/// The signer of someone with a Dispatch of their own, and no app yet.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn newcomer() -> TestSigner {
+    let clock = Arc::new(TestClock::new(START_MS));
+    let homeserver = Arc::new(TestHomeserver::new());
+    signer("newcomer", &clock, &homeserver, &Router::new())
+}
+
+/// The claim by which `signer` approves the app's signed request, made at the sign-in `auth`, for
+/// `scopes`. An app approved before gets another certificate.
+pub(crate) fn approve(
+    signer: &TestSigner,
+    auth: &AuthRequest,
+    signed_request: &[u8],
+    scopes: &RequestedScopes,
+) -> Vec<u8> {
+    let key = signer.identity().key();
+    let request = AppRequest::verify(&serde_json::from_slice(signed_request).unwrap()).unwrap();
+    let body = AppCertBody::new(
+        signer.identity().public(),
+        request.body().signing_key,
+        request.body().bundle_key,
+        scopes.scopes.clone(),
+        &scopes.permissions,
+        START_MS,
+        START_MS + DEFAULT_CERT_LIFETIME_MS,
+    );
+    let cert = AppCert::issue(key, body).unwrap();
+    let listed = ListedApp {
+        app_id: cert.app_id(),
+        cert: cert.hash(),
+    };
+    let doc = signer.next_doc(|doc| {
+        doc.apps.retain(|app| app.app_id != listed.app_id);
+        doc.apps.push(listed);
+    });
+    let doc = doc.unwrap();
+    let has_keys = |scope: &str| signer.spec().has_keys(scope);
+    let approval = Approval::issue(key, &request, cert, doc, &has_keys).unwrap();
+    let claim = ApprovalClaim::sign(key, auth, &approval).unwrap();
+    claim.plaintext()
+}
+
+/// The app of `payee`.
+async fn shop(payee: &TestSigner, router: &Arc<Router>, timer: Arc<dyn Timer>) -> Paykit {
+    let env = payee.env_with(Arc::new(MemoryStore::new()), Arc::clone(router) as Arc<_>);
+    let clock = Arc::clone(payee.clock()) as Arc<dyn Clock>;
+    let rail = Arc::new(FakeRail::with_clock(clock));
+    join(payee, env, AppScopes::new().request(), rail, timer).await
+}
+
+/// Have `shop` ask `wallet` for 0.001 btc, and `wallet` receive that.
+pub(crate) async fn ask_to_pay(shop: &mut Paykit, wallet: &mut Paykit) -> RequestRef {
+    // The payer starts the conversation, so the payee's request is admitted (Paykit spec 1).
+    wallet.app_mut().invite(&shop.identity()).await.unwrap();
+    let request = send_request(shop, wallet.identity()).await;
+    Box::pin(wallet.receive(None)).await.unwrap();
+    request
+}
+
+/// Have `shop` ask `payer`, who admits it, for 0.001 btc.
+pub(crate) async fn send_request(shop: &mut Paykit, payer: [u8; 32]) -> RequestRef {
+    let endpoint = (
+        PaymentEndpointIdentifier::new(BOLT11).unwrap(),
+        PaymentEndpointPayload::new(PAYLOAD).unwrap(),
+    );
+    let draft = RequestDraft::new(
+        amount(),
+        PaymentReference::new("order-1").unwrap(),
+        RequestDestination::Endpoints(BTreeMap::from([endpoint])),
+    )
+    .with_proposal_expires_at_ms(START_MS + DAY_MS);
+    let sent = Box::pin(shop.send_request(payer, draft)).await;
+    sent.unwrap().request.unwrap()
+}
+
+fn amount() -> PaymentAmount {
+    PaymentAmount {
+        value: Decimal::new("0.001").unwrap(),
+        asset: Asset::new("btc").unwrap(),
+    }
+}
+
+/// The kinds of the messages `app` receives now, in their order.
+pub(crate) async fn received(app: &mut Paykit) -> Vec<String> {
+    kinds(Box::pin(app.receive(None)).await.unwrap().report.events)
+}
+
+/// The kinds of the messages among `events`.
+pub(crate) fn kinds(events: Vec<AppEvent>) -> Vec<String> {
+    let kinds = events.into_iter().filter_map(|event| match event {
+        AppEvent::MessageReceived { kind, .. } => Some(kind),
+        _ => None,
+    });
+    kinds.collect()
+}
+
+/// Pay `request`.
+pub(crate) fn pay(
+    driver: &Driver,
+    request: RequestRef,
+) -> impl Future<Output = Result<PaymentResult, WalletError>> + Send {
+    driver.pay(move |wallet| {
+        Box::pin(async move {
+            let paid = wallet.pay_request(&request, PayOptions::default()).await;
+            Ok(paid.into())
+        })
+    })
+}
+
+/// The answer of a payment to a payee's public endpoints while the record of its one app can't be
+/// read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn pay_unreadable_payee() -> PayResult {
+    let timer = Arc::new(TestRuntime::default());
+    let (world, mut wallet) = World::new(Arc::new(FakeRail::new()), timer).await;
+    world.payee.homeserver().set_down(true);
+    let public = PaymentMode::Public(UserConfirmed::new());
+    let payment = UnrequestedPayment::new(world.request.payee, amount())
+        .with_options(PayOptions::default().with_mode(public));
+    Box::pin(wallet.pay_without_request(payment)).await
+}
+
+/// Reject `request`, which leaves a message to its payee. Returns the message's ID.
+pub(crate) fn reject(
+    driver: &Driver,
+    request: RequestRef,
+) -> impl Future<Output = Result<String, WalletError>> + Send {
+    driver.call(move |wallet| {
+        Box::pin(async move { Ok(wallet.reject_request(&request, None).await?) })
+    })
+}
+
+/// A call made on the Dispatch client itself, which the Dispatch answers.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn invite(driver: &Driver) -> impl Future<Output = Result<(), WalletError>> + Send {
+    let peer = TestIdentity::new(&Seeds::default(), "stranger").public();
+    driver.call(move |wallet| {
+        Box::pin(async move {
+            wallet.app_mut().invite(&peer).await?;
+            Ok(())
+        })
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn status(driver: &Driver, request: RequestRef) -> RequestStatus {
+    let read =
+        driver.read(move |wallet| Box::pin(async move { Ok(wallet.request(&request).await?) }));
+    read.await.unwrap().status
+}
+
+/// Reject `request`, and give the message up before it was sent. Its end is an event that waits
+/// for an acknowledgement.
+pub(crate) async fn give_up_a_message(driver: &Driver, request: RequestRef) {
+    let given_up = driver.call(move |wallet| {
+        Box::pin(async move {
+            wallet.app_mut().hold_queued(&request.payee).await?;
+            wallet.reject_request(&request, None).await?;
+            Ok(wallet.app_mut().withdraw_queued(&request.payee).await?)
+        })
+    });
+    assert_eq!(given_up.await.unwrap().len(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn unacknowledged(driver: &Driver) -> Vec<AppEvent> {
+    let listed =
+        driver.tidy(|wallet| Box::pin(async move { Ok(wallet.unacknowledged_events().await?) }));
+    listed.await.unwrap()
+}
+
+/// Acknowledge every event up to `last`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn acknowledge(driver: &Driver, last: EventId) {
+    let acknowledged = driver
+        .tidy(move |wallet| Box::pin(async move { Ok(wallet.acknowledge_events(last).await?) }));
+    acknowledged.await.unwrap();
+}
+
 /// An app of `signer` with `scopes`, joined on `env`.
-async fn join(
+pub(crate) async fn join(
     signer: &TestSigner,
     env: AppEnv,
     scopes: AppScopes,

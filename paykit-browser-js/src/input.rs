@@ -5,16 +5,23 @@
 //!   padding.
 //! - An amount is the SDK's decimal text in whole units of its asset, such as `0.001`, never a
 //!   JavaScript number.
-//! - A time in Unix milliseconds, a count or any other whole number is a JavaScript number. One
-//!   above [`MAX_SAFE_INTEGER`] is refused, never rounded.
+//! - A time in Unix milliseconds, a count or any other whole number is a JavaScript number, never
+//!   rounded. One above [`MAX_SAFE_INTEGER`] is refused in what a page passes, and comes as its
+//!   decimal text in what a page gets ([`WholeNumber`]).
 //!
 //! Each byte string has one text, and every other text is refused. An error names the field and
 //! never repeats its contents.
 
 use paykit_sdk::{Asset, Decimal, PaymentAmount};
+use pubky_dispatch_client::app::EventId;
 use pubky_dispatch_core::enc;
+use serde::{Serialize, Serializer};
 
 use crate::error::WalletError;
+
+mod scopes;
+
+pub use scopes::scopes;
 
 pub use enc::{b64 as bytes_text, pubky_id as pubky_id_text};
 
@@ -83,10 +90,56 @@ pub fn whole_number(number: f64, field: &'static str) -> Result<u64, WalletError
     }
 }
 
-/// `value` as a JavaScript number, or `None` above [`MAX_SAFE_INTEGER`], where a double could
-/// stand for another number.
-pub fn number(value: u64) -> Option<f64> {
-    (value <= MAX_SAFE_INTEGER).then_some(value as f64)
+/// A TCP port from a JavaScript number.
+///
+/// # Errors
+///
+/// [`WalletError::InvalidInput`] naming `field`, for a number that is no whole number up to 65,535.
+pub fn port(number: f64, field: &'static str) -> Result<u16, WalletError> {
+    u16::try_from(whole_number(number, field)?).map_err(|_| WalletError::InvalidInput { field })
+}
+
+/// The ID of a duty event, as [`event_id_text`] writes it.
+///
+/// # Errors
+///
+/// [`WalletError::InvalidInput`] naming `field`, for any other text.
+pub fn event_id(text: &str, field: &'static str) -> Result<EventId, WalletError> {
+    EventId::from_bytes(&bytes(text, field)?).map_err(|_| WalletError::InvalidInput { field })
+}
+
+/// The text of a duty event's ID: the base64url of its bytes.
+pub fn event_id_text(id: EventId) -> String {
+    bytes_text(&id.to_bytes())
+}
+
+/// A whole number a page gets. It is written as a number up to [`MAX_SAFE_INTEGER`]. Above that a
+/// double could stand for another number, so it is written as its decimal text: an error instead
+/// would withhold everything else the value came with, such as the ID of an event to acknowledge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WholeNumber(pub u64);
+
+impl From<u64> for WholeNumber {
+    fn from(number: u64) -> Self {
+        Self(number)
+    }
+}
+
+impl From<usize> for WholeNumber {
+    fn from(count: usize) -> Self {
+        // Lossless: no target has a `usize` over 64 bits.
+        Self(count as u64)
+    }
+}
+
+impl Serialize for WholeNumber {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0 <= MAX_SAFE_INTEGER {
+            serializer.serialize_u64(self.0)
+        } else {
+            serializer.collect_str(&self.0)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -191,10 +244,43 @@ mod tests {
     }
 
     #[test]
-    fn test_input_number_is_exact_or_none() {
-        assert_eq!(number(0), Some(0.0));
-        assert_eq!(number(MAX_SAFE_INTEGER), Some(9_007_199_254_740_991.0));
-        assert_eq!(number(MAX_SAFE_INTEGER + 1), None);
-        assert_eq!(number(u64::MAX), None);
+    fn test_input_port_is_a_whole_number_of_sixteen_bits() {
+        assert_eq!(port(8443.0, "extraPorts").unwrap(), 8443);
+        assert_eq!(port(65_535.0, "extraPorts").unwrap(), u16::MAX);
+        for given in [65_536.0, -1.0, 443.5, f64::NAN] {
+            assert_eq!(refused(port(given, "extraPorts")), "extraPorts");
+        }
+    }
+
+    #[test]
+    fn test_input_whole_number_is_written_exactly() {
+        for (number, json) in [
+            (0, "0"),
+            (MAX_SAFE_INTEGER, "9007199254740991"),
+            (MAX_SAFE_INTEGER + 1, r#""9007199254740992""#),
+            (u64::MAX, r#""18446744073709551615""#),
+        ] {
+            let written = serde_json::to_string(&WholeNumber::from(number)).unwrap();
+            assert_eq!(written, json);
+        }
+    }
+
+    #[test]
+    fn test_input_event_id_round_trips() {
+        let mut given = [0xfb; 24];
+        given[23] = 7;
+        let id = EventId::from_bytes(&given).unwrap();
+        let text = event_id_text(id);
+        assert_eq!(text, bytes_text(&given));
+        assert_eq!(event_id(&text, "through").unwrap(), id);
+    }
+
+    #[test]
+    fn test_input_event_id_refuses_other_texts() {
+        let other_forms = ["", "7", "-__-AQ==", "1b"].map(str::to_owned);
+        let other_lengths = [23, 25].map(|length| bytes_text(&vec![1; length]));
+        for text in other_forms.iter().chain(&other_lengths) {
+            assert_eq!(refused(event_id(text, "through")), "through");
+        }
     }
 }

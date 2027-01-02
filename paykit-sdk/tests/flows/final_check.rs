@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{
-    PayOptions, PayOutcome, Paykit, PaykitConfig, PeriodPrice, RailDeclaration, RequestRef,
+    PayOptions, PayOutcome, Paykit, PaykitConfig, PeriodPrice, RailDeclaration, Refusal, RequestRef,
 };
 use pubky_dispatch_client::app::HomeserverReader;
 use pubky_dispatch_client::clock::Clock;
@@ -5058,6 +5058,52 @@ async fn test_final_check_payee_copy_aging_at_a_staged_fence_keeps_the_commit_pe
     let attempt_id = left_pending(&w, &mut wallet, outcome, true).await;
     let funded = wallet.fund_staged_attempt(attempt_id).await;
     paid_once(&w, &funded);
+}
+
+/// The caller's own deadline for a staged handoff is judged after the last await before the
+/// payment method's call, by the time since the last answer of the Dispatch: one that passes
+/// while `Paying` is journaled ends the attempt unpaid, and one still ahead then changes
+/// nothing (swap spec Section 5, "Funding deadline").
+#[tokio::test]
+async fn test_final_check_staged_handoff_goes_only_before_the_callers_deadline() {
+    for (left_ms, pays) in [(60_000, true), (30_000, false), (0, false)] {
+        let w = Arc::new(World::new());
+        let (store, app_id, request) = with_a_request(&w).await;
+        let mut wallet = w
+            .load_with(
+                &w.alice,
+                Arc::clone(&store) as Arc<dyn StateStore>,
+                app_id,
+                Arc::clone(&w.clock),
+                day_window(),
+            )
+            .await;
+        let staged = wallet
+            .pay_request_staged(&request, PayOptions::default(), |_staged| async {
+                paykit_sdk::CommitOutcome::Pending
+            })
+            .await
+            .outcome;
+        let attempt_id = left_pending(&w, &mut wallet, staged, true).await;
+        let clock = Arc::clone(&w.clock);
+        store.on_paying(Box::new(move || clock.advance_ms(30_000)));
+        let deadline_ms = w.clock.now_ms() + left_ms;
+        let funded = wallet
+            .fund_staged_attempt_before(attempt_id, deadline_ms)
+            .await;
+        if pays {
+            paid_once(&w, &funded);
+            continue;
+        }
+        let refused = funded.unwrap_err();
+        let Some(Refusal::AttemptFailed(why)) = refused.refusal() else {
+            panic!("{left_ms}: {refused:?}");
+        };
+        assert!(matches!(**why, Refusal::DeadlinePassed), "{why:?}");
+        assert!(w.rail.all_pay_calls().is_empty());
+        let again = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+        assert!(matches!(again, PayOutcome::Resolved { .. }), "{again:?}");
+    }
 }
 
 #[tokio::test]

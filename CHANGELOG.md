@@ -12,6 +12,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - In Rust, `RailPayment::first_handoff` tells a payment method whether a call of `pay` is the
   attempt's first or a repeat on a resume. A late refusal of the first means that no payment
   started, and one of a repeat says nothing of the call before it.
+- A swap that pays a payment is no longer funded when its funding deadline passes, or a
+  submarine swap's invoice gets too close to its expiry, while `swapFundPayment` still reads from
+  the Dispatch: the call answers `Unfunded`. In Rust,
+  `Paykit::fund_staged_attempt_before` is `fund_staged_attempt` with such a deadline.
 - In Rust, the module `rail::handoff_cases` is for the tests of a rail over a host's payment method.
   `handoff_cases` lists what the rail must answer about a handoff in each situation, and `payment`
   makes the `RailPayment` to call its `pay` with. It needs the feature `test-support`.
@@ -21,6 +25,20 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - While the Dispatch holds a newer entry of an Allowance that the wallet can't take yet, the
   Allowance is no longer shown as agreed to. Nothing was paid under it then before either. Once the
   wallet has taken the entry, that entry decides what is shown.
+
+### Messages and events
+
+- In Rust, `Paykit::acknowledge_events` acknowledges the duty events up to one for Paykit. Before, a
+  host passed the name `"paykit"` to `App::ack_events_for`, which still works.
+- In Rust, `delivery_code` gives the stable code of the failure that `MessageDelivery::Queued` or
+  `MessageDelivery::Failed` keeps as text, as the Kotlin and Swift bindings show it.
+
+### Browser
+
+- The new crate `paykit-browser-js` is the start of a package for JavaScript in a browser. It enrolls
+  an app, opens and closes its wallet, keeps contacts and blocks, follows the feed, and lists and
+  acknowledges events and notices. It can't pay or request yet, and it isn't published: there is no
+  npm package.
 
 ## [0.2.0-rc25] - 2027-01-02
 

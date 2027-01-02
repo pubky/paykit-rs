@@ -147,7 +147,11 @@ impl Buyer {
 
     /// Opens the attempt, which waits.
     async fn open(&self) -> Res<String> {
-        let opened = Box::pin(self.wallet.swap_open_payment(self.frame()?, self.request())).await?;
+        self.open_for(self.request()).await
+    }
+
+    async fn open_for(&self, payment: SwapPayment) -> Res<String> {
+        let opened = Box::pin(self.wallet.swap_open_payment(self.frame()?, payment)).await?;
         match opened.result.decision {
             PaymentDecision::Outcome {
                 outcome: PaymentOutcome::Pending { attempt_id },
@@ -254,7 +258,13 @@ impl Buyer {
     /// An attempt whose swap's record holds its contract.
     async fn contracted(&self, world: &World) -> Res<String> {
         let attempt = self.open().await?;
-        let commit = self.commit(&attempt).await?;
+        self.contract_for(world, &attempt).await?;
+        Ok(attempt)
+    }
+
+    /// Commits for the open `attempt` and records the contract that answers it.
+    async fn contract_for(&self, world: &World, attempt: &str) -> TestResult {
+        let commit = self.commit(attempt).await?;
         let contract = self.contract(world, &commit).await?;
         let written = self
             .write(|record| {
@@ -263,7 +273,7 @@ impl Buyer {
             })
             .await?;
         assert!(matches!(written, SwapWrite::Written { .. }), "{written:?}");
-        Ok(attempt)
+        Ok(())
     }
 
     /// The signed lockup of a submarine swap, whose invoice lives another day.
@@ -1969,6 +1979,146 @@ fn test_swap_payment_is_not_funded_when_its_time_runs_out_while_the_record_is_re
                 .swap_fund_payment(attempt.clone(), Some(lockup)),
         );
         assert_eq!(ended(funding.await)?, ("unfunded", "failed"));
+        buyer.assert_never_paid(&attempt).await
+    });
+}
+
+/// The first claim read from here on takes `ms`: funding reads it only once its evidence is
+/// written.
+fn slow_claim_read(world: &World, ms: u64) {
+    let (clock, slow) = (world.clock().clone(), AtomicBool::new(true));
+    world.distort(move |request, _| {
+        if request.method == "GET"
+            && request.url().contains("/claims")
+            && slow.swap(false, Ordering::SeqCst)
+        {
+            clock.advance_ms(ms);
+        }
+    });
+}
+
+/// The funding deadline is judged again after the reads before the handoff: one that passes
+/// during them starts no payment, though funding was recorded as started in time, and one still
+/// ahead after them changes nothing (swap spec Section 5, "Funding deadline").
+#[test]
+fn test_swap_payment_is_not_funded_when_the_deadline_passes_right_before_the_handoff() {
+    for dir in [Dir::Reverse, Dir::Submarine] {
+        for (slow_ms, told) in [
+            (30_000, ("funded", "paid")),
+            (60_000, ("unfunded", "failed")),
+        ] {
+            run(Backend::Scripted, async move |world: &World| {
+                let buyer = buyer(world, dir).await?;
+                let attempt = buyer.contracted(world).await?;
+                // A minute is left to fund, far less than any other limit of the handoff.
+                let accepted_ms = world.now_ms() + 60_000 - FUND_MS;
+                buyer
+                    .put(|record| record["contract"]["accepted_at"] = json!(rfc3339(accepted_ms)))
+                    .await?;
+                slow_claim_read(world, slow_ms);
+                assert_eq!(ended(buyer.fund(world, &attempt).await)?, told);
+                let record = buyer.read().await?;
+                assert!(record.funding_started || record.observed.funding_txid.is_some());
+                let paid = told.0 == "funded";
+                assert_eq!(record.unfunded, !paid);
+                if paid {
+                    assert_eq!(buyer.account.calls.load(Ordering::SeqCst), 1);
+                    return Ok(());
+                }
+                buyer.assert_never_paid(&attempt).await?;
+                assert_eq!(
+                    ended(buyer.fund(world, &attempt).await)?,
+                    ("unfunded", "resolved")
+                );
+                Ok(())
+            });
+        }
+    }
+}
+
+/// So is a submarine invoice's life, where it runs short before the funding deadline (swap spec
+/// Section 5, "Submarine invoice lifetime").
+#[test]
+fn test_swap_payment_is_not_funded_when_the_invoice_runs_short_right_before_the_handoff() {
+    for (slow_ms, told) in [
+        (30_000, ("funded", "paid")),
+        (90_000, ("unfunded", "failed")),
+    ] {
+        run(Backend::Scripted, async move |world: &World| {
+            let buyer = buyer(world, Dir::Submarine).await?;
+            let attempt = buyer.contracted(world).await?;
+            let lockup = SwapLockup {
+                txid: TXID.into(),
+                invoice_expires_at_s: world.now_ms() / 1000 + 600 + 600 * 7 + 60,
+            };
+            slow_claim_read(world, slow_ms);
+            let funding = Box::pin(
+                buyer
+                    .wallet
+                    .swap_fund_payment(attempt.clone(), Some(lockup)),
+            );
+            assert_eq!(ended(funding.await)?, told);
+            let record = buyer.read().await?;
+            assert!(record.observed.funding_txid.is_some());
+            assert_eq!(record.unfunded, told.0 == "unfunded");
+            if record.unfunded {
+                buyer.assert_never_paid(&attempt).await?;
+            }
+            Ok(())
+        });
+    }
+}
+
+/// The payee's withdrawal of the Private Payment List a swap pays, read but not judged yet, is
+/// judged before the handoff: the call ends the attempt and records the swap unfunded (Paykit
+/// spec 8.1, "Messages not judged yet").
+#[test]
+fn test_swap_payment_of_a_withdrawn_list_not_judged_yet_is_recorded_unfunded() {
+    run(Backend::Scripted, async |world: &World| {
+        let mut buyer = buyer(world, Dir::Reverse).await?;
+        let owner = world.identity("buyer")?.public();
+        let payee = world.identity("shop")?.public();
+        let offered = BTreeMap::from([(
+            PaymentEndpointIdentifier::new(ONCHAIN)?,
+            ListEndpoint {
+                payload: PaymentEndpointPayload::new("payee-destination")?,
+                single_use: false,
+            },
+        )]);
+        Box::pin(buyer.shop.publish_list_to(owner, offered)).await?;
+        receive(&buyer.wallet, 0).await?;
+        let payment = SwapPayment::WithoutRequest {
+            payee: payee.into(),
+            amount: Amount {
+                asset: "btc".into(),
+                value: "0.0002".into(),
+            },
+            options: PaymentOptions::default(),
+        };
+        let attempt = buyer.open_for(payment).await?;
+        buyer.contract_for(world, &attempt).await?;
+        Box::pin(buyer.shop.withdraw_list_from(owner)).await?;
+        // The wallet's copy of the payee's identity is too old by now to judge the withdrawal.
+        world.advance_ms(FUND_MS + 60_000);
+        let accepted_ms = world.now_ms();
+        buyer
+            .put(|record| record["contract"]["accepted_at"] = json!(rfc3339(accepted_ms)))
+            .await?;
+        buyer.wallet.receive().await?;
+        // A screen that shows the payee reads that copy again, which judges nothing.
+        let _ = buyer
+            .wallet
+            .payee_public_endpoints(payee.into(), false)
+            .await;
+        let waits = buyer
+            .wallet
+            .with_wallet(move |app| {
+                Box::pin(async move { Ok(app.has_unjudged_message_from(&payee).await?) })
+            })
+            .await?;
+        assert!(waits);
+        assert_eq!(ended(buyer.fund(world, &attempt).await)?.0, "unfunded");
+        assert!(buyer.read().await?.unfunded);
         buyer.assert_never_paid(&attempt).await
     });
 }

@@ -20,8 +20,12 @@ pub const PAY_LIMIT_MS: u64 = 30_000;
 /// How long the wallet waits for any other asynchronous call to the host, in milliseconds.
 pub const HOST_CALL_LIMIT_MS: u64 = 10_000;
 
-/// The worker's timer and its background tasks.
+/// The worker's timer, its background tasks and a clock to measure a wait by.
 pub trait Runtime: Timer {
+    /// The milliseconds since some fixed moment. Unlike the wall clock it never goes back, also
+    /// when the user or the system changes the time.
+    fn monotonic_ms(&self) -> u64;
+
     /// Run `task` to its end, apart from whoever started it.
     fn spawn(&self, task: BoxFuture<'static, ()>);
 }
@@ -38,7 +42,7 @@ pub(crate) async fn within<T>(
 
 /// As [`within`], for a `limit` that runs already.
 pub(crate) async fn before<T>(
-    limit: &mut BoxFuture<'static, ()>,
+    limit: &mut BoxFuture<'_, ()>,
     call: impl Future<Output = T>,
 ) -> Option<T> {
     let mut call = pin!(call);
@@ -58,11 +62,15 @@ pub(crate) async fn started(
     limit_ms: u64,
 ) -> BoxFuture<'static, ()> {
     let mut limit = timer.sleep(limit_ms);
-    match poll_fn(|cx| Poll::Ready(limit.as_mut().poll(cx))).await {
-        // A future that has ended must not be polled again.
-        Poll::Ready(()) => Box::pin(ready(())),
-        Poll::Pending => limit,
+    if is_over(&mut limit).await {
+        return Box::pin(ready(()));
     }
+    limit
+}
+
+/// Whether `limit` is over, without a wait for it. One that is must not be polled again.
+pub(crate) async fn is_over(limit: &mut BoxFuture<'static, ()>) -> bool {
+    poll_fn(|cx| Poll::Ready(limit.as_mut().poll(cx).is_ready())).await
 }
 
 /// Tells the wallet's call under way of something, for as long as it is set. One task waits for

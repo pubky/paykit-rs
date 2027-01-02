@@ -1,14 +1,60 @@
 # paykit-browser-js
 
 `paykit-browser-js` is the start of Paykit's browser package: the Rust binding crate between
-[`paykit-sdk`](../paykit-sdk) and JavaScript in a browser. It is not published yet, and it
-exports nothing to JavaScript so far.
+[`paykit-sdk`](../paykit-sdk) and JavaScript in a browser. It enrolls an app, opens its wallet,
+and receives with it. It isn't published, and [what is missing](#what-is-missing) is below.
 
-The crate docs in [`src/lib.rs`](src/lib.rs) list its modules. Only `host`, which calls the host's
-JavaScript, is for `wasm32-unknown-unknown` alone. The rest builds and is tested on every target.
+The crate docs in [`src/lib.rs`](src/lib.rs) list its modules. Only `exports`, which is what
+JavaScript calls, and `host`, which calls the host's JavaScript, are for `wasm32-unknown-unknown`
+alone. The rest builds and is tested on every target.
 
 The browser host pieces, such as the durable store and the `fetch` transport, are in
 [`paykit-browser`](../paykit-browser/README.md).
+
+## Calls
+
+Everything runs in the page's dedicated worker. These functions give a wallet, and take `host`, an
+object with `storeName` and `wrappingKey` ([Store](#store)). The two that open a wallet also need its
+`homeserver` and `paymentMethod` ([Host callbacks](#host-callbacks)), and take `extraPorts`, the
+ports other than 443 a Dispatch may use.
+
+| Function | Resolves with |
+| --- | --- |
+| `beginEnrollment(host, reference, scopes)` | `{ appId, capabilities }` |
+| `prepareEnrollment(host, reference, authRequest, scopes)` | `{ appId, requestHash, signedRequest }` |
+| `acceptApproval(host, reference, identity, claim)` | `undefined` |
+| `completeEnrollment(host, reference)` | a `Wallet` |
+| `openWallet(host, appId)` | a `Wallet`, of an app that joined |
+
+`scopes` names the Paykit scopes to ask for, such as `{ pay: true, manageContacts: true }`. The
+others are `request`, `allowance`, `allowanceExecute`, `contacts` and `recovery`, and the lists
+`requestLabels` and `extensions`. `authRequest` is `{ clientId, clientKey, capabilities, secret }` of
+the user's sign-in.
+
+A `Wallet` has these calls:
+
+| Call | What it does |
+| --- | --- |
+| `close()` | closes the wallet and releases its store |
+| `keepPeer(peer)`, `removeKeptPeer(peer)`, `removeReply(peer)` | adds a contact, removes one, or removes the grant to reply |
+| `keepPeers(peers)`, `removePeers(peers)` | the same for many, with `{ peer, error }` for each |
+| `allowList()`, `keptPeer(peer)` | lists who may write to the user, and tells whether one is a contact |
+| `block(peer)`, `unblock(peer)`, `blockedCounterparties()` | blocks, unblocks and lists |
+| `receive()` | reads the feed once |
+| `followFeed(onRead, signal)` | reads the feed whenever it shows something ([Following the feed](#following-the-feed)) |
+| `unacknowledgedEvents()`, `acknowledgeEvents(id)` | lists the events the host still has to acknowledge, and acknowledges up to one |
+| `notices()`, `acknowledgeNotice(id)` | lists what the user should see, and ends one |
+| `flush()` | has every queued message tried once |
+| `messageDelivery(id)`, `messageDeliveryAfterTry(id)` | tells where a message stands, now or after its try |
+
+- Each returns a promise. It rejects with an error's plain object ([Errors](#errors)), and none
+  throws.
+- Everything that crosses can be copied by `postMessage`, except the host's callbacks, its
+  `AbortSignal` and the `Wallet`.
+- Hold on to a `Wallet` while it is in use. One that nothing refers to closes once JavaScript
+  collects it. Don't count on that while `followFeed` runs: the loop holds `onRead`, and through it
+  mostly the wallet. Only `close`, the signal, an answer that isn't `true` or the app's removal ends
+  it then.
 
 ## Values
 
@@ -17,17 +63,18 @@ The browser host pieces, such as the durable store and the `fetch` transport, ar
 | A Pubky ID | its z-base-32 string |
 | Any other ID, hash, key or byte string | a base64url string without padding |
 | An amount | the SDK's decimal string, such as `"0.001"` |
-| A time in Unix milliseconds, a count or another whole number | a number, refused above 2^53 - 1 and never rounded |
+| A time in Unix milliseconds, a count or another whole number | a number, never rounded. Above 2^53 - 1, one from the page is refused, and one from the wallet comes as its decimal text |
 
-An input error names the field and never repeats its contents.
+An input error names the argument or its member in `field`, and never repeats its contents.
 
 ## Errors
 
-`WalletError` has the cases and codes of the Swift and Kotlin bindings, which the
-[host guide](../docs/paykit-host-guide.md#wallet-errors) lists. A failure's `context` is its code
+An error has the cases and codes of the Swift and Kotlin bindings, which the
+[host guide](../docs/paykit-host-guide.md#wallet-errors) lists: the case in `kind`, and the code of a
+failure in `code`. A failure's `context` is its code
 and fixed words. No text an error shows comes from the SDK, the
 network, the payment method or the store. Of the Dispatch service, only its error code is passed
-on, as `service_code`. A failure the crate doesn't know is `OutcomeUnknown`, so a host reconciles
+on, as `serviceCode`. A failure the crate doesn't know is `OutcomeUnknown`, so a host reconciles
 before it pays again.
 
 ## Enrollment
@@ -36,11 +83,11 @@ An enrollment goes from pending to approved to joined, under a random 16-byte re
 keeps. Each state is in the host's store before the step that relies on it, so a page that
 closes at any point goes on with the same reference:
 
-1. `begin` makes the app's keys and gives its App ID and the capabilities to ask for.
-2. `prepare` signs the app request, bound to the user's sign-in.
-3. `accept_approval` takes the identity the host verified at the sign-in and the bytes of the
+1. `beginEnrollment` makes the app's keys and gives its App ID and the capabilities to ask for.
+2. `prepareEnrollment` signs the app request, bound to the user's sign-in.
+3. `acceptApproval` takes the identity the host verified at the sign-in and the bytes of the
    signer's claim. The same two again are fine; another identity or claim is a conflict.
-4. `complete` loads the app, and joins it only if the store has none.
+4. `completeEnrollment` opens the app's wallet, and joins the app only if the store has none.
 
 The store holds the app's own keys. The identity's keys stay with its signer: no call takes an
 identity secret.
@@ -58,12 +105,70 @@ identity secret.
 - A call made before a host callback has returned is refused as `Reentrant`: the wallet waits
   for that callback. What the callback goes on with later is an ordinary call, which waits for its
   turn. So the promise of `pay` may await one, but that of another callback may not: the wallet
-  waits for it up to its limit.
+  waits for it up to its limit. The `onRead` of `followFeed` may call the wallet and await that at any
+  time, since the wallet doesn't wait for it.
 - Closing answers every waiting call with `Closed`. The call under way ends first, without waiting
   for the payment method, and then the store is released.
+- Once the identity's signer removed the app, a call that needs its approval answers `app_removed`.
+  The calls that only read or acknowledge what the wallet holds still run, so the app can show that,
+  and store and acknowledge its events.
 
-The driver doesn't yet make the requests that the SDK leaves to its host (`Paykit::work_due`), so
-messages a call queues aren't sent, and senders a received message waits for aren't looked up.
+### Messages and look-ups
+
+A call only queues its messages. Tasks beside the calls send them with no further call, one task
+for each contact, so a contact that can't be reached holds up nobody else. The same tasks look up
+the senders that received messages wait for.
+
+- `flush` has every queued message tried once, also those whose contact couldn't be reached
+  before, and waits for that. Call it before the page goes away.
+- `messageDeliveryAfterTry` tells where one message stands after its try.
+
+### Previews and payments
+
+`Driver::with_payee` is for a call that may need something of a payee, such as a preview, and
+`Driver::pay` for one that pays. The other calls go on while the payee's servers are asked. The call
+runs anew after that, and only its last run writes.
+
+`Driver::pay` answers a `PaymentResult`. A refusal is in its `outcome`, also that of a removed app.
+When the method answered `Paid` and the wallet couldn't record it yet, the outcome is
+`PaidUnreported`: show the payment as made, and don't pay again. The wallet records it later.
+
+### Events
+
+An event is `{ id, family, kind }`, with the fields of its `kind` beside them if it has any here. Its
+`kind` is the name it has in the Swift and Kotlin bindings, and `Other` is an event this version
+doesn't know. A page must take a `kind` it doesn't know like `Other`: store its `id`, and acknowledge
+it as usual.
+
+### Following the feed
+
+`followFeed(onRead, signal)` reads the feed, and then again each time it shows something, until the
+host's `AbortSignal` or the wallet's closing ends it. It waits on the feed without the wallet, so the
+calls go on meanwhile. One such loop runs at a time, and a second one ends at once. It gives `onRead`
+each read as `{ report, error }`, one of them `null`, and reads again once that answered `true`. Any
+other answer and every error of `onRead` end the loop. A failed read is handed over too, and after
+`true` it is tried again once a pause is over.
+
+After each read that succeeded, the host stores what the events say, and only then acknowledges up to
+the last event with an `id` in that read's report. After a read that failed or that it didn't take,
+and each time it opens the wallet, it stores what `unacknowledgedEvents` lists, and acknowledges
+nothing before the next read that succeeds. The docs of `Wallet` in
+[`src/exports/wallet.rs`](src/exports/wallet.rs) have the whole rule.
+
+The promise of `followFeed` resolves with `"Stopped"`, `"NotTaken"` or `"AlreadyFollowed"`. It rejects
+with `Closed` once the wallet closes, and with `app_removed` once the app was removed.
+
+## What is missing
+
+- Paying, requesting and the lists of payments and requests aren't exported yet.
+- There is no npm package, and no test in a real browser. So opening the durable store through these
+  functions isn't tested yet: Node has no Origin Private File System.
+- The browser can't read the payment records that moved to the user's Homeserver (Paykit spec 6.1),
+  since the Homeserver reader has only `get`. Previews, payments and a payee's confirmation of a
+  payment are judged without them.
+- While the Dispatch doesn't answer, each read that `followFeed` tries again holds the
+  wallet until that read's own time limit, and the other calls wait. After a request without an
+  answer, `paykit-ffi` asks the Dispatch outside the wallet before it reads.
 
 ## Store
 
@@ -74,7 +179,8 @@ The host chooses a store's name and its wrapping key. Neither has a default.
 - The wrapping key is `"origin"`, for a key the browser keeps for the origin, or the host's own
   `CryptoKey`. A store opens only with the choice it was made with.
 - While another tab or worker has the store open, opening it is tried again for about ten
-  seconds. Then it fails with `InUse`.
+  seconds. Then it fails as `Storage` with the code `in_use`. An enrollment's functions each open the
+  store for themselves, so call them one after the other, and with no wallet of that store open.
 
 ## Host callbacks
 
@@ -114,9 +220,11 @@ CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
   cargo test --locked --target wasm32-unknown-unknown -p paykit-browser-js --lib
 ```
 
-The second command runs the tests of `host` under Node, with the `wasm-bindgen-cli` version in
-`Cargo.lock`. Opening a durable store needs a browser, and isn't tested here.
+The second command runs the tests of `exports` and `host` under Node, with the `wasm-bindgen-cli`
+version in `Cargo.lock`. Opening a durable store needs a browser: the tests check the arguments up to
+there, and go on with a store in memory.
 
 `tests/errors.rs` maps the same SDK errors through this crate and through `paykit-ffi`, and
 compares them with each other and with the host guide's table. The `Browser` workflow
-(`.github/workflows/browser.yml`) checks the `wasm32-unknown-unknown` build.
+(`.github/workflows/browser.yml`) checks the `wasm32-unknown-unknown` build, and links the
+WebAssembly module in the `browser-release` profile.
