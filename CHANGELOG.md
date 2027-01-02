@@ -15,6 +15,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - In Rust, the module `rail::handoff_cases` is for the tests of a rail over a host's payment method.
   `handoff_cases` lists what the rail must answer about a handoff in each situation, and `payment`
   makes the `RailPayment` to call its `pay` with. It needs the feature `test-support`.
+- In Rust, `PayOptions::confirm_refusal` takes a refusal the user was shown and confirmed into the
+  choices of a payment. It answers `false` for a refusal that no confirmation lifts.
 
 ### Messages and events
 

@@ -1,8 +1,8 @@
 use crate::{
-    DispatchRefusalKind, HeldForUserKind, ListingRetryKind, NotNowKind, PaymentRefusal,
-    RecoveryNeededKind, RefusalKind, WalletError, WalletFailure,
+    DispatchRefusalKind, HeldForUserKind, ListingRetryKind, NotNowKind, PaymentOptions,
+    PaymentRefusal, RecoveryNeededKind, RefusalKind, WalletError, WalletFailure,
 };
-use paykit_sdk::{PaykitError, RailError, Refusal};
+use paykit_sdk::{PayOptions, PaykitError, PaymentDoubt, RailError, Refusal};
 use pubky_dispatch_client::{
     app::{AppError, PushRelayError, Refusal as AppRefusal},
     error::ClientError,
@@ -1864,4 +1864,36 @@ fn test_wallet_errors_dispatch_client_failures_follow_the_sdk_wait_table() {
     }
     // The waits and the failures that aren't, each told apart by the table.
     assert!(checked > 40, "{checked}");
+}
+
+#[test]
+fn test_payment_options_take_only_a_refusal_that_can_be_confirmed() {
+    let mut doubt = PaymentDoubt::default();
+    doubt.obligation = [9; 32];
+    let may_be_paid = |doubt| Refusal::MayBePaid {
+        reason: "previous payment".into(),
+        doubt,
+    };
+    let confirming = |refusals: Vec<Refusal>| PaymentOptions {
+        confirmed_refusals: refusals
+            .into_iter()
+            .map(|refusal| std::sync::Arc::new(PaymentRefusal(refusal)))
+            .collect(),
+        ..PaymentOptions::default()
+    };
+    let in_doubt = may_be_paid(Some(Box::new(doubt.clone())));
+    let options = PayOptions::try_from(confirming(vec![in_doubt.clone()])).expect("confirmed");
+    assert_eq!(
+        options,
+        PayOptions::default().with_may_be_paid_confirmed(doubt)
+    );
+    for refusal in [
+        may_be_paid(None),
+        Refusal::AlreadyPaid,
+        Refusal::AttemptFailed(Box::new(in_doubt.clone())),
+    ] {
+        let refused = PayOptions::try_from(confirming(vec![in_doubt.clone(), refusal]));
+        let error = refused.expect_err("not confirmable").to_string();
+        assert!(error.contains("payment confirmation"), "{error}");
+    }
 }

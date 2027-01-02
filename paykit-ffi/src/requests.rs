@@ -356,17 +356,8 @@ fn pay_options(o: PaymentOptions) -> Result<PayOptions, WalletError> {
         p.early_payment_confirmed = Some(UserConfirmed::new())
     }
     for confirmed in o.confirmed_refusals {
-        match &confirmed.0 {
-            Refusal::HeldAfterRestore { held } => {
-                p.possibly_cancelled_confirmed = Some(*held.clone())
-            }
-            Refusal::MayBePaid {
-                doubt: Some(doubt), ..
-            } => p.may_be_paid_confirmed = Some(*doubt.clone()),
-            Refusal::Blocked { payment } => p.blocked_confirmed = Some(*payment.clone()),
-            Refusal::Transfer { quote, .. } => p.transfer_confirmed = Some(*quote.clone()),
-            Refusal::PricedByRate { payment } => p.rate_authorized = Some(*payment.clone()),
-            _ => return Err(WalletError::invalid("payment confirmation")),
+        if !p.confirm_refusal(&confirmed.0) {
+            return Err(WalletError::invalid("payment confirmation"));
         }
     }
     Ok(p)

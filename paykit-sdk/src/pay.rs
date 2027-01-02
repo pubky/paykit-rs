@@ -280,6 +280,30 @@ impl PayOptions {
         }
     }
 
+    /// Take `refusal`, which the user was shown and confirmed, into the choices of the payment.
+    /// `false`, with nothing taken, for a refusal no confirmation lifts.
+    ///
+    /// These can be confirmed: [`Refusal::HeldAfterRestore`], [`Refusal::MayBePaid`] with a doubt,
+    /// [`Refusal::Blocked`], [`Refusal::Transfer`] and [`Refusal::PricedByRate`]. Each lifts only
+    /// itself, and only while it is what the payment would be refused with again. Of two of the same
+    /// kind the later one counts: where the payment meets the earlier one, it is refused again.
+    #[must_use = "a refusal that can't be confirmed isn't taken"]
+    pub fn confirm_refusal(&mut self, refusal: &Refusal) -> bool {
+        match refusal {
+            Refusal::HeldAfterRestore { held } => {
+                self.possibly_cancelled_confirmed = Some((**held).clone());
+            }
+            Refusal::MayBePaid {
+                doubt: Some(doubt), ..
+            } => self.may_be_paid_confirmed = Some((**doubt).clone()),
+            Refusal::Blocked { payment } => self.blocked_confirmed = Some((**payment).clone()),
+            Refusal::Transfer { quote, .. } => self.transfer_confirmed = Some((**quote).clone()),
+            Refusal::PricedByRate { payment } => self.rate_authorized = Some((**payment).clone()),
+            _ => return false,
+        }
+        true
+    }
+
     /// Private or public, for a destination that isn't the request's own.
     #[must_use]
     pub fn with_mode(mut self, mode: PaymentMode) -> Self {
@@ -14094,6 +14118,116 @@ mod tests {
         assert!(!doubt.doubtful());
         doubt.other_app_failed = vec![AttemptId::from_bytes([1; 16])];
         assert!(doubt.doubtful());
+    }
+
+    /// A refusal of each kind a user confirms, but for a hold, which only a wallet makes, with the
+    /// choices that confirm it. Two of different `n` are of other payments.
+    fn confirmable(n: u8) -> Vec<(Refusal, PayOptions)> {
+        let endpoint_id = PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap();
+        let amount = PaymentAmount {
+            asset: crate::Asset::new("btc").unwrap(),
+            value: Decimal::new(&n.to_string()).unwrap(),
+        };
+        let request = RequestRef {
+            payee: [n; 32],
+            request_hash: [n; 32],
+        };
+        let doubt = PaymentDoubt {
+            obligation: [n; 32],
+            ..PaymentDoubt::default()
+        };
+        let blocked = BlockedPayment {
+            payee: [n; 32],
+            request: Some(request),
+            period: None,
+            amount: amount.clone(),
+        };
+        let quote = TransferQuote {
+            payee: [n; 32],
+            app_id: [n; 16],
+            endpoint_id: endpoint_id.clone(),
+            payload_hash: [n; 32],
+            amount: amount.clone(),
+            transfer: Transfer::new(None),
+        };
+        let priced = PricedPayment {
+            request,
+            billing_period: None,
+            rate_source_hash: [n; 32],
+            app_id: [n; 16],
+            endpoint_id,
+            payload_hash: [n; 32],
+            requested: amount.clone(),
+            source: RateSource::Request,
+            rate: Rate::new(amount.asset.clone(), amount.value.clone()).unwrap(),
+            amount,
+        };
+        let reason = String::new;
+        let none = PayOptions::default;
+        vec![
+            (
+                Refusal::MayBePaid {
+                    reason: reason(),
+                    doubt: Some(Box::new(doubt.clone())),
+                },
+                none().with_may_be_paid_confirmed(doubt),
+            ),
+            (
+                Refusal::Blocked {
+                    payment: Box::new(blocked.clone()),
+                },
+                none().with_blocked_confirmed(blocked),
+            ),
+            (
+                Refusal::Transfer {
+                    reason: reason(),
+                    quote: Box::new(quote.clone()),
+                },
+                none().with_transfer_confirmed(quote),
+            ),
+            (
+                Refusal::PricedByRate {
+                    payment: Box::new(priced.clone()),
+                },
+                none().with_rate_authorized(priced),
+            ),
+        ]
+    }
+
+    #[test]
+    fn test_pay_options_take_a_confirmed_refusal_and_nothing_else() {
+        for ((refusal, expected), (later, replaced)) in
+            confirmable(1).into_iter().zip(confirmable(2))
+        {
+            let mut options = PayOptions::default();
+            assert!(options.confirm_refusal(&refusal), "{refusal:?}");
+            assert_eq!(options, expected);
+            // Of two of the same kind the later one counts.
+            assert!(options.confirm_refusal(&later), "{later:?}");
+            assert_eq!(options, replaced);
+        }
+    }
+
+    #[test]
+    fn test_pay_options_take_no_refusal_that_cannot_be_confirmed() {
+        let (doubt, _) = confirmable(1).remove(0);
+        for refusal in [
+            Refusal::MayBePaid {
+                reason: String::new(),
+                doubt: None,
+            },
+            // Its cause is what the user confirms.
+            Refusal::AttemptFailed(Box::new(doubt)),
+            Refusal::AlreadyPaid,
+            Refusal::IdentityUnconfirmed,
+            Refusal::PeriodNotStarted,
+            Refusal::LossChanged { decisive: None },
+            Refusal::Divergent { records: vec![] },
+        ] {
+            let mut options = PayOptions::default();
+            assert!(!options.confirm_refusal(&refusal), "{refusal:?}");
+            assert_eq!(options, PayOptions::default());
+        }
     }
 
     #[test]
