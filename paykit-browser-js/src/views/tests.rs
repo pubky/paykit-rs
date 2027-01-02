@@ -11,9 +11,9 @@ use paykit_lib::Rate;
 use paykit_sdk::rail::FakeRail;
 use paykit_sdk::{
     Asset, AttemptId, Decimal, HeldMessages, KeptPeer, MessageDelivery, Notice, NoticeKind,
-    PayOptions, Paykit, PaymentDoubt, PaymentEndpointPayload, PaymentReference, PeerAnswer,
-    RateSource, ReceiveSummary, Refusal, RequestCount, RequestDestination, RequestDraft,
-    SettlementSubject, StopSubject, KEPT_MESSAGE_MS,
+    PayOptions, Paykit, PaymentDoubt, PaymentEndpointPayload, PaymentReference, RateSource,
+    ReceiveSummary, Refusal, RequestCount, RequestDestination, RequestDraft, SettlementSubject,
+    StopSubject, KEPT_MESSAGE_MS,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, HeldCursor, RecordTarget};
 use pubky_dispatch_client::client::answers::{AllowList, Flagged, InviteCodeStatus};
@@ -33,6 +33,7 @@ use super::peer::{kept_peer, pubky_ids, AllowListView, PeerAnswerView};
 use super::receive::ReceiveReportView;
 use super::refusal::RefusalView;
 use super::*;
+use crate::driver::PeerOutcome;
 use crate::enrollment::{EnrollmentInfo, EnrollmentRequest};
 use crate::error::{PaymentRefusal, SettlementWarningOutcome, StorageError, WalletError};
 use crate::input::MAX_SAFE_INTEGER;
@@ -472,22 +473,15 @@ fn test_views_peers_have_a_name_for_each_state_and_an_answer_each() {
     let ids = [[2; 32], [1; 32]];
     assert_eq!(pubky_ids(&ids), ids.map(|id| pubky_id_text(&id)));
 
-    let peer = [1; 32];
-    let timeout = || AppError::Transport(TransportError::Timeout);
-    let kept = AppError::Kept {
-        batch_id: [9; 16],
-        error: Box::new(timeout()),
-    };
-    for (answer, kind) in [
-        (Ok(()), None),
-        // Nothing was written for a contact whose request wasn't kept.
-        (Err(timeout().into()), Some("NotSent")),
-        (Err(kept.into()), Some("OutcomeUnknown")),
-    ] {
-        let answer = PeerAnswer { peer, answer };
-        let view = json_of(PeerAnswerView::new(answer, &mut Refusals::default()));
-        assert_eq!(view["peer"], pubky_id_text(&peer));
-        assert_eq!(view["error"].get("kind").and_then(Value::as_str), kind);
+    for error in [None, Some(WalletError::Closed)] {
+        let outcome = PeerOutcome {
+            peer: "as named".into(),
+            error: error.clone(),
+        };
+        let view = json_of(PeerAnswerView::new(outcome, &mut Refusals::default()));
+        assert_eq!(view["peer"], "as named");
+        let kind = view["error"].get("kind").and_then(Value::as_str);
+        assert_eq!(kind, error.as_ref().map(WalletError::case));
     }
 }
 

@@ -13,6 +13,7 @@ pub mod delivery;
 pub mod enrollment;
 pub mod error;
 pub mod event;
+pub mod feed;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod js;
 pub mod notice;

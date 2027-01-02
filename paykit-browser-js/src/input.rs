@@ -19,6 +19,10 @@ use serde::{Serialize, Serializer};
 
 use crate::error::WalletError;
 
+mod scopes;
+
+pub use scopes::scopes;
+
 pub use enc::{b64 as bytes_text, pubky_id as pubky_id_text};
 
 /// JavaScript's `Number.MAX_SAFE_INTEGER`, 2^53 - 1: up to it every whole number has a double of
@@ -84,6 +88,15 @@ pub fn whole_number(number: f64, field: &'static str) -> Result<u64, WalletError
     } else {
         Err(WalletError::InvalidInput { field })
     }
+}
+
+/// A TCP port from a JavaScript number.
+///
+/// # Errors
+///
+/// [`WalletError::InvalidInput`] naming `field`, for a number that is no whole number up to 65,535.
+pub fn port(number: f64, field: &'static str) -> Result<u16, WalletError> {
+    u16::try_from(whole_number(number, field)?).map_err(|_| WalletError::InvalidInput { field })
 }
 
 /// The ID of a duty event, as [`event_id_text`] writes it.
@@ -227,6 +240,15 @@ mod tests {
             f64::NEG_INFINITY,
         ] {
             assert_eq!(refused(whole_number(given, "created_at")), "created_at");
+        }
+    }
+
+    #[test]
+    fn test_input_port_is_a_whole_number_of_sixteen_bits() {
+        assert_eq!(port(8443.0, "extraPorts").unwrap(), 8443);
+        assert_eq!(port(65_535.0, "extraPorts").unwrap(), u16::MAX);
+        for given in [65_536.0, -1.0, 443.5, f64::NAN] {
+            assert_eq!(refused(port(given, "extraPorts")), "extraPorts");
         }
     }
 

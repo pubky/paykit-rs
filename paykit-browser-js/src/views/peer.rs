@@ -1,12 +1,12 @@
 //! Contacts, and the lists that say who may write to the user (Dispatch spec 7).
 
-use paykit_sdk::{KeptPeer, PeerAnswer};
+use paykit_sdk::KeptPeer;
 use pubky_dispatch_client::client::answers::{AllowList, Flagged, InviteCodeStatus};
 use pubky_dispatch_core::admission::{PeerEntry, ReplyGrant, ReplyOrigin};
 use serde::Serialize;
 
 use super::error::ErrorView;
-use crate::error::WalletError;
+use crate::driver::PeerOutcome;
 use crate::input::{bytes_text, pubky_id_text, WholeNumber};
 use crate::refusals::Refusals;
 
@@ -29,22 +29,18 @@ pub fn pubky_ids<'a>(peers: impl IntoIterator<Item = &'a [u8; 32]>) -> Vec<Strin
 /// What a call for several contacts came to for one of them.
 #[derive(Serialize)]
 pub struct PeerAnswerView {
-    /// The contact's Pubky ID.
+    /// The contact, as the call named it.
     pub peer: String,
     /// `null` once it is done for this contact, else why it isn't known to be.
     pub error: Option<ErrorView>,
 }
 
 impl PeerAnswerView {
-    /// The view of `answer`, whose refusal `refusals` keeps if a user may confirm it.
-    pub fn new(answer: PeerAnswer, refusals: &mut Refusals) -> Self {
-        // A request that may have written the contact is kept, so an error that names no kept batch
-        // wrote nothing.
-        let error = answer.answer.err();
-        let error = error.map(|error| WalletError::from(error).before_the_call_wrote());
+    /// The view of `outcome`, whose refusal `refusals` keeps if a user may confirm it.
+    pub fn new(outcome: PeerOutcome, refusals: &mut Refusals) -> Self {
         Self {
-            peer: pubky_id_text(&answer.peer),
-            error: error.map(|error| ErrorView::new(&error, refusals)),
+            peer: outcome.peer,
+            error: outcome.error.map(|error| ErrorView::new(&error, refusals)),
         }
     }
 }
