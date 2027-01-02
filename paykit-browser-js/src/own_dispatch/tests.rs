@@ -254,6 +254,29 @@ fn test_own_dispatch_each_look_that_finds_news_lets_two_reads_go_on_at_once() {
     }
 }
 
+/// Two looks, of which either may end first.
+#[test]
+fn test_own_dispatch_look_takes_nothing_away_from_what_another_found() {
+    let before = held(document(5, 2, true));
+    let news = || Some(document(7, 3, true));
+    for other in [None, Some(document(5, 2, true)), Some(document(6, 3, true))] {
+        for news_last in [true, false] {
+            let dispatch = own(Ok(200), None);
+            assert!(dispatch.look_due(&before, 5));
+            assert!(dispatch.look_due(&before, 5 + DOC_CACHE_MS));
+            let ends = [news(), other.clone()];
+            let ends = if news_last {
+                ends.into_iter().rev().collect::<Vec<_>>()
+            } else {
+                ends.into()
+            };
+            ends.into_iter().for_each(|doc| dispatch.found(doc));
+            assert!(dispatch.look().found == news(), "news last: {news_last}");
+            assert!(dispatch.reads_on(&before, 5 + DOC_CACHE_MS));
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_own_dispatch_notes_nothing_before_the_wallet_has_its_driver() {
     let dispatch = OwnDispatch::over(Arc::new(Answers(Err(TransportError::Timeout))));
