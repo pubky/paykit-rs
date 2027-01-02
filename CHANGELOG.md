@@ -7,6 +7,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc25] - 2027-01-02
+
+Twenty-fifth published build of Paykit v0.2, for integration work. It is not the launch build.
+
 ### The wallet
 
 - An entry by another app of the same user, such as one that was just connected, is no longer
