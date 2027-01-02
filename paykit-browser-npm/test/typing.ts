@@ -7,28 +7,61 @@ export function same<A, B>(answer: Same<A, B>): boolean {
   return answer;
 }
 
-/** The parts of the union `Declared`, and of the entries of a list in it, that no sample has. */
-type UnseenParts<Declared, Sample> = Declared extends unknown
+/** What the samples have as `Member`: `undefined` for one that leaves it out. */
+type Given<Sample, Member extends PropertyKey> = Sample extends unknown
+  ? Member extends keyof Sample
+    ? Sample[Member]
+    : undefined
+  : never;
+
+/** The names among the texts of samples, whose type is any text. */
+type Names<Sample, OpenText> = Sample extends string
+  ? Sample extends OpenText
+    ? never
+    : { name: Sample }
+  : never;
+
+/** As `Unseen`, of a member or an entry: of a list its entries, and nothing of an object's members. */
+type UnseenParts<Declared, Sample, OpenText> = Declared extends unknown
   ? [Extract<Sample, Declared>] extends [never]
     ? { unseen: Declared }
-    : Declared extends readonly (infer Entry)[]
-      ? UnseenParts<Entry, Extract<Sample, Declared>[number & keyof Extract<Sample, Declared>]>
-      : never
+    : string extends Declared
+      ? Names<Sample, OpenText>
+      : Declared extends readonly (infer Entry)[]
+        ? UnseenParts<
+            Entry,
+            Extract<Sample, Declared>[number & keyof Extract<Sample, Declared>],
+            OpenText
+          >
+        : never
   : never;
 
 /**
  * What the type `Declared` allows, itself or in one of its members, that no sample has: `never` if
- * there is nothing. The samples have every member, so one that may be left out is `undefined` here.
+ * there is nothing. A member that may be left out is `undefined` in the samples that do.
+ *
+ * Where the type is `string`, it is also each text of a sample that isn't one of `OpenText`: a name of a
+ * closed set, which the type should list.
  */
-export type Unseen<Declared, Sample> = Declared extends unknown
+export type Unseen<Declared, Sample, OpenText = string> = Declared extends unknown
   ? [Extract<Sample, Declared>] extends [never]
     ? { unseen: Declared }
-    : Declared extends object
-      ? {
-          [Member in keyof Declared]-?: UnseenParts<
-            Declared[Member],
-            Extract<Sample, Declared>[Member]
-          >;
-        }[keyof Declared]
-      : never
+    : string extends Declared
+      ? Names<Sample, OpenText>
+      : Declared extends object
+        ? {
+            [Member in keyof Declared]-?: UnseenParts<
+              Declared[Member],
+              Given<Extract<Sample, Declared>, Member>,
+              OpenText
+            >;
+          }[keyof Declared]
+        : never
   : never;
+
+/** What the samples of each list leave unseen of the list's type. `never` for every list is right. */
+export type UnseenInLists<
+  Types,
+  Lists extends Record<keyof Types, readonly unknown[]>,
+  OpenText = string,
+> = { [List in keyof Types]: Unseen<Types[List], Lists[List][number], OpenText> };

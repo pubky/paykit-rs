@@ -23,12 +23,13 @@ the docs of the types:
 The types are written by hand, and the Rust tests of `paykit-browser-js` hold them to the crate:
 
 - They write samples of every object that crosses to `test/answers.gen.ts` and `test/inputs.gen.ts`.
-  The compiler checks the types against those. Never edit the two files by hand.
-- They compare the calls and arguments in `src/calls.ts` with those the crate exports, and the names in
-  `src/types/host.ts` with those it reads and writes.
+  The compiler checks the types against those.
+- They write the calls that the crate exports, with their arguments, to `src/calls.gen.ts`. The compiler
+  checks the interfaces in `src/calls.ts` against those.
+- They compare the names in `src/types/host.ts` with those the crate reads and writes.
 
-After a change of what crosses, the Rust tests fail until the samples are written again. From the root
-of the repository:
+Never edit the three files by hand. After a change of what crosses, the Rust tests fail until the files
+are written again. From the root of the repository:
 
 ```bash
 PAYKIT_BROWSER_WRITE_SHAPES=1 cargo test --locked -p paykit-browser-js --lib

@@ -1,9 +1,8 @@
 //! Samples of every object a page passes, as the TypeScript of `paykit-browser-npm/test/inputs.gen.ts`.
-//! The compiler checks there that the package's types take them, and have the members that the
-//! parsers here know, each left out or `null` only where its parser takes that.
+//! The compiler checks there that the package's types take them, and allow nothing else: the samples
+//! have every member that the parsers here know, left out and `null` wherever its parser takes that.
 
 use std::collections::BTreeSet;
-use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
@@ -105,39 +104,6 @@ fn with(given: &Value, member: &str, value: &Value) -> Value {
     given
 }
 
-/// The TypeScript file with the samples, and what the crate says of the members of each object.
-#[derive(Default)]
-struct File {
-    samples: SampleFile,
-    members: String,
-}
-
-impl File {
-    /// Add the samples of `input` and then `more` as the list `name`, whose entries have the
-    /// `type_name` of the package.
-    fn object(&mut self, name: &str, type_name: &str, input: &Input, more: Vec<Value>) {
-        let samples = [input.samples(), more].concat();
-        self.samples.list(name, type_name, samples);
-        writeln!(self.members, "  {name}: {{").unwrap();
-        for member in input.members() {
-            let left_out = input.takes_change(&member, leave_out);
-            let null = input.takes_change(&member, set_null);
-            let takes = format!("{{ leftOut: {left_out}; null: {null} }}");
-            writeln!(self.members, "    {member}: {takes};").unwrap();
-        }
-        writeln!(self.members, "  }};").unwrap();
-    }
-
-    fn text(&self) -> String {
-        format!(
-            "{}\n/** Whether each member of an object may be left out, and whether it may be `null`. */\n\
-             export interface InputMembers {{\n{}}}\n",
-            self.samples.text(),
-            self.members
-        )
-    }
-}
-
 /// An outcome of each kind that can be acknowledged, as the page gets it.
 fn outcomes() -> Vec<Value> {
     let attempt = AttemptId::from_bytes([1; 16]);
@@ -163,7 +129,7 @@ fn outcomes() -> Vec<Value> {
 
 #[test]
 fn test_inputs_have_the_types_of_the_npm_package() {
-    let mut file = File::default();
+    let mut file = SampleFile::default();
     let amount = json!({"asset": "btc", "value": "0.001"});
     let app_id = bytes_text(&[1; 16]);
 
@@ -174,12 +140,12 @@ fn test_inputs_have_the_types_of_the_npm_package() {
     });
     let takes = |given: &Value| scopes(&given.to_string()).is_ok();
     let input = Input::new(names::<scopes::WalletScopes>(), all_scopes, &takes);
-    file.object("walletScopes", "WalletScopes", &input, vec![]);
+    file.list("walletScopes", "WalletScopes", input.samples());
 
     let id = json!({"payee": pubky_id_text(&[3; 32]), "requestHash": bytes_text(&[4; 32])});
     let takes = |given: &Value| request_id(&given.to_string()).is_ok();
     let input = Input::new(names::<RequestIdView>(), id, &takes);
-    file.object("requestIds", "RequestId", &input, vec![]);
+    file.list("requestIds", "RequestId", input.samples());
 
     let mut refusals = Refusals::default();
     let refusal = may_be_paid(PaymentDoubt::default()).into();
@@ -190,7 +156,7 @@ fn test_inputs_have_the_types_of_the_npm_package() {
     });
     let takes = |given: &Value| preview_options(&given.to_string(), &refusals).is_ok();
     let input = Input::new(names::<payment::PreviewOptions>(), options, &takes);
-    file.object("previewOptions", "PreviewOptions", &input, vec![]);
+    file.list("previewOptions", "PreviewOptions", input.samples());
 
     let hash = payload_hash(&PaymentEndpointPayload::new(PAYLOAD).unwrap());
     let shown = json!({
@@ -203,13 +169,12 @@ fn test_inputs_have_the_types_of_the_npm_package() {
     });
     let takes = |given: &Value| payment_options(&given.to_string(), &refusals).is_ok();
     let input = Input::new(names::<payment::PaymentOptions>(), options.clone(), &takes);
-    file.object("paymentOptions", "PaymentOptions", &input, vec![]);
+    file.list("paymentOptions", "PaymentOptions", input.samples());
     let takes_shown = |given: &Value| takes(&with(&options, "destination", given));
     let input = Input::new(names::<payment::Destination>(), shown, &takes_shown);
-    file.object("shownDestinations", "ShownDestination", &input, vec![]);
+    file.list("shownDestinations", "ShownDestination", input.samples());
 
-    let list = &mut file.samples;
-    list.list("paymentOutcomes", "KnownPaymentOutcome", outcomes());
+    file.list("paymentOutcomes", "KnownPaymentOutcome", outcomes());
 
     let endpoint = json!({"identifier": BOLT11, "payload": PAYLOAD});
     let destinations = [
@@ -232,22 +197,22 @@ fn test_inputs_have_the_types_of_the_npm_package() {
         .collect();
     assert!(to_others.iter().all(takes));
     let input = Input::new(names::<payee::Draft>(), draft.clone(), &takes);
-    file.object("requestDrafts", "RequestDraft", &input, to_others);
+    let drafts = [input.samples(), to_others].concat();
+    file.list("requestDrafts", "RequestDraft", drafts);
 
     let takes_amount = |given: &Value| takes_in("amount", given);
     let input = Input::new(names::<AmountView>(), amount, &takes_amount);
-    file.object("amounts", "Amount", &input, vec![]);
+    file.list("amounts", "Amount", input.samples());
 
     let takes_conversion = |given: &Value| takes_in("conversion", given);
     let input = Input::new(names::<payee::FixedRates>(), conversion, &takes_conversion);
-    file.object("fixedConversions", "FixedConversion", &input, vec![]);
+    file.list("fixedConversions", "FixedConversion", input.samples());
 
     // Each kind has members of its own. Together they have all there are.
     let members = destinations.iter().flat_map(|to| to.as_object().unwrap());
     let members: BTreeSet<_> = members.map(|(member, _)| member.clone()).collect();
     assert_eq!(members, names::<payee::Destination>().into_iter().collect());
-    let list = &mut file.samples;
-    list.list(
+    file.list(
         "requestDestinations",
         "RequestDestination",
         destinations.into(),
@@ -260,16 +225,15 @@ fn test_inputs_have_the_types_of_the_npm_package() {
         takes_in("destination", &to)
     };
     let input = Input::new(of_request, endpoint.clone(), &takes_endpoint);
-    file.object("requestEndpoints", "RequestEndpoint", &input, vec![]);
+    file.list("requestEndpoints", "RequestEndpoint", input.samples());
 
     let endpoint = with(&endpoint, "singleUse", &json!(true));
     let takes = |given: &Value| private_list(&json!([given]).to_string()).is_ok();
     let input = Input::new(names::<payee::Endpoint>(), endpoint, &takes);
-    file.object(
+    file.list(
         "privateListEndpoints",
         "PrivateListEndpoint",
-        &input,
-        vec![],
+        input.samples(),
     );
 
     let options = json!({
@@ -278,11 +242,11 @@ fn test_inputs_have_the_types_of_the_npm_package() {
     });
     let takes = |given: &Value| receipt_options(&given.to_string()).is_ok();
     let input = Input::new(names::<payee::ReceiptOptions>(), options, &takes);
-    file.object("receiptOptions", "ReceiptOptions", &input, vec![]);
+    file.list("receiptOptions", "ReceiptOptions", input.samples());
 
     // The reference of a refusal is random.
     let text = file.text().replace(&reference, &bytes_text(&[9; 16]));
-    assert_written("inputs.gen.ts", &text);
+    assert_written("test/inputs.gen.ts", &text);
 }
 
 #[test]

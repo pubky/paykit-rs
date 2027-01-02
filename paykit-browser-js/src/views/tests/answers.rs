@@ -552,7 +552,7 @@ fn test_answers_have_the_types_of_the_npm_package() {
     file.list("keptPeers", "KeptPeer", KEPT_PEERS.to_vec());
     let outcomes = PaymentOutcomeView::samples();
     file.list("paymentOutcomes", "PaymentOutcome", outcomes);
-    assert_written("answers.gen.ts", &file.text());
+    assert_written("test/answers.gen.ts", &file.text());
 }
 
 #[test]

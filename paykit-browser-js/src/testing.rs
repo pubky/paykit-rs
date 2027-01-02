@@ -65,12 +65,12 @@ impl SampleFile {
     }
 }
 
-/// Check that `text` is the file `name` in `paykit-browser-npm/test`, which the TypeScript tests read.
-/// With `PAYKIT_BROWSER_WRITE_SHAPES=1` in the environment it is written instead.
-pub(crate) fn assert_written(name: &str, text: &str) {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../paykit-browser-npm/test");
+/// Check that `text` is the file at `path` in `paykit-browser-npm`. With
+/// `PAYKIT_BROWSER_WRITE_SHAPES=1` in the environment it is written instead.
+pub(crate) fn assert_written(path: &str, text: &str) {
+    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../paykit-browser-npm");
     let asked = env::var("PAYKIT_BROWSER_WRITE_SHAPES").ok();
-    write_or_check(&folder.join(name), text, asked.as_deref());
+    write_or_check(&package.join(path), text, asked.as_deref());
 }
 
 fn write_or_check(file: &Path, text: &str, asked: Option<&str>) {

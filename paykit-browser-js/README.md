@@ -368,8 +368,8 @@ The second command runs the tests of `exports` and `host` under Node, with the `
 version in `Cargo.lock`. Opening a durable store needs a browser: the tests check the arguments up to
 there, and go on with a store in memory.
 
-`tests/exports.rs` compares the names in the tables under [Calls](#calls) with those the sources
-export. Other tests hold the types of the npm package to this crate, and its
+`src/calls.rs` compares the names in the tables under [Calls](#calls) with those the sources export.
+Other tests hold the types of the npm package to this crate, and its
 [README](../paykit-browser-npm/README.md#keep-the-types-right) says what to do when they fail.
 `tests/errors.rs` maps the same SDK errors through this crate and through `paykit-ffi`, and
 compares them with each other and with the host guide's table. The `Browser` workflow

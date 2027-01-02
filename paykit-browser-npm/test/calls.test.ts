@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { paykitCalls, walletCalls, type CallTable } from "../src/calls.js";
-import type { FeedRead, PaykitCalls, RequestId, WalletCalls } from "../src/index.js";
-import { same } from "./typing.js";
+import type { CallTable } from "../src/calls.js";
+import type { FeedRead, RequestId, WalletCalls } from "../src/index.js";
 
-// tests/exports.rs of paykit-browser-js compares the tables with what the crate exports.
+// src/calls.gen.ts has the tables, as the crate exports the calls. It compiles only if the interfaces
+// have the same ones.
 
 interface Calls {
   none(): Promise<void>;
@@ -24,11 +24,6 @@ test("a table names every call and every argument", () => {
   assert({ none: [], one: ["id"], two: ["id"] } satisfies CallTable<Calls>);
   // @ts-expect-error There is no such argument.
   assert({ none: ["id"], one: ["id"], two: ["id", "reason"] } satisfies CallTable<Calls>);
-});
-
-test("the tables have the calls of the interfaces", () => {
-  assert(same<keyof PaykitCalls, keyof typeof paykitCalls>(true));
-  assert(same<keyof WalletCalls, keyof typeof walletCalls>(true));
 });
 
 test("a call that could be made wrongly doesn't compile", () => {

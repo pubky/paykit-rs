@@ -1,21 +1,20 @@
-//! The names that JavaScript calls, as `src/exports` declares them, against the tables under "Calls"
-//! in the README, and with their arguments against those of the npm package. Native only, as it reads
-//! the sources.
-
-#![cfg(not(target_arch = "wasm32"))]
+//! Tests of what `src/exports` lets JavaScript call. They compare the names with the tables under "Calls"
+//! in the README, and write them with their arguments to `paykit-browser-npm/src/calls.gen.ts`. The
+//! compiler checks there that the package's interfaces have the same calls.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use crate::testing::assert_written;
+
 const README: &str = include_str!("../README.md");
-const NPM_CALLS: &str = include_str!("../../paykit-browser-npm/src/calls.ts");
 
 /// The names of a call's arguments, by the name of the call.
 type Calls = BTreeMap<String, Vec<String>>;
 
 /// The exported functions and the `Wallet`'s calls.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Default)]
 struct Exports {
     functions: Calls,
     calls: Calls,
@@ -35,7 +34,9 @@ fn arguments(source: &str) -> Vec<String> {
     let declared = declared.filter(|argument| !matches!(*argument, "" | "&self"));
     let names = declared.map(|argument| {
         let name = argument.strip_suffix(": &JsValue");
-        let mut words = name.expect("an unknown form").split('_');
+        let name = name.expect("an unknown form");
+        // JavaScript gets a name that is a keyword of Rust without its mark.
+        let mut words = name.strip_prefix("r#").unwrap_or(name).split('_');
         let first = words.next().unwrap().to_owned();
         words.fold(first, |name, word| {
             name + &word[..1].to_uppercase() + &word[1..]
@@ -123,35 +124,13 @@ fn documented(readme: &str) -> [Vec<String>; 2] {
     })
 }
 
-/// The table `name` in the TypeScript `source`: a line for each call, with its arguments. It panics at
-/// a line of another form.
-fn npm_table(source: &str, name: &str) -> Calls {
-    let header = format!("\nexport const {name} = {{\n");
-    let (_, table) = source.split_once(&header).expect("the table is there");
-    let (table, _) = table
-        .split_once("\n} as const satisfies ")
-        .expect("its end");
-    let mut calls = Calls::new();
-    for line in table.lines() {
-        let entry = line.strip_prefix("  ").and_then(|line| {
-            let (name, arguments) = line.strip_suffix("],")?.split_once(": [")?;
-            let arguments = arguments
-                .split(", ")
-                .filter(|argument| !argument.is_empty());
-            let arguments =
-                arguments.map(|argument| word(argument.strip_prefix('"')?.strip_suffix('"')?));
-            Some((word(name)?, arguments.collect::<Option<_>>()?))
-        });
-        let (name, arguments) = entry.unwrap_or_else(|| panic!("unknown form: {line}"));
-        add(&mut calls, &name, arguments);
-    }
-    calls
-}
-
-/// `text`, if it is a name.
-fn word(text: &str) -> Option<String> {
-    let is_word = !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric());
-    is_word.then(|| text.to_owned())
+/// A line of TypeScript for each of `calls`.
+fn rows(calls: &Calls) -> String {
+    let rows = calls.iter().map(|(name, arguments)| {
+        let arguments = serde_json::to_string(arguments).unwrap();
+        format!("  {name}: {arguments},\n")
+    });
+    rows.collect()
 }
 
 fn exported() -> Exports {
@@ -164,7 +143,7 @@ fn exported() -> Exports {
 }
 
 #[test]
-fn test_exports_are_those_of_the_readme() {
+fn test_calls_are_those_of_the_readme() {
     let Exports { functions, calls } = exported();
     assert!(functions.contains_key("openWallet") && calls.contains_key("close"));
     let exported = [functions, calls].map(|calls| calls.into_keys().collect::<Vec<_>>());
@@ -172,43 +151,27 @@ fn test_exports_are_those_of_the_readme() {
 }
 
 #[test]
-fn test_exports_have_the_arguments_of_the_npm_package() {
-    let mut exported = exported();
-    // `ref` is a keyword of Rust. An error names the argument `ref`.
-    let confirm = exported.calls.get_mut("confirmPossiblyCancelled").unwrap();
-    assert_eq!(confirm[1], "reference");
-    confirm[1] = "ref".to_owned();
-    let npm = Exports {
-        functions: npm_table(NPM_CALLS, "paykitCalls"),
-        calls: npm_table(NPM_CALLS, "walletCalls"),
-    };
-    assert_eq!(exported, npm);
+fn test_calls_are_those_of_the_npm_package() {
+    let Exports { functions, calls } = exported();
+    let text = format!(
+        r#"import type {{ CallTable, PaykitCalls, WalletCalls }} from "./calls.js";
+
+/** The functions that give a wallet, with the names of their arguments. */
+export const paykitCalls = {{
+{}}} as const satisfies CallTable<PaykitCalls>;
+
+/** The calls of a wallet, with the names of their arguments. */
+export const walletCalls = {{
+{}}} as const satisfies CallTable<WalletCalls>;
+"#,
+        rows(&functions),
+        rows(&calls)
+    );
+    assert_written("src/calls.gen.ts", &text);
 }
 
 #[test]
-fn test_exports_npm_table_of_an_unknown_form_is_refused() {
-    let read = |lines: &str| {
-        let source = format!("\nexport const calls = {{\n{lines}\n}} as const satisfies Calls;\n");
-        std::panic::catch_unwind(|| npm_table(&source, "calls")).ok()
-    };
-    let known = read("  close: [],\n  keepIt: [\"peer\", \"why\"],").unwrap();
-    assert_eq!(known["close"], Vec::<String>::new());
-    assert_eq!(known["keepIt"], ["peer", "why"]);
-    for unknown in [
-        "  // A comment.",
-        "  ...others,",
-        "  close: [], open: [],",
-        "  close: [],\n  close: [],",
-        "  close: [name],",
-        "  close: [\"a\",\"b\"],",
-        "  keepIt: [\n    \"peer\",\n  ],",
-    ] {
-        assert_eq!(read(unknown), None, "{unknown}");
-    }
-}
-
-#[test]
-fn test_exports_are_read_by_every_form_of_their_attribute() {
+fn test_calls_are_read_by_every_form_of_their_attribute() {
     let source = "
 #[wasm_bindgen(js_name = openIt)]
 pub fn open_it(host: &JsValue) -> Promise {
@@ -232,6 +195,7 @@ impl JsWallet {
         &self,
         peer: &JsValue,
         why_it_goes: &JsValue,
+        r#ref: &JsValue,
     ) -> Promise {
     }
 }
@@ -254,13 +218,13 @@ impl JsWallet {
     let expected: [(_, &[_]); 3] = [
         ("close", &[]),
         ("keepPeer", &["peer"]),
-        ("removePeer", &["peer", "whyItGoes"]),
+        ("removePeer", &["peer", "whyItGoes", "ref"]),
     ];
     assert_eq!(exports.calls, calls(&expected));
 }
 
 #[test]
-fn test_exports_source_that_would_hide_a_name_is_refused() {
+fn test_calls_source_that_would_hide_a_name_is_refused() {
     let named = "#[wasm_bindgen(js_name = hidden)]";
     for source in [
         "#[wasm_bindgen]\npub fn hidden() {}".to_owned(),

@@ -44,6 +44,8 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod calls;
 pub mod driver;
 pub mod enrollment;
 pub mod error;

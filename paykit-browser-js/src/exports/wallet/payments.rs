@@ -106,10 +106,10 @@ impl JsWallet {
     ///
     /// A recurring request is `not_found`, as for `request`, and stays held.
     #[wasm_bindgen(js_name = confirmPossiblyCancelled)]
-    pub fn confirm_possibly_cancelled(&self, id: &JsValue, reference: &JsValue) -> Promise {
+    pub fn confirm_possibly_cancelled(&self, id: &JsValue, r#ref: &JsValue) -> Promise {
         let read = || {
             let request = request_of(id)?;
-            let reference = argument(reference, "ref")?;
+            let reference = argument(r#ref, "ref")?;
             let held = with(&self.refusals, |refusals| {
                 input::held_request(&reference, refusals)
             });

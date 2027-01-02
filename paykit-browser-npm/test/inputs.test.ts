@@ -13,68 +13,19 @@ import type {
   WalletScopes,
 } from "../src/index.js";
 import * as samples from "./inputs.gen.js";
-import { same, type Same } from "./typing.js";
+import type { UnseenInLists } from "./typing.js";
 
 // inputs.gen.ts has objects that the wallet took, and compiles only if the types take them too. The
 // tests here hold the types to what the wallet refuses. Most of them fail where they are compiled.
 
-type InputMembers = samples.InputMembers;
-
-/** What the type `Input` says of each member, as `InputMembers` has it. */
-type MembersOf<Input> = {
-  -readonly [Member in keyof Input]-?: {
-    leftOut: Partial<Pick<Input, Member>> extends Pick<Input, Member> ? true : false;
-    null: null extends Input[Member] ? true : false;
-  };
-};
-
-type RightMembers = {
-  [List in keyof InputMembers]: Same<MembersOf<samples.SampleTypes[List]>, InputMembers[List]>;
-};
-
-/** Compiles only if the members of every type are right. An error names the list whose type isn't. */
-function right(members: Record<keyof InputMembers, true>): string[] {
-  return Object.keys(members);
-}
-
-/** The members of each case of a union. */
-type MembersOfCases<Union> = Union extends unknown ? keyof Union : never;
+type SampleTypes = samples.SampleTypes;
 
 const draft = samples.requestDrafts[1];
 
-test("each type has the members the wallet knows, left out or null where it takes that", () => {
-  assert.deepEqual(right({} as RightMembers), []);
-});
-
-test("a member that is missing, made up, wrongly left out or wrongly null is found", () => {
-  type Given = { readonly id: string; readonly at?: number; readonly note?: string | null };
-  interface Taken {
-    id: { leftOut: false; null: false };
-    at: { leftOut: true; null: false };
-    note: { leftOut: true; null: true };
-  }
-  const checks = [
-    same<MembersOf<Given>, Taken>(true),
-    !same<MembersOf<Omit<Given, "note">>, Taken>(false),
-    !same<MembersOf<Given & { to: string }>, Taken>(false),
-    !same<MembersOf<Omit<Given, "id"> & { id?: string }>, Taken>(false),
-    !same<MembersOf<Omit<Given, "at"> & { at?: number | null }>, Taken>(false),
-    !same<MembersOf<Omit<Given, "note"> & { note: string | null }>, Taken>(false),
-  ];
-  assert(checks.every((check) => check));
-});
-
-test("a union has the cases that the wallet takes", () => {
-  type Destination = (typeof samples.requestDestinations)[number];
-  type Outcome = (typeof samples.paymentOutcomes)[number];
-  const checks = [
-    same<paykit.RequestDestination["kind"], Destination["kind"]>(true),
-    same<MembersOfCases<paykit.RequestDestination>, MembersOfCases<Destination>>(true),
-    same<KnownPaymentOutcome["kind"], Outcome["kind"]>(true),
-    // A page gets one more, which doesn't say what to acknowledge.
-    same<Exclude<paykit.PaymentOutcome["kind"], Outcome["kind"]>, "Other">(true),
-  ];
-  assert(checks.every((check) => check));
+test("the types allow nothing that the wallet refuses", () => {
+  // An error names the list, and what its type allows.
+  type Unseens = UnseenInLists<SampleTypes, typeof samples>;
+  assert({} as Unseens satisfies Record<keyof SampleTypes, never>);
 });
 
 test("an object that the wallet refuses doesn't compile", () => {
