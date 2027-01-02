@@ -7,6 +7,26 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+### The wallet
+
+- An entry by another app of the same user, such as one that was just connected, is no longer
+  refused for good only because the Homeserver didn't answer. Paykit holds it back, names nobody,
+  and judges it once the Homeserver answers. Before, the refusal stayed until the entry was written
+  again. Known limit: with more than 16 such entries waiting at once, the last ones can show up to
+  about ten minutes late. Nothing is paid on an entry that waits.
+- After a restore in place, Paykit no longer takes a blocked person for unblocked because of an old
+  change that was still waiting to be sent. The block list at the Dispatch was right.
+
+### Stores and Dispatch
+
+- Dispatch is pinned to `1ef2e97be878133c892bf40727bcf1e5d2213a56` on its `main` branch, and
+  `pubky-swap` moves with it. The stores keep their versions. A wallet that ran this build doesn't
+  go back to rc24, which doesn't know the form in which such an entry is held back.
+- A Dispatch address with a malformed port, an unusual IPv4 form or an IPv6 address is refused when
+  it is set, as the service does.
+- The service does less work for each request of an app, and refuses new receive keys while an
+  account is frozen for a move.
+
 ## [0.2.0-rc24] - 2027-01-01
 
 Twenty-fourth published build of Paykit v0.2, for integration work. It is not the launch build.
