@@ -587,8 +587,25 @@ fn test_answers_have_samples_of_every_view() {
     let declared: Vec<&str> = declared.iter().map(|(_, view)| view.as_str()).collect();
     assert!(declared.contains(&"AmountView") && declared.contains(&"EvidenceView"));
     for view in declared {
-        assert!(include_str!("answers.rs").contains(view), "{view}");
+        assert!(has_samples(view), "{view}");
     }
+    // The end of another view's name doesn't count, nor does a mention.
+    for view in ["RequestView", "FailureView", "SampleFile"] {
+        assert!(!has_samples(view), "{view}");
+    }
+}
+
+/// Whether this file makes samples of `view`: in a line of `samples!`, as the type that an alias there
+/// stands for, by `shape!` or by hand.
+fn has_samples(view: &str) -> bool {
+    let places = [
+        format!("\" = {view} "),
+        format!("ListView = {view}<"),
+        format!("\nshape!({view} "),
+        format!("\nimpl Sample for {view} "),
+    ];
+    let file = include_str!("answers.rs");
+    places.iter().any(|place| file.contains(place))
 }
 
 #[test]

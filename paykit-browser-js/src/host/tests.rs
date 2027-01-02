@@ -362,6 +362,8 @@ fn test_host_method_transfer_is_an_amount_or_unknown() {
         transfer("({ asset: amount.asset, value: '0.002' })"),
         Some(amount("0.002"))
     );
+    let given = format!("identifier === '{BOLT11}' && payload === '{PAYLOAD}' ? amount : null");
+    assert_eq!(transfer(&given), Some(amount("0.001")));
     for body in [
         "null",
         "undefined",
@@ -384,7 +386,10 @@ fn test_host_method_settlement_is_told_apart_from_an_unknown_one() {
         rail.settlement_answer(&endpoint, &proof)
     };
     // The proof comes as text, with every digit.
-    let named = settlement("proofJson === '{\"n\":18446744073709551615}' ? 'AQI' : null");
+    let given = r#"proofJson === '{"n":18446744073709551615}'"#;
+    let named = settlement(&format!(
+        "identifier === '{BOLT11}' && {given} ? 'AQI' : null"
+    ));
     assert!(named == SettlementAnswer::Named(vec![1, 2]));
     assert!(settlement("null") == SettlementAnswer::NoSettlement);
     for body in ["undefined", "1", "'secret!'", "{ throw new Error(); }"] {
