@@ -132,6 +132,23 @@ async fn test_own_dispatch_notes_nothing_of_other_accounts() {
     assert_eq!(dispatch.unanswered(), Some(TransportError::Timeout));
 }
 
+#[test]
+fn test_own_dispatch_identity_look_is_due_every_ten_minutes() {
+    let dispatch = own(Ok(200), None);
+    let looks = [
+        (5, true),
+        (5, false),
+        (4 + DOC_CACHE_MS, false),
+        // The refused ones don't count.
+        (5 + DOC_CACHE_MS, true),
+        (4 + 2 * DOC_CACHE_MS, false),
+        (5 + 2 * DOC_CACHE_MS, true),
+    ];
+    for (now_ms, due) in looks {
+        assert_eq!(dispatch.identity_look_due(now_ms), due, "{now_ms}");
+    }
+}
+
 #[tokio::test]
 async fn test_own_dispatch_notes_nothing_before_the_wallet_has_its_driver() {
     let dispatch = OwnDispatch::over(Arc::new(Answers(Err(TransportError::Timeout))));

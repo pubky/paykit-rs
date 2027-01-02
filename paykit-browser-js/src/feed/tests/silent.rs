@@ -9,6 +9,7 @@ use pubky_dispatch_client::transport::{Transport, TransportError};
 use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::OpKind;
+use pubky_dispatch_core::records::Inbox;
 use serde_json::Value;
 
 /// The time limit of a request here.
@@ -19,6 +20,9 @@ const LIMIT_MS: u64 = 41_000;
 const READ: &str = "read";
 const ASK: &str = "ask";
 const WAIT: &str = "wait";
+
+/// Where the account goes on after the loss of its Dispatch.
+const NEXT: &str = "https://next-dispatch.example";
 
 /// A wallet whose Dispatch falls silent as a test says.
 struct Silent {
@@ -88,6 +92,12 @@ impl Silent {
         let reads = new.map(kind).collect();
         self.seen = log.len();
         reads
+    }
+
+    /// How often the user's own `identity.json` was read.
+    fn looks(&self) -> u64 {
+        let homeserver = self.p.world.payer.homeserver();
+        homeserver.identity_reads(&self.p.id)
     }
 
     /// Have the last request of the wallet be one without an answer.
@@ -268,34 +278,94 @@ async fn test_feed_wallet_whose_state_fails_to_load_is_read_without_a_question()
     assert_eq!(s.feed_reads()[0], READ);
 }
 
+/// The user's account goes on at another Dispatch after the loss of its own. The wallet is read
+/// though the one it left is silent, and that read follows the account.
 #[tokio::test]
 async fn test_feed_account_that_left_its_dispatch_is_read_without_its_answer() {
-    for (left, reads) in [(true, vec![READ]), (false, vec![])] {
-        let (mut s, _follower) = Silent::asked().await;
-        let signed = s.p.world.payer.sign_next(|doc| {
-            if left {
-                doc.generation += 1;
-            }
-        });
-        signed.unwrap();
+    let (mut s, follower) = Silent::asked().await;
+    let signer = &s.p.world.payer;
+    let (key, clock) = (signer.identity().key(), Arc::clone(signer.clock()));
+    let next = ScriptedDispatch::recovering(key, [9; 32], clock, 2, 1).unwrap();
+    s.p.world.router.add_dispatch(NEXT, &next);
+    let doc = signer.sign_next(|doc| {
+        doc.generation = 2;
+        doc.inbox = Inbox::new(NEXT, next.service_key());
+        doc.recovery_from = Some(1);
+    });
+    next.deliver_identity(&doc.unwrap()).unwrap();
+    s.pass(LIMIT_MS).await;
+    assert_eq!(s.feed_reads(), [READ]);
+    assert_eq!(follower.failed(), [false; 0]);
+    s.pass(LIMIT_MS).await;
+    let events: Vec<_> = follower.events().into_iter().flatten().collect();
+    let recovered = |event: &AppEvent| matches!(event, AppEvent::ProviderRecovered { .. });
+    assert!(events.iter().any(recovered), "{events:?}");
+}
+
+/// Neither a newer document of the same generation nor one that doesn't verify says that the account
+/// left.
+#[tokio::test]
+async fn test_feed_document_that_names_no_other_dispatch_ends_no_question() {
+    for case in ["newer", "another's", "no document"] {
+        let (mut s, follower) = Silent::asked().await;
+        let signer = &s.p.world.payer;
+        if case == "newer" {
+            signer.sign_next(|_| {}).unwrap();
+        } else {
+            let other = s.p.world.payee.sign_next(|doc| doc.generation += 1);
+            let other = serde_json::to_vec(other.unwrap().signed()).unwrap();
+            let file = if case == "another's" {
+                other
+            } else {
+                b"{".to_vec()
+            };
+            signer.homeserver().put(s.p.id, IDENTITY_PATH, file);
+        }
+        let looks = s.looks();
         s.pass(LIMIT_MS).await;
-        assert_eq!(s.feed_reads(), reads, "left: {left}");
+        let told = [("OutcomeUnknown", "transport_no_answer".to_owned())];
+        assert_eq!(errors(&follower), told, "{case}");
+        assert_eq!(s.looks(), looks + 1, "{case}");
+        assert_eq!(s.feed_reads(), [""; 0], "{case}");
+        s.pass(2 * MIN_PAUSE_MS).await;
+        assert_eq!(s.feed_reads(), [ASK], "{case}");
     }
 }
 
+/// The loop and the calls share the ten minutes.
 #[tokio::test]
-async fn test_feed_document_that_does_not_verify_ends_no_question() {
-    let (mut s, follower) = Silent::asked().await;
-    let other = s.p.world.payee.sign_next(|doc| doc.generation += 1);
-    let other = serde_json::to_vec(other.unwrap().signed()).unwrap();
-    let homeserver = Arc::clone(s.p.world.payer.homeserver());
-    for (file, pause_ms) in [(other, 2 * MIN_PAUSE_MS), (b"{".to_vec(), 4 * MIN_PAUSE_MS)] {
-        homeserver.put(s.p.id, IDENTITY_PATH, file);
-        s.pass(LIMIT_MS).await;
-        assert_eq!(follower.failed(), [true]);
-        s.pass(pause_ms).await;
-        assert_eq!(s.feed_reads(), [ASK]);
-    }
+async fn test_feed_silent_dispatch_has_the_homeserver_asked_every_ten_minutes() {
+    let (s, follower) = Silent::asked().await;
+    let looks = s.looks();
+    s.pass(LIMIT_MS).await;
+    assert_eq!(s.looks(), looks + 1);
+    let read = tokio::spawn(s.p.driver.receive());
+    s.pass(LIMIT_MS).await;
+    assert!(read.await.unwrap().is_err());
+    assert_eq!(s.looks(), looks + 1);
+    s.pass(DOC_CACHE_MS).await;
+    follower.failed();
+    // The pause before the question of the loop may have ended only now.
+    s.pass(LIMIT_MS).await;
+    s.pass(LIMIT_MS).await;
+    assert!(follower.failed().contains(&true));
+    assert_eq!(s.looks(), looks + 2);
+}
+
+/// Without a failed call before it, the question loads nothing from the store.
+#[tokio::test]
+async fn test_feed_question_reads_no_events_from_the_store() {
+    let mut s = Silent::new().await;
+    s.p.driver.receive().await.unwrap();
+    let own_dispatch = &s.p.driver.shared.own_dispatch;
+    own_dispatch.set_unanswered(TransportError::Timeout);
+    s.feed_reads();
+    s.silence(true);
+    let scans = s.p.world.store.scans();
+    let _read = tokio::spawn(s.p.driver.receive());
+    s.p.host.runtime.settled().await;
+    assert_eq!(s.feed_reads(), [ASK]);
+    assert_eq!(s.p.world.store.scans(), scans);
 }
 
 #[tokio::test]

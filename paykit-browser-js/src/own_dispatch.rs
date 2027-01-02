@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use paykit_sdk::AppEnv;
+use pubky_dispatch_client::app::DOC_CACHE_MS;
 use pubky_dispatch_client::transport::{
     BoxFuture, FirstSend, Request, Response, TimeoutClass, Transport, TransportError,
 };
@@ -22,6 +23,9 @@ pub struct OwnDispatch {
     account: OnceLock<String>,
     /// Why the last request to that account got no answer, `None` after an answer.
     unanswered: Mutex<Option<TransportError>>,
+    /// When the own `identity.json` was last looked for, by the worker's monotonic clock
+    /// ([`Self::identity_look_due`]).
+    looked_ms: Mutex<Option<u64>>,
 }
 
 impl OwnDispatch {
@@ -38,6 +42,7 @@ impl OwnDispatch {
             inner,
             account: OnceLock::new(),
             unanswered: Mutex::default(),
+            looked_ms: Mutex::default(),
         })
     }
 
@@ -50,6 +55,17 @@ impl OwnDispatch {
     /// Why the last request to the own account got no answer, `None` if it got one.
     pub(crate) fn unanswered(&self) -> Option<TransportError> {
         self.noted().clone()
+    }
+
+    /// Whether the Homeserver is to be asked at `now_ms` if the account goes on at another Dispatch.
+    /// If so, that counts as done, whatever comes of it: the next time is [`DOC_CACHE_MS`] later.
+    pub(crate) fn identity_look_due(&self, now_ms: u64) -> bool {
+        let mut looked_ms = self.looked_ms.lock().unwrap_or_else(|e| e.into_inner());
+        let due = looked_ms.is_none_or(|at| now_ms.saturating_sub(at) >= DOC_CACHE_MS);
+        if due {
+            *looked_ms = Some(now_ms);
+        }
+        due
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]

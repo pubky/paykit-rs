@@ -148,7 +148,9 @@ fn is_final(error: &WalletError) -> bool {
 ///
 /// It never keeps a read from what that does without this answer. An app whose reads wait for
 /// something else, as a paused one's do, asks nothing, and an account that is at a later generation
-/// needs no answer of the Dispatch it left (Dispatch spec 12.5, 12.6).
+/// needs no answer of the Dispatch it left (Dispatch spec 12.5, 12.6). So after a question without an
+/// answer it looks for the own `identity.json` at the Homeserver, at most every ten minutes, as the
+/// Dispatch client does in a read.
 pub(crate) async fn dispatch_answers(shared: &Shared<Paykit>) -> Result<(), WalletError> {
     let dispatch = &shared.own_dispatch;
     if dispatch.unanswered().is_none() {
@@ -157,15 +159,20 @@ pub(crate) async fn dispatch_answers(shared: &Shared<Paykit>) -> Result<(), Wall
     // Taken as a read, as the loop's waits are.
     let asked = shared.read_feed(|wallet, _| {
         Box::pin(async move {
-            // A failed call left state to load again, without which there is no wait. While that
-            // fails, the read says why.
-            let _ = wallet.app_mut().pending_duty_events().await;
+            let mut wait = wallet.app().feed_wait(0);
+            if wait.seconds() == 0 {
+                // A failed call left state to load again, without which there is no wait. While
+                // that fails, the read says why.
+                let _ = wallet.app_mut().pending_duty_events().await;
+                wait = wallet.app().feed_wait(0);
+            }
             let app = wallet.app();
-            let held = app.own_identity().clone();
-            Ok((app.feed_wait(0), held, app.homeserver_reader()))
+            let held = app.own_identity();
+            let held = (held.identity(), held.generation());
+            Ok((wait, held, app.homeserver_reader()))
         })
     });
-    let (wait, held, files) = asked.await?;
+    let (wait, (identity, generation), files) = asked.await?;
     if wait.seconds() == 0 {
         return Ok(());
     }
@@ -173,16 +180,19 @@ pub(crate) async fn dispatch_answers(shared: &Shared<Paykit>) -> Result<(), Wall
     let (Woken::ReadNow, Some(error)) = (woken, dispatch.unanswered()) else {
         return Ok(());
     };
-    let identity = held.identity();
+    let unanswered = Err(AppError::Transport(error).into());
+    if !dispatch.identity_look_due(shared.tasks.runtime.monotonic_ms()) {
+        return unanswered;
+    }
     let published = files.get(identity, IDENTITY_PATH.into(), None).await;
     let newest = published.ok().flatten().and_then(|file| {
         let signed = parse_json(&file).ok()?;
         IdentityDoc::verify(&signed, &identity).ok()
     });
-    if newest.is_some_and(|doc| doc.generation() > held.generation()) {
+    if newest.is_some_and(|doc| doc.generation() > generation) {
         return Ok(());
     }
-    Err(AppError::Transport(error).into())
+    unanswered
 }
 
 /// Wait on the feed until the wallet should read it, and sleep the pause owed before that.
