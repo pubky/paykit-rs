@@ -9,8 +9,9 @@
 //!   rounded. One above [`MAX_SAFE_INTEGER`] is refused in what a page passes, and comes as its
 //!   decimal text in what a page gets ([`WholeNumber`]).
 //!
-//! Each byte string has one text, and every other text is refused. An error names the field and
-//! never repeats its contents.
+//! Each byte string has one text, and every other text is refused. An object is refused for a name
+//! it can't have, so that no misspelled member is ignored, and its `null` is as good as a member
+//! left out. An error names the field and never repeats its contents.
 
 use paykit_sdk::{Asset, Decimal, PaymentAmount};
 use pubky_dispatch_client::app::EventId;
@@ -19,8 +20,11 @@ use serde::{Serialize, Serializer};
 
 use crate::error::WalletError;
 
+mod object;
+mod payment;
 mod scopes;
 
+pub use payment::{payment_options, payment_outcome, preview_options};
 pub use scopes::scopes;
 
 pub use enc::{b64 as bytes_text, pubky_id as pubky_id_text};

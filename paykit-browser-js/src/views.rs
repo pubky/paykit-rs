@@ -17,13 +17,18 @@ pub mod feed;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod js;
 pub mod notice;
+pub mod payment;
 pub mod peer;
+pub mod receipt;
 pub mod receive;
 pub mod refusal;
+pub mod request;
 
 use paykit_lib::periods::PeriodRef;
-use paykit_sdk::{PaymentAmount, PaymentEndpointIdentifier, RequestRef};
+use paykit_lib::Rate;
+use paykit_sdk::{ActivityList, PaymentAmount, PaymentEndpointIdentifier, RequestRef};
 use serde::Serialize;
+use serde_json::{Map, Value};
 
 use crate::input::{bytes_text, pubky_id_text, WholeNumber};
 
@@ -52,6 +57,44 @@ impl From<&PaymentAmount> for AmountView {
         Self {
             asset: amount.asset.as_str().to_owned(),
             value: amount.value.as_str().to_owned(),
+        }
+    }
+}
+
+/// How much of the rate's asset one unit of another costs.
+impl From<&Rate> for AmountView {
+    fn from(rate: &Rate) -> Self {
+        Self {
+            asset: rate.asset().as_str().to_owned(),
+            value: rate.value().as_str().to_owned(),
+        }
+    }
+}
+
+/// What one read of the user's activity records found (Paykit spec 6).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityListView<T> {
+    /// The entries.
+    pub entries: Vec<T>,
+    /// How many records the wallet can't open, whatever they hold.
+    pub left_out: WholeNumber,
+    /// How many payments have their records at the user's Homeserver and not here, whatever was
+    /// asked for. This package can't load them.
+    pub not_loaded: WholeNumber,
+    /// Whether the wallet has listed all the records. While `false`, entries may be missing or old:
+    /// nothing here says then that something isn't paid or doesn't exist. Reading the feed ends it.
+    pub complete: bool,
+}
+
+impl<T> ActivityListView<T> {
+    /// The view of `list`, with the entries that `view` shows.
+    fn new<E>(list: ActivityList<E>, view: impl FnMut(E) -> Option<T>) -> Self {
+        Self {
+            left_out: list.left_out.into(),
+            not_loaded: list.not_loaded.into(),
+            complete: list.complete,
+            entries: list.entries.into_iter().filter_map(view).collect(),
         }
     }
 }
@@ -97,6 +140,11 @@ impl From<PeriodRef> for BillingPeriodView {
 /// The texts of Payment Endpoint Identifiers.
 fn identifiers(endpoints: &[PaymentEndpointIdentifier]) -> Vec<String> {
     endpoints.iter().map(|id| id.as_str().to_owned()).collect()
+}
+
+/// The JSON text of an object that others wrote. Parsed for the page, its numbers could be rounded.
+fn json_text(object: Map<String, Value>) -> String {
+    Value::Object(object).to_string()
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

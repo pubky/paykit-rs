@@ -42,6 +42,8 @@ use crate::refusals::Refusals;
 use crate::test_world::{send_request, World, BOLT11, PAYLOAD};
 use crate::testing::NoWait;
 
+mod payments;
+
 /// A flag of a `T`, and the member that shows it.
 type Flag<T> = (fn(&mut T) -> &mut bool, &'static str);
 
@@ -68,6 +70,7 @@ async fn pay_refused(wallet: &mut Paykit, request: RequestRef) -> Refusal {
 
 /// The view of `refusal`, which must be one a user may confirm, without its reference.
 fn confirmable(refusal: &Refusal) -> Value {
+    assert!(PayOptions::default().confirm_refusal(refusal));
     let mut refusals = Refusals::default();
     let view = RefusalView::new(&refusal.clone().into(), &mut refusals);
     let reference = view.reference.clone().unwrap();
@@ -324,7 +327,6 @@ fn test_views_refusal_that_cannot_be_confirmed_has_no_reference() {
         in_doubt,
         Refusal::AlreadyPaid,
         Refusal::PeriodNotStarted,
-        Refusal::Divergent { records: vec![] },
         Refusal::Usage("outside text".into()),
         Refusal::DispatchUnavailable("outside text".into()),
     ] {
@@ -336,6 +338,23 @@ fn test_views_refusal_that_cannot_be_confirmed_has_no_reference() {
         });
         assert_eq!(view, expected);
         assert!(!view.to_string().contains("outside text"), "{view}");
+    }
+    for (refusal, code, evidence) in [
+        (
+            Refusal::Divergent { records: vec![] },
+            "divergent",
+            json!({"kind": "Divergent", "records": []}),
+        ),
+        (
+            Refusal::ScopeMissing("paykit_pay".into()),
+            "scope_missing",
+            json!({"kind": "ScopeMissing", "scope": "paykit_pay"}),
+        ),
+    ] {
+        let view = json_of(RefusalView::new(&refusal.into(), &mut Refusals::default()));
+        assert_eq!(view["ref"], Value::Null);
+        assert_eq!(view["code"], code);
+        assert_eq!(view["evidence"], evidence);
     }
 }
 
@@ -730,6 +749,11 @@ async fn test_views_receive_report_shows_a_divergent_record() {
         "mayHoldCredit": false, "writesWaiting": false,
     });
     assert_eq!(report(summary.clone())["divergent"], json!([shown]));
+    let records = summary.divergent.clone();
+    let refusal = Refusal::Divergent { records }.into();
+    let refusal = json_of(RefusalView::new(&refusal, &mut Refusals::default()));
+    let evidence = json!({"kind": "Divergent", "records": [shown]});
+    assert_eq!(refusal["evidence"], evidence);
 
     let record = &mut summary.divergent[0];
     (record.paused, record.divergent) = (false, false);

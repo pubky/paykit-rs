@@ -64,6 +64,8 @@ pub(crate) struct World {
     pub(crate) store: Arc<FaultStore>,
     /// The payee's app, whose calls send their messages before they return.
     pub(crate) shop: Paykit,
+    /// The payment method of the payee's app.
+    pub(crate) shop_rail: Arc<FakeRail>,
     pub(crate) request: RequestRef,
 }
 
@@ -82,7 +84,7 @@ impl World {
         let mut wallet = join(&payer, env, pay, rail, Arc::clone(&timer)).await;
 
         let payee = signer("payee", &clock, &homeserver, &router);
-        let mut shop = shop(&payee, &router, timer).await;
+        let (mut shop, shop_rail) = shop(&payee, &router, timer).await;
         let request = ask_to_pay(&mut shop, &mut wallet).await;
         let world = Self {
             payer,
@@ -90,6 +92,7 @@ impl World {
             router,
             store,
             shop,
+            shop_rail,
             request,
         };
         (world, wallet)
@@ -100,7 +103,7 @@ impl World {
     pub(crate) async fn another_shop(&self, name: &str, timer: Arc<dyn Timer>) -> Paykit {
         let (clock, homeserver) = (self.payer.clock(), self.payer.homeserver());
         let payee = signer(name, clock, homeserver, &self.router);
-        shop(&payee, &self.router, timer).await
+        shop(&payee, &self.router, timer).await.0
     }
 
     /// The payer's Dispatch.
@@ -218,12 +221,18 @@ pub(crate) fn approve(
     claim.plaintext()
 }
 
-/// The app of `payee`.
-async fn shop(payee: &TestSigner, router: &Arc<Router>, timer: Arc<dyn Timer>) -> Paykit {
+/// The app of `payee`, and its payment method.
+async fn shop(
+    payee: &TestSigner,
+    router: &Arc<Router>,
+    timer: Arc<dyn Timer>,
+) -> (Paykit, Arc<FakeRail>) {
     let env = payee.env_with(Arc::new(MemoryStore::new()), Arc::clone(router) as Arc<_>);
     let clock = Arc::clone(payee.clock()) as Arc<dyn Clock>;
     let rail = Arc::new(FakeRail::with_clock(clock));
-    join(payee, env, AppScopes::new().request(), rail, timer).await
+    let scopes = AppScopes::new().request();
+    let shop = join(payee, env, scopes, Arc::clone(&rail) as Arc<_>, timer).await;
+    (shop, rail)
 }
 
 /// Have `shop` ask `wallet` for 0.001 btc, and `wallet` receive that.
