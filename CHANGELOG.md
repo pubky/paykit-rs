@@ -28,6 +28,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   recurring, before the host cancels it: that cancellation ends the whole subscription.
 - In Rust, `payload_hash` gives the hash that names a Payment Endpoint Payload, as
   `ShownDestination::payload_hash` and `PayOptions::expected_payload_hash` have it.
+- In Rust, the module `paykit_lib::opaque` reads the JSON text of a message's metadata and of an
+  extension message's body. It refuses a repeated member, and a number that would be signed with other
+  digits, as the Kotlin and Swift bindings do.
 - Acknowledging a failed payment outcome whose `reason` is empty is refused as a usage error where the
   wallet would have to keep it. Before, it was stored, and then no payment outcome could be listed any
   more. In Rust, a staged payment that is refused or failed with an empty text now returns the reason

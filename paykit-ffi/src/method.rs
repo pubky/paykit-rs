@@ -283,7 +283,7 @@ impl MethodOutcome {
                 paid_at_ms,
             } => {
                 // Decoded only: the payment is made, so a proof that reads is carried.
-                let proof = crate::opaque::object(&proof_json, crate::opaque::Place::Proof)
+                let proof = crate::opaque::read_proof(&proof_json)
                     .ok_or_else(|| RailError::Unavailable("invalid payment proof".into()))?;
                 let mut paid = RailPaid::new(proof);
                 if let Some(at) = paid_at_ms {

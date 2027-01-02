@@ -129,11 +129,6 @@ fn extension_body(
     kind: &ExtensionKind,
     body_json: &str,
 ) -> Result<Map<String, Value>, WalletError> {
-    // The message context lets the Dispatch apply Paykit's opaque metadata rule (Paykit wire 4.3).
-    let kind = kind.as_string();
-    crate::opaque::object(
-        body_json.as_bytes(),
-        crate::opaque::Place::ExtensionBody { kind: &kind },
-    )
-    .ok_or_else(|| WalletError::invalid("body_json"))
+    paykit_lib::opaque::extension_body(kind, body_json.as_bytes())
+        .map_err(|_| WalletError::invalid("body_json"))
 }

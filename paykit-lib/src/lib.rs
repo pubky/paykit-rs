@@ -37,6 +37,7 @@ pub mod identifiers;
 mod json;
 pub mod kinds;
 mod list_version;
+pub mod opaque;
 pub mod periods;
 pub mod records;
 pub mod recovery;

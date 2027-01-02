@@ -25,7 +25,6 @@ use serde::{Serialize, Serializer};
 
 use crate::error::WalletError;
 
-mod metadata;
 mod object;
 mod payee;
 mod payment;

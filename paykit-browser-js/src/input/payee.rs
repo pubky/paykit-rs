@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use paykit_lib::bodies::{Conversion, ListEndpoint};
-use paykit_lib::Rate;
+use paykit_lib::{opaque, Rate};
 use paykit_sdk::{
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, ReceiptDetails,
     RequestDestination, RequestDraft, UserConfirmed,
@@ -13,7 +13,6 @@ use pubky_dispatch_core::time::MAX_TIME_MS;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
-use super::metadata::metadata;
 use super::object::{amount, invalid, members, object, required};
 use super::{fixed_bytes, whole_number};
 use crate::error::WalletError;
@@ -204,6 +203,11 @@ fn time(given: Option<Value>, field: &'static str) -> Result<Option<u64>, Wallet
         return Err(invalid(field));
     }
     Ok(Some(time))
+}
+
+/// The metadata of a message, from the JSON text of an object.
+fn metadata(json: &str) -> Result<Map<String, Value>, WalletError> {
+    opaque::metadata(json.as_bytes()).map_err(|_| invalid("metadataJson"))
 }
 
 fn payment_reference(text: &str) -> Result<PaymentReference, WalletError> {
