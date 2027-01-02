@@ -123,8 +123,8 @@ impl OwnDispatch {
 
     /// Whether a read of the feed goes on at `now_ms` though the Dispatch doesn't answer, because the
     /// last look found what the wallet still lacks: [`READS_AT_ONCE`], and then one every
-    /// [`READ_INTERVAL_MS`], since each can hold the wallet until its time limit. If so, it counts as
-    /// one of them.
+    /// [`READ_INTERVAL_MS`], since each can hold the wallet until the time limits of its requests. If
+    /// so, it counts as one of them.
     pub(crate) fn reads_on(&self, held: &Held, now_ms: u64) -> bool {
         let mut look = self.look();
         if !look.found_news(held) {

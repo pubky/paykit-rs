@@ -266,7 +266,9 @@ Dispatch answers again. If it doesn't, `onRead` gets the error of a read without
 Dispatch, or the signer removed the app, the wallet finds that out at the user's Homeserver, where it
 looks at most every ten minutes. It then follows the account, or ends with `app_removed`.
 
-Three things still hold the wallet until their time limit, up to 40 seconds:
+Three things still hold the wallet, up to 40 seconds for each request that they make in turn. A read
+can ask for the deny list first, and then for the feed, which makes 80 seconds. A call can make more
+than two requests. The three are:
 
 - a read that is under way, or that begins without that question, for a waiting message whose sender
   was looked up;

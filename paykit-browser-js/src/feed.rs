@@ -5,9 +5,10 @@
 //! read, it reads once, in the wallet's queue, and hands the host what the read gave. The Dispatch
 //! client's [`WaitPace`] says how long it pauses, so no answer of the Dispatch makes it spin.
 //!
-//! A read holds the wallet until the Dispatch answers, or until its request's time limit. So after a
-//! request without an answer ([`OwnDispatch`](crate::own_dispatch::OwnDispatch)) the loop first
-//! asks, without the wallet, whether the Dispatch answers again. So does [`Driver::receive`].
+//! A read holds the wallet until the Dispatch answers, or until the time limit of each request it
+//! makes in turn: it can ask for the deny list before the feed. So after a request without an answer
+//! ([`OwnDispatch`](crate::own_dispatch::OwnDispatch)) the loop first asks, without the wallet,
+//! whether the Dispatch answers again. So does [`Driver::receive`].
 
 use std::future::Future;
 use std::sync::Arc;
@@ -157,9 +158,9 @@ fn is_final(error: &WalletError) -> bool {
 ///
 /// Once it found one of the two, it looks no more, and lets reads go on until the wallet holds that
 /// document: two at once, which mostly is what the client needs to take it, and then one every three
-/// minutes. Each that doesn't take it holds the wallet until its time limit. That happens while the
-/// client can't read the document, and for up to ten minutes after the client looked for it itself, as
-/// it does for a payment.
+/// minutes. Each that doesn't take it holds the wallet until the time limits of its requests. That
+/// happens while the client can't read the document, and for up to ten minutes after the client looked
+/// for it itself, as it does for a payment.
 pub(crate) async fn dispatch_answers(shared: &Shared<Paykit>) -> Result<(), WalletError> {
     let dispatch = &shared.own_dispatch;
     if dispatch.unanswered().is_none() {

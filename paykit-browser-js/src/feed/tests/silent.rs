@@ -430,7 +430,7 @@ async fn test_feed_account_that_leaves_after_a_look_is_followed_from_the_next_on
     s.pass_until(latest_ms, |_| has_followed(&follower)).await;
 }
 
-/// Each read that goes on without the answer can hold the wallet until its time limit.
+/// Each read that goes on without the answer can hold the wallet until the time limits of its requests.
 #[tokio::test]
 async fn test_feed_account_whose_document_the_client_cannot_read_gets_few_reads() {
     let (mut s, follower) = Silent::during_a_wait().await;
