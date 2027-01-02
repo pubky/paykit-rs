@@ -86,13 +86,13 @@ impl Driver<Paykit> {
     ///
     /// # Errors
     ///
-    /// As [`Self::with_payee`].
+    /// As [`Self::call`].
     pub fn confirm_payment(
         &self,
         record: [u8; 32],
         details: ReceiptDetails,
     ) -> impl Future<Output = Result<Option<String>, WalletError>> + Send {
-        self.with_payee(move |wallet| {
+        self.call(move |wallet| {
             Box::pin(async move { Ok(wallet.confirm_payment_with(&record, details).await?) })
         })
     }
