@@ -24,7 +24,10 @@ export type OneTimeRequestStatus =
 /** Who rejected or cancelled a request. */
 export type StoppedBy = "Payer" | "Payee";
 
-/** A one-time Payment Request the user received. Its texts are the payee's: show them as such. */
+/**
+ * A one-time Payment Request the user received. Its texts are the payee's: show them as such, and keep
+ * the request out of logs.
+ */
 export interface OneTimeRequest {
   /** The request. */
   readonly id: RequestId;

@@ -90,7 +90,7 @@ export type KnownPaymentOutcome = Exclude<PaymentOutcome, { readonly kind: "Othe
 /** The rates of a one-time request. */
 export type FixedConversion = Extract<RequestConversion, { readonly kind: "Fixed" }>;
 
-/** A one-time request to send. */
+/** A one-time request to send. Keep it out of logs. */
 export interface RequestDraft {
   /** What the payer is asked for. */
   readonly amount: Amount;
@@ -130,7 +130,7 @@ export interface PrivateListEndpoint {
   readonly identifier: string;
   /**
    * The Payment Endpoint Payload. For Bitcoin, the bare address, BOLT11 invoice or LNURL, never a
-   * payment URI. Nothing checks it here.
+   * payment URI. Nothing checks it here. Keep it out of logs.
    */
   readonly payload: string;
   /**

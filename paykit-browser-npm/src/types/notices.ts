@@ -29,7 +29,8 @@ export type WalletRequestCount = "Sender" | "AllSenders" | "Other";
 
 /**
  * What the wallet tells the user until each is acknowledged by itself. Which members are set depends
- * on its `kind`: the host guide lists them under "Notices and errors".
+ * on its `kind`: the host guide lists them under "Notices and errors". It can name people and payments:
+ * keep it out of logs.
  */
 export interface WalletNotice {
   /** The ID to acknowledge it by. */

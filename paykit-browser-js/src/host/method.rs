@@ -36,7 +36,9 @@ use crate::views::{json_text, AmountView};
 ///   `payload`, `source` and `paidFor`: `{ payable, undecided }`, two lists of IDs;
 /// - `transfer(identifier, payload, amount)`: the amount it would send, or null;
 /// - `settlementId(identifier, proofJson)`: a base64url text, or null for a proof that names
-///   none;
+///   none. Every app of the payee gives the same for one settlement, and for Bitcoin and USDT
+///   exactly what their documents define, or one payment could be credited twice (host guide,
+///   "Crediting a payment exactly once");
 /// - `pay(payment)`: an outcome, `{ status: "Paid", proofJson, paidAtMs }`,
 ///   `{ status: "Failed" }` or `{ status: "Pending" }`. `proofJson` is the text of a JSON object.
 ///   It is decoded before it is signed, so a number can lose its spelling, and a large one its

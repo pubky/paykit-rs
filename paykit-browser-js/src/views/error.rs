@@ -8,7 +8,11 @@ use crate::error::{SettlementWarningOutcome, StorageError, WalletError};
 use crate::input::{bytes_text, WholeNumber};
 use crate::refusals::Refusals;
 
-/// Why a call failed. A page branches on `kind` and `code`, and shows or logs the rest.
+/// Why a call failed. A page branches on `kind` and `code`.
+///
+/// A page never logs the whole object: its `refusal` can name who is paid, for what and how much. It
+/// logs only `kind`, `code`, `context`, `field`, `serviceCode`, `retryAfterMs`, `quotaLimit`,
+/// `settlementBucket`, `settlementWarning` and the `code` of `refusal`.
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ErrorView {
@@ -32,7 +36,7 @@ pub struct ErrorView {
     pub settlement_warning: Option<&'static str>,
     /// The ID of a batch kept for this call, which the wallet sends again by itself.
     pub kept_batch: Option<String>,
-    /// The payment refusal behind the failure.
+    /// The payment refusal behind the failure. All of it but its `code` stays out of logs.
     pub refusal: Option<RefusalView>,
 }
 

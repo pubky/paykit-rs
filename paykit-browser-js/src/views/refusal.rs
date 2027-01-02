@@ -16,6 +16,9 @@ use crate::refusals::Refusals;
 /// - `identity_unconfirmed` by `unconfirmedIdentity` of a preview and of a payment;
 /// - `maybe_credited` by `maybeCreditedConfirmed` of a credit, and `settlement_bucket_full` by its
 ///   `unmarkedCreditConfirmed` ([`receipt_options`](crate::input::receipt_options)).
+///
+/// A page logs only its `code`. The `evidence` names people, requests and amounts, and the `ref`
+/// confirms it.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefusalView {

@@ -114,6 +114,11 @@ export interface PaykitCalls {
  * A refusal the user may confirm has a `ref`, whichever call gave it. It counts for the wallet that gave
  * it, until that closes. The wallet keeps the latest 256, and apart from them every `ref` of the latest
  * `requests`. Show the user the refusal, and never confirm one for them.
+ *
+ * # Logs
+ *
+ * What the calls answer names people, amounts and messages: never log a whole answer, event or notice.
+ * The docs of `WalletError` say what of an error may be logged.
  */
 export interface WalletCalls {
   /**

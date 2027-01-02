@@ -10,7 +10,10 @@ export interface ShownDestination {
   readonly appId: string;
   /** The Payment Endpoint Identifier. */
   readonly identifier: string;
-  /** The Payment Endpoint Payload, such as an address. Only the payment method can read it. */
+  /**
+   * The Payment Endpoint Payload, such as an address. Only the payment method can read it. Keep it out
+   * of logs.
+   */
   readonly payload: string;
   /** The hash of the payload, which the payment is held to. */
   readonly payloadHash: string;
@@ -99,6 +102,9 @@ export interface PaymentResult {
  * What the promise of a payment rejects with. The call then gave the payment method nothing, or
  * nothing new: a payment that may have been made is always an outcome. But an earlier attempt may have
  * paid, which a `code` such as `may_be_paid` or `already_paid` says.
+ *
+ * Log of it only what the docs of `WalletError` allow, and never `publicFailures`: they name the payee's
+ * apps.
  */
 export interface PaymentError extends WalletError {
   /** The payee's apps whose public endpoints couldn't be used. */
@@ -135,7 +141,7 @@ export type PaymentStage =
   | "Abandoned"
   | "Other";
 
-/** A payment in the wallet's journal. */
+/** A payment in the wallet's journal. Keep it out of logs. */
 export interface PaymentEntry {
   /** The attempt, which is also the payment method's idempotency key. */
   readonly attemptId: string;
@@ -180,7 +186,7 @@ export interface PaymentEntry {
   readonly receipt: Receipt | null;
 }
 
-/** A payee's receipt for a payment of the user. */
+/** A payee's receipt for a payment of the user. Keep it out of logs. */
 export interface Receipt {
   /** The key of the record that holds it. */
   readonly record: string;

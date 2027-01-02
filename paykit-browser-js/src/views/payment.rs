@@ -194,6 +194,9 @@ pub struct PaymentResultView {
 /// The call then gave the payment method nothing, or nothing new: a payment that may have been made
 /// is always an outcome. But an earlier attempt may have paid, which a `code` such as `may_be_paid`
 /// or `already_paid` says.
+///
+/// A page logs of it only what [`ErrorView`] allows, and never `publicFailures`: they name the
+/// payee's apps.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaymentErrorView {

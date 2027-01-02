@@ -115,7 +115,7 @@ export type RequestDestination =
 export interface RequestEndpoint {
   /** The Payment Endpoint Identifier. */
   readonly identifier: string;
-  /** The Payment Endpoint Payload. */
+  /** The Payment Endpoint Payload. Keep it out of logs. */
   readonly payload: string;
 }
 

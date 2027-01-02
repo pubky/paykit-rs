@@ -26,11 +26,22 @@ The types are written by hand, and the Rust tests of `paykit-browser-js` hold th
   page passes to a call to `test/inputs.gen.ts`. The compiler checks that the types allow each sample,
   and nothing that no sample has. It doesn't find a name that a page passes, such as a `kind`, whose type
   became any text.
-- They write the calls that the crate exports, with their arguments, to `src/calls.gen.ts`. The compiler
-  checks the interfaces in `src/calls.ts` against those, but not the order of the arguments: compare that
-  yourself.
+- They write the names of the calls that the crate exports, and of their arguments, to
+  `src/calls.gen.ts`. The compiler checks only that the interfaces in `src/calls.ts` have the same calls,
+  each with as many arguments.
 - Of what the host gives a wallet, and of a sign-in's `AuthRequest`, they compare only the names: those
   in `src/types` with those the crate reads.
+
+Nothing else is compared, so compare these by hand:
+
+- of each call in `src/calls.ts`, the order and the types of its arguments, and its answer: which type,
+  whether it is a list, and whether it can be `null`. They are in
+  [`paykit-browser-js/src/exports`](../paykit-browser-js/src/exports). `test/calls.test.ts` names the
+  answers that can be `null`, also by hand;
+- the types of the members that the host gives and of those of an `AuthRequest`, and the arguments and
+  answers of the host's functions. They are in
+  [`paykit-browser-js/src/host`](../paykit-browser-js/src/host) and
+  [`src/input`](../paykit-browser-js/src/input).
 
 Never edit the three files by hand. After a change of what crosses, the Rust tests fail until the files
 are written again. From the root of the repository:

@@ -50,8 +50,12 @@ export type QuotaLimit =
 export type SettlementWarningOutcome = "Failed" | "OutcomeUnknown";
 
 /**
- * Why a call failed. Branch on `kind` and `code`, and show or log the rest. The promise of a call
- * rejects with this plain object, which isn't an `Error`.
+ * Why a call failed. Branch on `kind` and `code`. The promise of a call rejects with this plain object,
+ * which isn't an `Error`.
+ *
+ * **Never log the whole object**: its `refusal` can name who is paid, for what and how much. Log only
+ * `kind`, `code`, `context`, `field`, `serviceCode`, `retryAfterMs`, `quotaLimit`, `settlementBucket`,
+ * `settlementWarning` and the `code` of `refusal`.
  */
 export interface WalletError {
   /** The case. */
@@ -77,7 +81,7 @@ export interface WalletError {
   readonly settlementWarning: SettlementWarningOutcome | null;
   /** The ID of a batch kept for this call, which the wallet sends again by itself. */
   readonly keptBatch: string | null;
-  /** The payment refusal behind the failure. */
+  /** The payment refusal behind the failure. Keep all of it but its `code` out of logs. */
   readonly refusal: PaymentRefusal | null;
 }
 
@@ -91,6 +95,8 @@ export interface WalletError {
  *   `unmarkedCreditConfirmed`.
  *
  * Never confirm a refusal that the user didn't see.
+ *
+ * Log only its `code`. The `evidence` names people, requests and amounts, and the `ref` confirms it.
  */
 export interface PaymentRefusal {
   /**

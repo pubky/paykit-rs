@@ -56,7 +56,12 @@ export interface WalletHomeserver {
   ): Uint8Array | null | Promise<Uint8Array | null>;
 }
 
-/** What a payment method declares. Times are in milliseconds. */
+/**
+ * What a payment method declares. Times are in milliseconds.
+ *
+ * The wallet decides by it whether a payment can be made again, so never declare more than the method
+ * does.
+ */
 export interface MethodDeclaration {
   /** Whether a repeat under the same attempt ID returns the payment made, and never makes another. */
   readonly idempotent: boolean;
@@ -74,7 +79,10 @@ export interface MethodDeclaration {
    * sees every payment made after its backup.
    */
   readonly historySurvivesRestore: boolean;
-  /** The longest a payment takes to complete or fail: a day for an ordinary Lightning payment. */
+  /**
+   * The longest a payment takes to complete or fail: a day for an ordinary Lightning payment. Never less
+   * than that: it keeps the user's other apps from paying the same while the payment may still run.
+   */
   readonly longestCompletionMs: number;
   /**
    * How far the time that `verify` answers may lie before the request was made, for a payment made
@@ -90,12 +98,15 @@ export interface EndpointSupport {
   readonly identifier: string;
   /**
    * How many fraction digits an amount may have there, at most 18: 8 for satoshis, 11 for
-   * millisatoshis. Left out or `null`, no request is paid there, and no payment of one is credited.
+   * millisatoshis. Left out or `null`, no request is paid there, and no payment of one is credited. The
+   * payer's and the payee's methods must name the same for an identifier: otherwise a payment that was
+   * made may not be credited.
    */
   readonly fractionDigits?: number | null;
   /**
    * Whether the method can tell who paid there, which `paidBy` then answers. Where it can't, the
-   * wallet credits no payment without a request.
+   * wallet credits no payment without a request. Say `true` only if the payment itself shows it, such as
+   * by a signature that ties it to the payer's identity: never for Bitcoin.
    */
   readonly statesPayer: boolean;
 }
@@ -105,7 +116,7 @@ export interface EndpointSupport {
  */
 export type PaidFor = "Request" | "BillingPeriod" | "Unrequested";
 
-/** A payment to make. */
+/** A payment to make. Keep it out of logs. */
 export interface MethodPayment {
   /** The payer's Pubky ID, which is the user's own. */
   readonly payer: string;
@@ -136,6 +147,8 @@ export type MethodOutcome =
        * The method's proof, as the text of a JSON object. It is decoded before it is signed, so a number
        * can lose its spelling, and a large one its value. Write any number that must survive exactly as
        * a string, such as `{"fee":"1.50"}`.
+       *
+       * Keep it well under 16 KiB and 100 levels of nesting. The payee may never get a larger one.
        */
       readonly proofJson: string;
       /** When it was paid, in Unix milliseconds. Left out or `null` if the method can't say. */
@@ -146,9 +159,12 @@ export type MethodOutcome =
   /** Nothing yet: it is under way, or the method can't tell. */
   | { readonly status: "Pending" };
 
-/** A proof of a payment, for the payee's method to check. */
+/** A proof of a payment, for the payee's method to check. Keep it out of logs. */
 export interface MethodProof {
-  /** The Pubky ID of who sent the proof. */
+  /**
+   * The Pubky ID of who sent the proof. Check the proof against this and `payee`, never against an
+   * identity that the proof itself states.
+   */
   readonly payer: string;
   /** The payee's Pubky ID, which is the user's own. */
   readonly payee: string;
@@ -159,7 +175,10 @@ export interface MethodProof {
    * went to one of the user's own endpoints for `identifier`, earlier ones included.
    */
   readonly payload: string | null;
-  /** The amount expected. For a payment without a request, what the payer says they paid. */
+  /**
+   * The amount expected. The method may accept a payment of more, except for a payment without a request:
+   * there it is what the payer says they paid, so check that the payment is of exactly that.
+   */
   readonly amount: Amount;
   /** What the payment is for. */
   readonly paidFor: PaidFor;
@@ -192,7 +211,10 @@ export interface PaymentMethod {
   readonly endpoints: readonly EndpointSupport[];
   /**
    * Make `payment`, under its `attemptId` as the idempotency key. It may go on after the wallet stopped
-   * waiting, and its answer is recorded when it comes.
+   * waiting, and its answer is recorded when it comes. The wallet may call it again with the same ID, also
+   * after the page was loaded again: never make a second payment then.
+   *
+   * Limit the fee yourself, most of all where `userStarted` is `false`. The wallet checks none.
    *
    * Throw `NotSubmitted` only if nothing was and nothing will be submitted. Every other error, and an
    * answer of another form, leaves the payment open, as it may be made.
@@ -260,6 +282,10 @@ export interface PaymentRules {
    * `null` if there is none. It isn't what an endpoint gets, so don't leave one out because its asset is
    * another one: `transfer` is asked about the amount of each.
    *
+   * Leave out one that can't be paid any more, such as an invoice that expired or that another payment
+   * already paid, and one whose payment the payee can't credit. For Bitcoin that is a `Public` one for a
+   * `Request` or a `BillingPeriod`.
+   *
    * It has no effect, as it may be called again for the same payment. An error pays none of them.
    */
   selectEndpoints(
@@ -273,8 +299,22 @@ export interface PaymentRules {
   transfer(identifier: string, payload: string, amount: Amount): Amount | null;
   /**
    * The settlement that a proof names, as the base64url of 1 to 1,024 bytes, or `null` for a proof that
-   * names none. Every proof of one settlement gives the same: it keeps one payment from being credited
-   * twice. `proofJson` is the payer's text. Throw if you can't say now.
+   * names none. If your ID is longer, give its hash. `proofJson` is the payer's text. Throw if you can't
+   * say now.
+   *
+   * It keeps one payment from being credited twice. So **every app of the payee, in every version, must
+   * give the same ID for every proof of one settlement**, from these two arguments alone. For Bitcoin and
+   * USDT, give exactly the bytes that their documents define:
+   *
+   * - on-chain Bitcoin: the byte `01` and then the output script, never the transaction ID
+   *   ([document](https://github.com/pubky/paykit-rs/blob/master/specs/bitcoin-payment-proofs.md#the-settlement-id));
+   * - Lightning: the 32 bytes of the payment hash
+   *   ([document](https://github.com/pubky/paykit-rs/blob/master/specs/bitcoin-payment-proofs.md#the-proof-and-the-settlement-id));
+   * - USDT: the ASCII text `42161:<transaction_hash>:<receipt_log_index>`, both as in the proof
+   *   ([document](https://github.com/pubky/paykit-rs/blob/master/specs/usdt-payment-proofs.md#the-settlement-id)).
+   *
+   * The host guide has the whole rule, under
+   * [Crediting a payment exactly once](https://github.com/pubky/paykit-rs/blob/master/docs/paykit-host-guide.md#crediting-a-payment-exactly-once).
    */
   settlementId(identifier: string, proofJson: string): string | null;
 }
