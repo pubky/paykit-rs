@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tokio::task::JoinHandle;
 
+mod silent;
+
 const WAIT_MS: u64 = MAX_WAIT_SECONDS as u64 * 1_000;
 
 /// A wallet whose feed is read to its end.
@@ -49,12 +51,14 @@ impl Payer {
             world.hold_feed_waits();
         }
         wallet.send_apart(true);
+        let (id, app) = (wallet.identity(), wallet.app_id());
+        let driver = Driver::start(wallet, rail, Arc::clone(&world.own_dispatch));
         Self {
             host,
             world,
-            id: wallet.identity(),
-            app: wallet.app_id(),
-            driver: Driver::start(wallet, rail),
+            id,
+            app,
+            driver,
         }
     }
 

@@ -42,6 +42,7 @@ use crate::driver::Driver;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::error::WalletError;
 use crate::input;
+use crate::own_dispatch::OwnDispatch;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::testing::{NoWait, TestRuntime};
 
@@ -73,6 +74,8 @@ pub(crate) struct World {
     pub(crate) payer: TestSigner,
     pub(crate) payee: TestSigner,
     pub(crate) router: Arc<Router>,
+    /// The transport of the wallet that [`Self::new`] gives, for its driver.
+    pub(crate) own_dispatch: Arc<OwnDispatch>,
     /// The wallet's store.
     pub(crate) store: Arc<FaultStore>,
     /// The payee's app, whose calls send their messages before they return.
@@ -92,7 +95,9 @@ impl World {
         let router = Arc::new(Router::new());
         let payer = signer("payer", &clock, &homeserver, &router);
         let store = Arc::new(FaultStore::new(Arc::new(MemoryStore::new()), Fault::None));
-        let env = payer.env_with(Arc::clone(&store) as Arc<_>, Arc::clone(&router) as Arc<_>);
+        let transport = Arc::clone(&router) as Arc<_>;
+        let mut env = payer.env_with(Arc::clone(&store) as Arc<_>, transport);
+        let own_dispatch = OwnDispatch::before(&mut env);
         let pay = AppScopes::new().pay().manage_contacts();
         let config = PaykitConfig::default();
         let mut wallet = join(&payer, env, config, pay, rail, Arc::clone(&timer)).await;
@@ -104,6 +109,7 @@ impl World {
             payer,
             payee,
             router,
+            own_dispatch,
             store,
             shop,
             shop_rail,

@@ -17,6 +17,7 @@ use crate::exports::tests::{in_time, refused, resolved, run};
 use crate::host::tests::{self, js, rail};
 use crate::host::WorkerRuntime;
 use crate::input::{bytes_text, pubky_id_text};
+use crate::own_dispatch::OwnDispatch;
 use crate::runtime::in_callback;
 use crate::test_world::{
     give_up_a_message, join, may_be_paid, newcomer, received, send_request, World, BOLT11, PAYLOAD,
@@ -464,7 +465,8 @@ async fn test_exports_block_holds_until_it_is_taken_back() {
 #[wasm_bindgen_test]
 async fn test_exports_contact_changes_need_the_scope_to_manage_contacts() {
     let user = newcomer();
-    let env = user.env(Arc::new(MemoryStore::new()));
+    let mut env = user.env(Arc::new(MemoryStore::new()));
+    let own_dispatch = OwnDispatch::before(&mut env);
     let rail = Arc::new(rail("{}"));
     let pay_only = AppScopes::new().pay();
     let timer = Arc::new(WorkerRuntime);
@@ -476,7 +478,7 @@ async fn test_exports_contact_changes_need_the_scope_to_manage_contacts() {
         Arc::clone(&rail) as Arc<_>,
         timer,
     );
-    let driver = Driver::start(in_time(joined).await, rail);
+    let driver = Driver::start(in_time(joined).await, rail, own_dispatch);
     let wallet = JsWallet::new(driver).into();
     let one = someone("one");
     for change in [
@@ -553,10 +555,13 @@ async fn test_exports_event_comes_again_until_it_is_acknowledged() {
     assert_eq!(told, json!([waiting, waiting, waiting]));
 
     // Not closing the wallet but an acknowledgement ends them, with all before.
+    let mut env = world.env();
+    let own_dispatch = OwnDispatch::before(&mut env);
     let host = WalletHost {
         store: Arc::clone(&world.store) as Arc<_>,
-        env: world.env(),
+        env,
         rail: Arc::new(rail("{}")),
+        own_dispatch,
     };
     let app = JsValue::from_str(&bytes_text(&app));
     let opened = open(Ok(Box::pin(async { Ok(host) })), &app);

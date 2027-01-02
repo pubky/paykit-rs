@@ -15,7 +15,7 @@ use pubky_dispatch_client::testing::{Router, TestSigner, START_MS};
 use super::removed_app::code;
 use super::*;
 use crate::test_world::{amount, draft, invite, received, remove_app, World, BOLT11, REQUEST};
-use crate::testing::SlowDispatch;
+use crate::testing::{no_dispatch, SlowDispatch};
 
 const LIST: &str = "paykit.private_payment_list";
 const CANCELLATION: &str = "paykit.payment_request_cancellation";
@@ -50,7 +50,7 @@ impl Payee {
             runtime,
             payer,
             app: shop.app_id(),
-            driver: Driver::start(shop, rail),
+            driver: Driver::start(shop, rail, no_dispatch()),
         }
     }
 

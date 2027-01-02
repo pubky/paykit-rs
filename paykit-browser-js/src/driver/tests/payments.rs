@@ -30,11 +30,13 @@ impl Payer {
         let timer = Arc::new(host.runtime.clone());
         let (world, mut wallet) = Requested::new(Arc::clone(&rail) as Arc<_>, timer).await;
         wallet.send_apart(apart);
+        let app = wallet.app_id();
+        let driver = Driver::start(wallet, rail, Arc::clone(&world.own_dispatch));
         Self {
             host,
             world,
-            app: wallet.app_id(),
-            driver: Driver::start(wallet, rail),
+            app,
+            driver,
         }
     }
 

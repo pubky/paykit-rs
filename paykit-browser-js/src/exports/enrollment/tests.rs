@@ -62,10 +62,13 @@ impl Page {
     }
 
     fn host(&self) -> Opening<WalletHost> {
+        let mut env = self.user.env(Arc::clone(&self.store));
+        let own_dispatch = OwnDispatch::before(&mut env);
         let host = WalletHost {
             store: Arc::clone(&self.store),
-            env: self.user.env(Arc::clone(&self.store)),
+            env,
             rail: Arc::new(rail("{}")),
+            own_dispatch,
         };
         Ok(Box::pin(async { Ok(host) }))
     }
@@ -325,6 +328,8 @@ async fn test_exports_enrollment_wallet_runs_on_what_the_host_gave() {
     assert!(Arc::ptr_eq(&given.store, &page.store));
     assert!(Arc::ptr_eq(given.env.store.store(), &page.store));
     assert_eq!(given.rail.declaration().longest_completion_ms, 1234);
+    let transport = Arc::as_ptr(&given.env.transport).cast::<()>();
+    assert_eq!(transport, Arc::as_ptr(&given.own_dispatch).cast());
     let file = given.env.homeserver.get([7; 32], "/pub/file".into(), None);
     assert_eq!(file.await, Ok(Some(vec![1, 2])));
 }

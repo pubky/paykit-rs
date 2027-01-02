@@ -260,6 +260,13 @@ each read as `{ report, error }`, one of them `null`, and reads again once that 
 other answer and every error of `onRead` end the loop. A failed read is handed over too, and after
 `true` it is tried again once a pause is over.
 
+While the user's own Dispatch doesn't answer, the loop leaves the wallet to the other calls. After a
+request without an answer it first asks, without the wallet, whether the Dispatch answers again. If
+it doesn't, `onRead` gets the error of a read without an answer. A read that is under way as the
+Dispatch falls silent still holds the wallet until its time limit, up to 40 seconds. So does the read
+that comes once the sender of a waiting message was looked up, and each `receive` the page calls
+itself. These ask nothing first: to read again and again, follow the feed.
+
 After each read that succeeded, the host stores what the events say, and only then acknowledges up to
 the last event with an `id` among those in that read's report and those it had listed before the read.
 After a read that failed or that it didn't take, and each time it opens the wallet, it stores what
@@ -291,9 +298,6 @@ with `Closed` once the wallet closes, and with `app_removed` once the app was re
   request from being paid twice. In the same way, `confirmPayment` refuses a payment that one of them
   may have credited as `maybe_credited`, until the user confirms that. Without that record nobody can
   tell, so a credit confirmed there can be the second one of the payment.
-- While the Dispatch doesn't answer, each read that `followFeed` tries again holds the
-  wallet until that read's own time limit, and the other calls wait. After a request without an
-  answer, `paykit-ffi` asks the Dispatch outside the wallet before it reads.
 
 ## Store
 

@@ -38,6 +38,8 @@ impl Payer {
         let other_request = ask_to_pay(&mut other_shop, &mut wallet).await;
         let slow = SlowDispatch::before(&world.payee, &world.router);
         wallet.send_apart(true);
+        let (id, app) = (wallet.identity(), wallet.app_id());
+        let driver = Driver::start(wallet, rail, Arc::clone(&world.own_dispatch));
         Self {
             host,
             runtime,
@@ -45,9 +47,9 @@ impl Payer {
             slow,
             other_shop,
             other_request,
-            id: wallet.identity(),
-            app: wallet.app_id(),
-            driver: Driver::start(wallet, rail),
+            id,
+            app,
+            driver,
         }
     }
 

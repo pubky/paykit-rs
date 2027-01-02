@@ -16,6 +16,7 @@ use crate::exports::tests::{in_time, run};
 use crate::host::tests::{js, rail};
 use crate::host::WorkerRuntime;
 use crate::input::pubky_id_text;
+use crate::own_dispatch::OwnDispatch;
 use crate::test_world::{join, World, BOLT11, PAYLOAD};
 
 /// The payment method of a payer, which pays at once. Each payment has its attempt in the proof.
@@ -87,7 +88,8 @@ async fn page(members: &str) -> (World, JsValue) {
 
     let rail = Arc::new(rail(members));
     let router = Arc::clone(&world.router) as Arc<_>;
-    let env = world.payee.env_with(Arc::new(MemoryStore::new()), router);
+    let mut env = world.payee.env_with(Arc::new(MemoryStore::new()), router);
+    let own_dispatch = OwnDispatch::before(&mut env);
     let joined = join(
         &world.payee,
         env,
@@ -98,12 +100,13 @@ async fn page(members: &str) -> (World, JsValue) {
     );
     let mut shop = in_time(joined).await;
     shop.send_apart(true);
+    let shop = Driver::start(shop, rail, own_dispatch);
 
     let page = js("{}");
     let to = pubky_id_text(&world.payer.identity().public());
     for (name, value) in [
         ("payer", JsWallet::new(payer).into()),
-        ("shop", JsWallet::new(Driver::start(shop, rail)).into()),
+        ("shop", JsWallet::new(shop).into()),
         ("to", JsValue::from(to)),
     ] {
         Reflect::set(&page, &name.into(), &value).unwrap();

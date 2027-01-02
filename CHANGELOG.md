@@ -50,8 +50,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   acknowledges events and notices. It lists one-time Payment Requests, previews, pays, rejects and
   cancels them, and lists payments, their outcomes and receipts. It also sends and cancels one-time
   requests, lists them with their payments, checks and credits a payment, and shares and withdraws
-  Private Payment Lists. Its README lists what is missing, such as recurring requests. It isn't
-  published: there is no npm package.
+  Private Payment Lists. While the user's Dispatch doesn't answer, the loop that follows the feed
+  leaves the wallet to the other calls. Its README lists what is missing, such as recurring requests.
+  It isn't published: there is no npm package.
 
 ## [0.2.0-rc24] - 2027-01-01
 

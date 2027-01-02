@@ -249,6 +249,9 @@ impl JsWallet {
     /// with an `id`, or, if none has one, up to the last that was listed before this call, and no
     /// further. If it fails, acknowledge nothing until a later read succeeds: "Events" in the docs of
     /// `Wallet` has the whole rule.
+    ///
+    /// While the user's Dispatch doesn't answer, this holds up the other calls until its time limit,
+    /// up to 40 seconds. To read again and again, call `followFeed`, which asks the Dispatch first.
     pub fn receive(&self) -> Promise {
         self.promise(Ok(self.driver.receive()), |summary, refusals| {
             js_value(&ReceiveReportView::new(summary, refusals))
@@ -260,6 +263,10 @@ impl JsWallet {
     /// "Events" in the docs of `Wallet` says, and answers `true`, or a promise of it, for the next
     /// read. Any other answer and every error end the loop. It may call the wallet and wait for
     /// that, unlike the other callbacks. A failed read is tried again after a pause.
+    ///
+    /// After a request that the user's Dispatch didn't answer, the loop first asks whether it answers
+    /// again, which holds up no other call. While it doesn't, `onRead` gets the error of a read
+    /// without an answer.
     ///
     /// `signal` is an `AbortSignal` that stops the loop, or left out. A read under way is still
     /// given to `onRead` then, but the loop doesn't wait for its answer.

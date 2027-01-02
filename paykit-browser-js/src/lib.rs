@@ -14,6 +14,7 @@
 //! - [`driver`]: the one owner of a wallet, which runs the page's calls in their order, and its
 //!   requests to other people's servers in tasks beside them;
 //! - [`feed`]: the loop that waits on the feed beside the calls, and hands the host what it reads;
+//! - [`own_dispatch`]: whether the user's own Dispatch answers, which that loop goes by;
 //! - [`method`]: the host's payment method as the SDK's `Rail`, which never lets a payment that
 //!   may still be made be made again;
 //! - [`payment`]: what a call that pays answers;
@@ -54,6 +55,7 @@ mod flights;
 pub mod host;
 pub mod input;
 pub mod method;
+pub mod own_dispatch;
 pub mod payment;
 mod peer_work;
 pub mod refusals;

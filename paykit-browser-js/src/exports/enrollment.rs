@@ -38,6 +38,7 @@ use crate::host::{
 };
 use crate::input;
 use crate::method::HostRail;
+use crate::own_dispatch::OwnDispatch;
 use crate::refusals::Refusals;
 use crate::views::enrollment::{EnrollmentInfoView, EnrollmentRequestView};
 
@@ -50,6 +51,8 @@ pub(super) struct WalletHost {
     pub(super) store: Arc<dyn StateStore>,
     pub(super) env: AppEnv,
     pub(super) rail: Arc<HostRail>,
+    /// The transport of `env`.
+    pub(super) own_dispatch: Arc<OwnDispatch>,
 }
 
 /// Make the app's keys, or find those of an enrollment already begun. Resolves with
@@ -155,11 +158,16 @@ pub fn complete_enrollment(host: &JsValue, reference: &JsValue) -> Promise {
 fn complete(host: Opening<WalletHost>, reference: &JsValue) -> Promise {
     let read = || Ok((host?, reference_of(reference)?));
     let call = read().map(|(host, reference)| async move {
-        let WalletHost { store, env, rail } = host.await?;
+        let WalletHost {
+            store,
+            env,
+            rail,
+            own_dispatch,
+        } = host.await?;
         let enrollment = Enrollment::new(store);
         let method = Arc::clone(&rail) as Arc<_>;
         let app = enrollment.complete(reference, env, config(), method, Arc::new(WorkerRuntime));
-        Ok(Driver::start(Box::pin(app).await?, rail))
+        Ok(Driver::start(Box::pin(app).await?, rail, own_dispatch))
     });
     promise(call, Arc::default(), opened)
 }
@@ -176,10 +184,15 @@ pub(super) fn open(host: Opening<WalletHost>, app_id: &JsValue) -> Promise {
         Ok((host?, input::fixed_bytes(&app_id, "appId")?))
     };
     let call = read().map(|(host, app_id)| async move {
-        let WalletHost { env, rail, .. } = host.await?;
+        let WalletHost {
+            env,
+            rail,
+            own_dispatch,
+            ..
+        } = host.await?;
         let method = Arc::clone(&rail) as Arc<_>;
         let app = Paykit::load(env, config(), app_id, method, Arc::new(WorkerRuntime));
-        Ok(Driver::start(Box::pin(app).await?, rail))
+        Ok(Driver::start(Box::pin(app).await?, rail, own_dispatch))
     });
     promise(call, Arc::default(), opened)
 }
@@ -212,8 +225,14 @@ fn wallet_host(store: Opening<Arc<dyn StateStore>>, host: &JsValue) -> Opening<W
     };
     Ok(Box::pin(async move {
         let store = store.await?;
-        let env = app_env(Arc::clone(&store), homeserver, extra_ports);
-        Ok(WalletHost { store, env, rail })
+        let mut env = app_env(Arc::clone(&store), homeserver, extra_ports);
+        let own_dispatch = OwnDispatch::before(&mut env);
+        Ok(WalletHost {
+            store,
+            env,
+            rail,
+            own_dispatch,
+        })
     }))
 }
 
