@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use paykit_sdk::rail::FakeRail;
-use paykit_sdk::{BlockedPayment, Paykit, PaymentDoubt};
+use paykit_sdk::{BlockedPayment, Paykit, PaymentDoubt, Refusal};
 use serde_json::json;
 
 use super::*;

@@ -306,10 +306,7 @@ impl PaymentOptions {
             return Err(WalletError::invalid("preview options"));
         }
         let options = pay_options(self)?;
-        if options.rate_authorized.is_some()
-            || options.transfer_confirmed.is_some()
-            || options.blocked_confirmed.is_some()
-        {
+        if options.decides_destination() {
             return Err(WalletError::invalid("preview options"));
         }
         Ok(options)

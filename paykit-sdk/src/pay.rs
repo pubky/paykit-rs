@@ -264,29 +264,30 @@ impl PayOptions {
     }
 
     /// Confirm the rate or transfer `refusal` asks for, as a preview does to judge a
-    /// destination as the payment would once its user confirmed it; `false` when nothing more
-    /// can be confirmed, so the payment would be refused again.
-    fn confirm(&mut self, refusal: &Refusal) -> bool {
-        match refusal {
-            Refusal::PricedByRate { payment } if self.rate_authorized.is_none() => {
-                self.rate_authorized = Some((**payment).clone());
-                true
-            }
-            Refusal::Transfer { quote, .. } if self.transfer_confirmed.is_none() => {
-                self.transfer_confirmed = Some((**quote).clone());
-                true
-            }
+    /// destination as the payment would once its user confirmed it. `false`, with nothing taken,
+    /// for any other refusal and where one of its kind is confirmed already: the payment would be
+    /// refused again, and the preview would ask forever.
+    fn confirm_for_preview(&mut self, refusal: &Refusal) -> bool {
+        let unconfirmed = match refusal {
+            Refusal::PricedByRate { .. } => self.rate_authorized.is_none(),
+            Refusal::Transfer { .. } => self.transfer_confirmed.is_none(),
             _ => false,
-        }
+        };
+        unconfirmed && self.confirm_refusal(refusal)
     }
 
     /// Take `refusal`, which the user was shown and confirmed, into the choices of the payment.
-    /// `false`, with nothing taken, for a refusal no confirmation lifts.
+    /// `false`, with nothing taken, for one that can't be confirmed this way.
     ///
     /// These can be confirmed: [`Refusal::HeldAfterRestore`], [`Refusal::MayBePaid`] with a doubt,
     /// [`Refusal::Blocked`], [`Refusal::Transfer`] and [`Refusal::PricedByRate`]. Each lifts only
     /// itself, and only while it is what the payment would be refused with again. Of two of the same
     /// kind the later one counts: where the payment meets the earlier one, it is refused again.
+    ///
+    /// Two more can be confirmed, each with a choice of its own, as they carry nothing to give
+    /// back: [`Refusal::IdentityUnconfirmed`] with
+    /// [`PayOptions::with_unconfirmed_identity_confirmed`], and [`Refusal::PeriodNotStarted`] with
+    /// [`PayOptions::with_early_payment_confirmed`]. No confirmation lifts any other.
     #[must_use = "a refusal that can't be confirmed isn't taken"]
     pub fn confirm_refusal(&mut self, refusal: &Refusal) -> bool {
         match refusal {
@@ -302,6 +303,22 @@ impl PayOptions {
             _ => return false,
         }
         true
+    }
+
+    /// Whether these choices name a destination or confirm something of one: a rate, a transfer or
+    /// a blocked payee. A payment takes them. A preview takes none of them, as it lists every
+    /// destination the payment can be made to, each with what it needs confirmed (Paykit spec 8.1,
+    /// "Showing the destination"). It does take the confirmations that hold wherever the payment
+    /// goes, such as those of [`Refusal::HeldAfterRestore`] and [`Refusal::MayBePaid`].
+    #[must_use]
+    pub fn decides_destination(&self) -> bool {
+        self.endpoint.is_some()
+            || self.list_app.is_some()
+            || self.expected_payload_hash.is_some()
+            || self.expected_amount.is_some()
+            || self.rate_authorized.is_some()
+            || self.transfer_confirmed.is_some()
+            || self.blocked_confirmed.is_some()
     }
 
     /// Private or public, for a destination that isn't the request's own.
@@ -891,6 +908,36 @@ impl PayOutcome {
             | Self::Resolved { attempt_id, .. } => *attempt_id,
         }
     }
+
+    /// Whether the payment was made, as far as this outcome says. Only [`WasPaid::No`] allows
+    /// another payment.
+    #[must_use]
+    pub fn was_paid(&self) -> WasPaid {
+        match self {
+            // The method reported it paid. All but the first still wait to be recorded.
+            Self::Paid { .. }
+            | Self::PaidUnreported { .. }
+            | Self::PaidOutcomeUnwritten { .. }
+            | Self::RecordHeld { .. }
+            | Self::RecordDivergent { .. } => WasPaid::Yes,
+            // `Resolved` also stands for an attempt that the user or another app ended as paid.
+            Self::Pending { .. } | Self::Uncertain { .. } | Self::Resolved { .. } => WasPaid::Maybe,
+            Self::Failed { .. } => WasPaid::No,
+        }
+    }
+}
+
+/// Whether a payment was made ([`PayOutcome::was_paid`]). Only [`WasPaid::No`] allows another
+/// payment. There are no other answers, so a host can match each of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WasPaid {
+    /// The payment method made the payment, whether or not the wallet has recorded it yet.
+    Yes,
+    /// The payment may have been made, or may still be made.
+    Maybe,
+    /// The payment was not made, and this attempt won't make it: no payment started, or the payment
+    /// method or the user said that it failed.
+    No,
 }
 
 /// A payment without a request (Paykit spec 8.4).
@@ -7377,7 +7424,8 @@ impl Paykit {
                         break None;
                     }
                     ChoiceCheck::Asks(refusal) => {
-                        let again = options.previewing && options.to_mut().confirm(&refusal);
+                        let again =
+                            options.previewing && options.to_mut().confirm_for_preview(&refusal);
                         refused.get_or_insert_with(|| refusal.clone());
                         if !again {
                             break None;
@@ -14227,6 +14275,59 @@ mod tests {
             let mut options = PayOptions::default();
             assert!(!options.confirm_refusal(&refusal), "{refusal:?}");
             assert_eq!(options, PayOptions::default());
+        }
+    }
+
+    #[test]
+    fn test_pay_options_of_a_preview_confirm_one_rate_and_one_transfer() {
+        for ((refusal, confirmed), (later, _)) in confirmable(1).into_iter().zip(confirmable(2)) {
+            let asked = matches!(
+                refusal,
+                Refusal::PricedByRate { .. } | Refusal::Transfer { .. }
+            );
+            let expected = if asked {
+                confirmed
+            } else {
+                PayOptions::default()
+            };
+            let mut options = PayOptions::default();
+            assert_eq!(options.confirm_for_preview(&refusal), asked, "{refusal:?}");
+            assert_eq!(options, expected);
+            // A second of its kind isn't taken, so a preview that is asked again ends.
+            assert!(!options.confirm_for_preview(&later), "{later:?}");
+            assert_eq!(options, expected);
+        }
+    }
+
+    #[test]
+    fn test_pay_options_decide_a_destination_by_naming_it_or_confirming_something_of_it() {
+        let none = PayOptions::default;
+        let confirmed = UserConfirmed::new;
+        let amount = PaymentAmount {
+            asset: crate::Asset::new("btc").unwrap(),
+            value: Decimal::new("1").unwrap(),
+        };
+        for options in [
+            none().with_endpoint(PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap()),
+            none().with_list_app([1; 16]),
+            none().with_expected_payload_hash([1; 32]),
+            none().with_expected_amount(amount),
+        ] {
+            assert!(options.decides_destination(), "{options:?}");
+        }
+        for (refusal, options) in confirmable(1) {
+            let of_one = !matches!(refusal, Refusal::MayBePaid { .. });
+            assert_eq!(options.decides_destination(), of_one, "{refusal:?}");
+        }
+        for options in [
+            none(),
+            none().with_mode(PaymentMode::Public(confirmed())),
+            none().with_unconfirmed_identity_confirmed(confirmed()),
+            none().with_early_payment_confirmed(confirmed()),
+            none().with_period_details("details"),
+            none().with_orphan_after_s(1),
+        ] {
+            assert!(!options.decides_destination(), "{options:?}");
         }
     }
 

@@ -3,7 +3,7 @@
 
 use paykit_sdk::{
     AttemptId, PayOptions, PayOutcome, PaymentAmount, PaymentEndpointIdentifier, PaymentMode,
-    Refusal, RequestRef, UserConfirmed,
+    RequestRef, UserConfirmed,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -69,7 +69,7 @@ pub fn payment_options(json: &str, refusals: &Refusals) -> Result<PayOptions, Wa
     let endpoint = shown(&given.endpoint, "endpoint")?;
     let hash = shown(&given.expected_payload_hash, "expectedPayloadHash")?;
     let mut options = given
-        .choices(refusals, |_| true)?
+        .choices(refusals)?
         .with_list_app(fixed_bytes(list_app, "listApp")?)
         .with_endpoint(PaymentEndpointIdentifier::new(endpoint).map_err(|_| invalid("endpoint"))?)
         .with_expected_payload_hash(fixed_bytes(hash, "expectedPayloadHash")?);
@@ -103,12 +103,11 @@ pub fn preview_options(json: &str, refusals: &Refusals) -> Result<PayOptions, Wa
             return Err(invalid(field));
         }
     }
-    given.choices(refusals, |refusal| {
-        matches!(
-            refusal,
-            Refusal::HeldAfterRestore { .. } | Refusal::MayBePaid { .. }
-        )
-    })
+    let options = given.choices(refusals)?;
+    if options.decides_destination() {
+        return Err(invalid("confirmed"));
+    }
+    Ok(options)
 }
 
 /// The outcome of a payment to acknowledge, from the JSON text of one the page was given
@@ -144,13 +143,8 @@ pub fn payment_outcome(json: &str) -> Result<PayOutcome, WalletError> {
 }
 
 impl PaymentOptions {
-    /// The choices that name no destination, with each refusal of `confirmed`, which `takes` must
-    /// allow.
-    fn choices(
-        &self,
-        refusals: &Refusals,
-        takes: impl Fn(&Refusal) -> bool,
-    ) -> Result<PayOptions, WalletError> {
+    /// The choices that name no destination, with each refusal of `confirmed`.
+    fn choices(&self, refusals: &Refusals) -> Result<PayOptions, WalletError> {
         let mut options = PayOptions::default();
         if self.public_endpoints == Some(true) {
             options.mode = PaymentMode::Public(UserConfirmed::new());
@@ -160,7 +154,7 @@ impl PaymentOptions {
         }
         for reference in self.confirmed.iter().flatten() {
             let refusal = refusals.get(reference, "confirmed")?;
-            if !takes(refusal) || !options.confirm_refusal(refusal) {
+            if !options.confirm_refusal(refusal) {
                 return Err(invalid("confirmed"));
             }
         }

@@ -598,6 +598,28 @@ mod tests {
     }
 
     #[test]
+    fn test_outcome_says_whether_the_payment_was_made() {
+        use crate::WasPaid::{Maybe, No, Yes};
+        let id = attempt();
+        for (outcome, was_paid) in [
+            (PayOutcome::paid(id, None), Yes),
+            (PayOutcome::paid_unreported(id), Yes),
+            (PayOutcome::paid_outcome_unwritten(id), Yes),
+            (PayOutcome::record_held(id), Yes),
+            (PayOutcome::record_divergent(id, [1; 32]), Yes),
+            (PayOutcome::pending(id), Maybe),
+            (PayOutcome::uncertain(id), Maybe),
+            (PayOutcome::resolved(id), Maybe),
+            (PayOutcome::failed(id, "no route".into()), No),
+        ] {
+            assert_eq!(outcome.was_paid(), was_paid, "{outcome:?}");
+            // A payment made replaces every other outcome, and none replaces it.
+            let rank = StoredOutcome::of(&outcome).rank();
+            assert_eq!(rank >= 30, was_paid == Yes, "{outcome:?}");
+        }
+    }
+
+    #[test]
     fn test_outcome_merge_preserves_acknowledged_for_same_outcome() {
         let id = attempt();
         let paid = PayOutcome::Paid {

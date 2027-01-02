@@ -16,7 +16,7 @@ use crate::{
     PaymentOptions, PaymentOutcome, PaymentResult, PaymentStage, WalletError, WalletHost,
 };
 use paykit_lib::{bodies::ListEndpoint, PaymentEndpointIdentifier, PaymentEndpointPayload};
-use paykit_sdk::{Paykit, Rail, RailError};
+use paykit_sdk::{PayOutcome, Paykit, Rail, RailError, WasPaid};
 use pubky_dispatch_harness::{Backend, World};
 use std::{
     collections::BTreeMap,
@@ -387,12 +387,18 @@ fn test_slow_pay_past_the_limit_answers_pending() {
 }
 
 /// The store refuses the wallet's writes as the method answers. The call says that the payment
-/// was made, not yet recorded, and the wallet records it by itself.
-async fn paid_while_the_store_fails(world: &World) -> TestResult {
+/// was made, not yet recorded, and the wallet records it by itself. That holds too where the user
+/// has `marked` the payment failed, which is then the outcome on record.
+async fn paid_while_the_store_fails(world: &World, marked: bool) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()).held_for(NEVER));
     let paying = Box::pin(paying(world, root.path(), &account)).await?;
-    let attempt = shown_paying(&paying.wallet).await?.attempt_id;
+    let entry = shown_paying(&paying.wallet).await?;
+    let attempt = entry.attempt_id;
+    if marked {
+        let wallet = &paying.wallet;
+        soon(wallet.resolve_confirmed_attempt(entry.attempt, ConfirmedResolution::Failed)).await?;
+    }
     DeviceStore::hold_installation(root.path(), true);
     account.finish.notify_one();
     let outcome = told(paying.call).await?;
@@ -408,7 +414,16 @@ async fn paid_while_the_store_fails(world: &World) -> TestResult {
 
 #[test]
 fn test_slow_pay_not_recorded_yet_answers_paid_unreported() {
-    run(Backend::Scripted, paid_while_the_store_fails);
+    run(Backend::Scripted, async |world: &World| {
+        paid_while_the_store_fails(world, false).await
+    });
+}
+
+#[test]
+fn test_slow_pay_marked_failed_and_not_recorded_yet_answers_paid_unreported() {
+    run(Backend::Scripted, async |world: &World| {
+        paid_while_the_store_fails(world, true).await
+    });
 }
 
 /// The user marks the payment failed while the method pays, which then pays: the call answers
@@ -424,7 +439,7 @@ async fn paid_once_marked_failed(world: &World) -> TestResult {
     soon(marked).await?;
     account.finish.notify_one();
     let outcome = told(paying.call).await?;
-    assert!(outcome.is_paid());
+    assert_eq!(PayOutcome::try_from(outcome)?.was_paid(), WasPaid::Yes);
     recorded(&paying.wallet, &entry.attempt_id).await?;
     assert_eq!(account.calls.load(Ordering::SeqCst), 1);
     Ok(())

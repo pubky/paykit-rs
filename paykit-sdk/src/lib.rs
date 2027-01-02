@@ -143,7 +143,8 @@ pub use own_record::MAX_OWN_PUBLIC_ENDPOINTS;
 pub use pay::{
     BlockedPayment, CommitOutcome, ExecutionMode, ExecutorContext, ExecutorDecision,
     ExecutorPayOptions, PayOptions, PayOutcome, PayResult, PaymentDoubt, PaymentMode,
-    ShownDestination, StagedAttempt, TransferQuote, UnrequestedPayment, UNREQUESTED_DEADLINE_MS,
+    ShownDestination, StagedAttempt, TransferQuote, UnrequestedPayment, WasPaid,
+    UNREQUESTED_DEADLINE_MS,
 };
 pub use payees::{DispatchLookUp, PayeeAsk, PayeeLookUp, PayeeTurn};
 pub use paykit::{

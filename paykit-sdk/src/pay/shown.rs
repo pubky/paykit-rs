@@ -332,18 +332,10 @@ impl NotOffered {
     }
 }
 
-/// Refused when a preview's `options` name a destination or confirm something of one: it lists
-/// every destination the payment can be made to, each with what it needs confirmed (Paykit spec
-/// 8.1, "Showing the destination").
+/// Refused when a preview's `options` decide a destination
+/// ([`PayOptions::decides_destination`]).
 fn refuse_decided_preview(options: &PayOptions) -> Result<()> {
-    if options.endpoint.is_some()
-        || options.list_app.is_some()
-        || options.expected_payload_hash.is_some()
-        || options.expected_amount.is_some()
-        || options.rate_authorized.is_some()
-        || options.transfer_confirmed.is_some()
-        || options.blocked_confirmed.is_some()
-    {
+    if options.decides_destination() {
         return Err(Refusal::Usage(
             "Paykit spec 8.1: a preview lists every destination, with what each needs confirmed"
                 .into(),

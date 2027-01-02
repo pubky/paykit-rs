@@ -16,7 +16,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `handoff_cases` lists what the rail must answer about a handoff in each situation, and `payment`
   makes the `RailPayment` to call its `pay` with. It needs the feature `test-support`.
 - In Rust, `PayOptions::confirm_refusal` takes a refusal the user was shown and confirmed into the
-  choices of a payment. It answers `false` for a refusal that no confirmation lifts.
+  choices of a payment. It answers `false` for a refusal that can't be confirmed this way.
+- In Rust, `PayOutcome::was_paid` says whether a payment was made: `WasPaid::Yes`, `Maybe` or `No`.
+  Only `No` allows another payment.
+- In Rust, `PayOptions::decides_destination` says whether the choices of a payment name a destination
+  or confirm something of one. A preview refuses those.
 
 ### Messages and events
 

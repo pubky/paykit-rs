@@ -27,14 +27,14 @@ use std::task::{Poll, Waker};
 use futures_channel::oneshot;
 use paykit_sdk::{
     AttemptId, MessageDelivery, PayOutcome, PayeeLookUp, PayeeTurn, Paykit, Rail, RailOutcome,
-    ReceiveSummary, Stage, WaitingCall, WaitingCalls,
+    ReceiveSummary, Stage, WaitingCall, WaitingCalls, WasPaid,
 };
 use pubky_dispatch_client::transport::BoxFuture;
 
 use crate::error::WalletError;
 use crate::flights::{Answer, AppId, Flights, StillPaying, Wake};
 use crate::method::HostRail;
-use crate::payment::{is_paid, PaymentResult};
+use crate::payment::PaymentResult;
 use crate::peer_work::{Peers, Tasks};
 use crate::runtime::{before, refuse_reentry};
 
@@ -465,7 +465,8 @@ impl<W: Wallet> Shared<W> {
         let recorded = read.await.ok().flatten();
         // The wallet may have closed, or not have recorded the answer yet. Neither takes back that
         // the method paid.
-        if paid && !recorded.as_ref().is_some_and(is_paid) {
+        let told_paid = |told: &PayOutcome| told.was_paid() == WasPaid::Yes;
+        if paid && !recorded.as_ref().is_some_and(told_paid) {
             return Some(PayOutcome::paid_unreported(attempt));
         }
         recorded

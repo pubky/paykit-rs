@@ -37,17 +37,5 @@ impl From<PayResult> for PaymentResult {
     }
 }
 
-/// Whether `outcome` tells the payment as made, recorded or not.
-pub(crate) fn is_paid(outcome: &PayOutcome) -> bool {
-    matches!(
-        outcome,
-        PayOutcome::Paid { .. }
-            | PayOutcome::PaidUnreported { .. }
-            | PayOutcome::PaidOutcomeUnwritten { .. }
-            | PayOutcome::RecordHeld { .. }
-            | PayOutcome::RecordDivergent { .. }
-    )
-}
-
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
