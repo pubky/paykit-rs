@@ -116,9 +116,16 @@ impl OwnDispatch {
         due
     }
 
-    /// Keep what the look found.
+    /// Keep what a look found. One that ends after a later look takes nothing away from that one.
     pub(crate) fn found(&self, doc: Option<IdentityDoc>) {
-        self.look().found = doc;
+        let mut look = self.look();
+        let replaces = |doc: &IdentityDoc| {
+            let held = look.found.as_ref();
+            held.is_none_or(|held| held.compare(doc) == VersionOrder::Newer)
+        };
+        if doc.as_ref().is_some_and(replaces) {
+            look.found = doc;
+        }
     }
 
     /// Whether a read of the feed goes on at `now_ms` though the Dispatch doesn't answer, because the
