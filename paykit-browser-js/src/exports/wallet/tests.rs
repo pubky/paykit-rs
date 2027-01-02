@@ -20,8 +20,8 @@ use crate::input::{bytes_text, pubky_id_text};
 use crate::own_dispatch::OwnDispatch;
 use crate::runtime::in_callback;
 use crate::test_world::{
-    give_up_a_message, join, may_be_paid, newcomer, received, send_request, World, BOLT11, PAYLOAD,
-    REJECTION,
+    give_up_a_message, join, may_be_paid, newcomer, received, send_apart, send_request, World,
+    BOLT11, PAYLOAD, REJECTION,
 };
 
 /// A wallet with a request to pay.
@@ -583,13 +583,7 @@ async fn test_exports_event_comes_again_until_it_is_acknowledged() {
 #[wasm_bindgen_test]
 async fn test_exports_message_is_told_where_it_stands() {
     let (mut world, driver) = payer("{}").await;
-    let apart = driver.call(|wallet| {
-        Box::pin(async {
-            wallet.send_apart(true);
-            Ok(())
-        })
-    });
-    in_time(apart).await.unwrap();
+    in_time(send_apart(&driver)).await;
     world.router.remove(world.payee.origin());
     let rejected = driver.reject_request(world.request, None);
     let message = in_time(rejected).await.unwrap();

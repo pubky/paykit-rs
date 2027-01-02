@@ -17,7 +17,7 @@ use crate::host::tests::{js, rail};
 use crate::host::WorkerRuntime;
 use crate::input::pubky_id_text;
 use crate::own_dispatch::OwnDispatch;
-use crate::test_world::{join, World, BOLT11, PAYLOAD};
+use crate::test_world::{join, send_apart, World, BOLT11, PAYLOAD};
 
 /// The payment method of a payer, which pays at once. Each payment has its attempt in the proof.
 const PAYS: &str = "{ pay: ({ attemptId }) => ({
@@ -78,13 +78,7 @@ const PAGE: &str = "
 /// nothing inside their calls, as outside of tests.
 async fn page(members: &str) -> (World, JsValue) {
     let (world, payer) = payer(PAYS).await;
-    let apart = payer.call(|wallet| {
-        Box::pin(async {
-            wallet.send_apart(true);
-            Ok(())
-        })
-    });
-    in_time(apart).await.unwrap();
+    in_time(send_apart(&payer)).await;
 
     let rail = Arc::new(rail(members));
     let router = Arc::clone(&world.router) as Arc<_>;

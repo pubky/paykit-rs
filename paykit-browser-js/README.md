@@ -33,6 +33,11 @@ others are `request`, `allowance`, `allowanceExecute`, `contacts` and `recovery`
 `requestLabels` and `extensions`. `authRequest` is `{ clientId, clientKey, capabilities, secret }` of
 the user's sign-in.
 
+**Each time it opened a wallet, the page calls `receive`, and once one succeeded, `flush` once.** That
+sends what an earlier page left, such as a request that was `Kept` ([Asking for a
+payment](#asking-for-a-payment)). With `followFeed`, call `flush` after the first read without an
+error.
+
 A `Wallet` has these calls:
 
 | Call | What it does |
@@ -181,8 +186,7 @@ does when a call rejects is there, and in the docs of `requestDestinationPreview
    `{ amount: { asset: "btc", value: "0.001" }, paymentReference, destination: { kind: "Endpoints",
    endpoints: [{ identifier, payload }] } }`. Once it resolved, the request is made. Store the
    `requestHash` of its `request` on the order, and never send a second one, whatever its `delivery`
-   says: the payer could pay both. One that is `Kept` goes by itself once a `receive` succeeds. If the
-   page was closed before that, it goes with the first `flush` after that `receive`.
+   says: the payer could pay both. One that is `Kept` goes by itself once a `receive` succeeds.
 3. After a `receive`, find the order in the `entries` of `payeeActivity` by that hash. Its `status`
    says how it stands. `ProofReceived` is only the payer's word that they paid.
 4. Call `confirmPayment(record, {})` with the `record` of that entry. An ID says that the payment is
@@ -192,29 +196,12 @@ does when a call rejects is there, and in the docs of `requestDestinationPreview
 
 **If `sendRequest` rejects, no request was made and none goes out later, except with the code
 `maybe_sent`.** That one doesn't say, and neither does a page or worker that ended during the call.
-Then:
+Don't send the request again then: the docs of `sendRequest` have the steps that tell whether it was
+made.
 
-1. Open the wallet again if it isn't open, and call `receive` until a report has neither `more` nor
-   `stopped`, and no event `KeptBatchesWaiting`.
-2. Look for the order's Payment Reference in `payeeActivity`. If an entry has it, the request was
-   made.
-3. If none has it, show the order as not sent only when `leftOut` is 0 and `complete` is `true`.
-   Otherwise it isn't known yet.
-4. Let a person decide whether to ask again, and save a new Payment Reference first. The package
-   never sends a request again by itself, and the page must not either.
-
-**A `null` of `confirmPayment` or `verifyPayment` doesn't say that nothing was paid.** The payment
-method may not confirm the payment yet, the proof may not be what the request asks for, or a receipt
-the wallet kept may credit it already. In one case there is a notice, `SettlementCreditedElsewhere`:
-the payment is credited to another request or payment. Never tell the user that it wasn't paid.
-
-With `maybe_credited` the wallet can't tell whether the payment is credited already, and with
-`settlement_bucket_full` it can't mark the credit, so the payment could be credited again later. Show
-the payment as received and not confirmed. The one who runs the shop may credit it by hand, once the
-page showed them that risk: `confirmPayment` takes `maybeCreditedConfirmed: true` for the first and
-`unmarkedCreditConfirmed: true` for the second. Each lifts only its own refusal, and is for that one
-`record`. Never pass one the user wasn't asked about. A payment without a request is never credited by
-hand.
+**A `null` of `confirmPayment` or `verifyPayment` never means that nothing was paid.** Where the wallet
+refuses a credit as `maybe_credited` or `settlement_bucket_full`, only the user can confirm it, for
+each payment by itself. The docs of `confirmPayment` say what the page shows, and how it passes that on.
 
 `cancelSentRequest` stops no payment that the payer already started. Its proof can still come, and
 counts. So before the page asks for the same order again, it waits, and takes a new Payment Reference.
@@ -258,12 +245,14 @@ each read as `{ report, error }`, one of them `null`, and reads again once that 
 other answer and every error of `onRead` end the loop. A failed read is handed over too, and after
 `true` it is tried again once a pause is over.
 
-While the user's own Dispatch doesn't answer, the loop leaves the wallet to the other calls. After a
-request without an answer it first asks, without the wallet, whether the Dispatch answers again. If
-it doesn't, `onRead` gets the error of a read without an answer. A `receive` that the page calls
-itself does the same, and rejects with that error. A read that is under way as the Dispatch falls
-silent still holds the wallet until its time limit, up to 40 seconds. So does the read that comes once
-the sender of a waiting message was looked up, which asks nothing first.
+While the user's own Dispatch doesn't answer, the reads leave the wallet to the other calls. After a
+request without an answer, the loop and each `receive` first ask, without the wallet, whether the
+Dispatch answers again. If it doesn't, `onRead` gets the error of a read without an answer, and
+`receive` rejects with it. Two things still hold the wallet until their time limit, up to 40 seconds:
+
+- a read that is under way, or that begins without that question, for a waiting message whose sender
+  was looked up;
+- a call that asks the Dispatch itself, such as the first try of a new request.
 
 After each read that succeeded, the host stores what the events say, and only then acknowledges up to
 the last event with an `id` among those in that read's report and those it had listed before the read.
@@ -282,10 +271,12 @@ with `Closed` once the wallet closes, and with `app_removed` once the app was re
   decision on a payment that stays uncertain, public endpoints, lists for many contacts in one call
   (`queue_lists` in the SDK), asking a contact to send messages again (`request_resend`), push, and
   backup and restore.
-- A recurring request isn't listed, and can't be sent, previewed or paid. `rejectRequest`,
-  `cancelRequest` and `cancelSentRequest` answer `not_found` for it and send nothing. So the user
-  ends such a request in an app that shows it. `confirmPossiblyCancelled` answers `not_found` too,
-  and the request stays held. `payeeActivity` counts those the user sent in `recurringLeftOut`.
+- A recurring request isn't listed, and can't be sent, previewed or paid. `payeeActivity` counts those
+  the user sent in `recurringLeftOut`. The calls that would end one, `rejectRequest`, `cancelRequest`
+  and `cancelSentRequest`, answer `not_found` and send nothing, so the user ends it in an app that
+  shows it. `confirmPossiblyCancelled` answers `not_found` too, and the request stays held.
+  `verifyPayment` and `confirmPayment` don't refuse it: a notice can name the `record` of one of its
+  Billing Periods, and they check and credit that payment.
 - There is no npm package, and no test in a real browser. So opening the durable store through these
   functions isn't tested yet: Node has no Origin Private File System.
 - The browser can't read the payment records that moved to the user's Homeserver (Paykit spec 6.1),
@@ -293,9 +284,8 @@ with `Closed` once the wallet closes, and with `app_removed` once the app was re
   payment are judged without them. The lists count such payments in `notLoaded`. A request that one
   of them may have paid is refused as `may_be_paid`, with `mayBeMoved` in the refusal's `doubt`, and
   is paid only once the user confirms that. Don't confirm it in the user's place: it is what keeps a
-  request from being paid twice. In the same way, `confirmPayment` refuses a payment that one of them
-  may have credited as `maybe_credited`, until the user confirms that. Without that record nobody can
-  tell, so a credit confirmed there can be the second one of the payment.
+  request from being paid twice. For the same reason `confirmPayment` can refuse a payment as
+  `maybe_credited`.
 
 ## Store
 

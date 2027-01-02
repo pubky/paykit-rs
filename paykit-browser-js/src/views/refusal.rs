@@ -15,8 +15,7 @@ use crate::refusals::Refusals;
 ///
 /// - `identity_unconfirmed` by `unconfirmedIdentity` of a preview and of a payment;
 /// - `maybe_credited` by `maybeCreditedConfirmed` of a credit, and `settlement_bucket_full` by its
-///   `unmarkedCreditConfirmed`. These two don't name the record they are about. So confirm one only
-///   in the next call for the same record ([`receipt_options`](crate::input::receipt_options)).
+///   `unmarkedCreditConfirmed` ([`receipt_options`](crate::input::receipt_options)).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefusalView {

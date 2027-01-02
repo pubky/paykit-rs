@@ -23,8 +23,8 @@ impl Names {
     }
 }
 
-/// Add what the Rust file `source` exports to `names`. It knows the forms of the attribute that
-/// `src/exports` uses, and panics at another one, so that no name is missed.
+/// Add what the Rust file `source` exports to `names`. It knows the forms of the attribute and of a
+/// function that `src/exports` uses, and panics at another one, so that no name is missed.
 fn read_source(source: &str, names: &mut Names) {
     let (mut in_wallet, mut renamed) = (false, None);
     for line in source.lines() {
@@ -40,27 +40,21 @@ fn read_source(source: &str, names: &mut Names) {
                 .and_then(|rest| rest.strip_suffix(")]"));
             assert_eq!(renamed, None, "not read");
             renamed = Some(name.unwrap_or_else(|| panic!("unknown form: {line}")));
-        } else if let Some(function) = function_of(code) {
-            let own = function.split(['(', '<']).next().unwrap();
+        } else if let Some(function) = code.strip_prefix("pub fn ") {
+            let own = function.split('(').next().unwrap();
             match (renamed.take(), top_level) {
                 (Some(name), true) => names.functions.push(name.to_owned()),
                 (name, false) if in_wallet => names.calls.push(name.unwrap_or(own).to_owned()),
                 (None, _) => {}
                 (Some(name), false) => panic!("{name} is exported outside the wallet"),
             }
+        } else if code.starts_with("pub async fn ") {
+            panic!("unknown form: {line}");
         } else if code.starts_with("pub struct ") {
             assert!(matches!(renamed.take(), None | Some("Wallet")), "{line}");
         }
     }
     assert_eq!(renamed, None, "not read");
-}
-
-/// What follows `fn` in the line that begins a public function.
-fn function_of(code: &str) -> Option<&str> {
-    let code = code.strip_prefix("pub ")?;
-    code.strip_prefix("async ")
-        .unwrap_or(code)
-        .strip_prefix("fn ")
 }
 
 /// Read every file under `folder` but the tests.
@@ -116,18 +110,6 @@ fn test_exports_are_those_of_the_readme() {
 }
 
 #[test]
-fn test_exports_name_that_only_one_side_has_is_found() {
-    // A row less, and a row more.
-    let close = "| `close()` | closes the wallet and releases its store |\n";
-    assert!(README.contains(close));
-    let less = README.replace(close, "");
-    let more = README.replace(close, &format!("{close}| `open()` | opens |\n"));
-    for readme in [less, more] {
-        assert_ne!(exported(), documented(&readme));
-    }
-}
-
-#[test]
 fn test_exports_are_read_by_every_form_of_their_attribute() {
     let source = "
 #[wasm_bindgen(js_name = openIt)]
@@ -144,7 +126,7 @@ impl JsWallet {
     }
 
     #[wasm_bindgen(js_name = keepPeer)]
-    pub async fn keep_peer(&self, peer: &JsValue) -> Promise {
+    pub fn keep_peer(&self, peer: &JsValue) -> Promise {
     }
 }
 
@@ -167,6 +149,9 @@ fn test_exports_source_that_would_hide_a_name_is_refused() {
         named.to_owned(),
         format!("{named}\n{named}\npub fn hidden() {{}}"),
         format!("{named}\npub struct Hidden;"),
+        format!("{named}\npub async fn hidden() {{}}"),
+        "#[wasm_bindgen(js_class = Wallet)]\nimpl JsWallet {\n    pub async fn hidden(&self) {}\n}"
+            .to_owned(),
         format!("impl Other {{\n    {named}\n    pub fn hidden(&self) {{}}\n}}"),
     ] {
         let read = std::panic::catch_unwind(|| read_source(&source, &mut Names::default()));

@@ -5,16 +5,19 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 use paykit_lib::bodies::ListEndpoint;
-use paykit_lib::periods::{AnchoredRule, Recurrence, Unit};
+use paykit_lib::periods::PeriodRef;
 use paykit_sdk::{
-    PayeeActivity, PayeeStatus, PaymentEndpointIdentifier, PaymentEndpointPayload, ReceiptDetails,
-    SentRequest,
+    PayOptions, PayeeActivity, PayeeStatus, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    ReceiptDetails, SentRequest,
 };
 use pubky_dispatch_client::testing::{Router, TestSigner, START_MS};
 
 use super::removed_app::code;
 use super::*;
-use crate::test_world::{amount, draft, invite, received, remove_app, World, BOLT11, REQUEST};
+use crate::test_world::{
+    amount, draft, invite, received, recurring_draft, remove_app, send, world, World, BOLT11,
+    REQUEST,
+};
 use crate::testing::{no_dispatch, SlowDispatch};
 
 const LIST: &str = "paykit.private_payment_list";
@@ -158,10 +161,7 @@ async fn test_driver_cancelled_request_is_over_and_its_payer_told() {
 #[tokio::test]
 async fn test_driver_recurring_request_is_not_cancelled() {
     let mut p = Payee::new().await;
-    let monthly = AnchoredRule::new(START_MS, 1, Unit::Month).unwrap();
-    let monthly = Recurrence::new(monthly, START_MS, None).unwrap();
-    let recurring = draft(amount("btc", "0.002")).with_recurrence(monthly);
-    let sent = p.driver.send_request(p.payer.identity(), recurring);
+    let sent = p.driver.send_request(p.payer.identity(), recurring_draft());
     sent.await.unwrap();
     assert_eq!(p.payer_receives().await, [REQUEST]);
     let recurring = |listed: Vec<PayeeActivity>| listed.into_iter().find(|entry| entry.recurring);
@@ -173,6 +173,38 @@ async fn test_driver_recurring_request_is_not_cancelled() {
     assert_eq!(listed.status, PayeeStatus::Requested);
     p.driver.flush().await.unwrap();
     assert!(p.payer_receives().await.is_empty());
+}
+
+#[tokio::test]
+async fn test_driver_payment_of_a_billing_period_is_credited() {
+    let (world, mut payer, _) = world().await;
+    let World {
+        mut shop,
+        shop_rail,
+        ..
+    } = world;
+    let request = send(&mut shop, payer.identity(), recurring_draft()).await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    Box::pin(payer.accept_subscription(&request)).await.unwrap();
+    let january = PeriodRef {
+        starts_at: START_MS,
+        ends_at: START_MS + 31 * 86_400_000,
+    };
+    let paid = payer.pay_period(&request, &january, PayOptions::default());
+    let attempt = Box::pin(paid).await.outcome.unwrap().attempt_id();
+    let proof = payer.payments().await.unwrap().remove(0).proof.unwrap();
+    let asked = amount("btc", "0.001");
+    shop_rail.confirm_payment(&attempt, None, asked, proof.into_members());
+
+    let driver = Driver::start(shop, TestHost::default().rail(), no_dispatch());
+    driver.receive().await.unwrap();
+    let listed = driver.payee_activity().await.unwrap().entries;
+    let recurring = listed.into_iter().find(|entry| entry.recurring).unwrap();
+    let record = recurring.periods[0].record;
+    let paid_at = driver.verify_payment(record).await.unwrap();
+    assert_eq!(paid_at, Some(START_MS));
+    let receipt = driver.confirm_payment(record, ReceiptDetails::new());
+    assert!(receipt.await.unwrap().is_some());
 }
 
 #[tokio::test]

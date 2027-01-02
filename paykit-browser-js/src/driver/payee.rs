@@ -6,10 +6,11 @@ use std::future::Future;
 
 use paykit_lib::bodies::ListEndpoint;
 use paykit_sdk::{
-    ActivityList, PayeeActivity, Paykit, PaykitError, PaymentEndpointIdentifier, ReceiptDetails,
-    Refusal, RequestDraft, RetainedPayeeReceipt, SentRequest,
+    ActivityList, PayeeActivity, Paykit, PaymentEndpointIdentifier, ReceiptDetails, RequestDraft,
+    RetainedPayeeReceipt, SentRequest,
 };
 
+use super::requests::refuse_recurring;
 use super::Driver;
 use crate::error::WalletError;
 
@@ -34,9 +35,8 @@ impl Driver<Paykit> {
     ///
     /// # Errors
     ///
-    /// As [`Self::call`], and `not_found` for a recurring request, for which nothing was sent: the
-    /// package has none to show, and a cancellation would end the whole subscription. While the
-    /// records aren't listed they are listed first ([`Paykit::sent_request_is_recurring`]), and
+    /// As [`Self::call`], and `not_found` for a recurring request, for which nothing was sent. While
+    /// the records aren't listed they are listed first ([`Paykit::sent_request_is_recurring`]), and
     /// `records_not_listed` says that they couldn't be.
     pub fn cancel_sent_request(
         &self,
@@ -45,9 +45,7 @@ impl Driver<Paykit> {
     ) -> impl Future<Output = Result<String, WalletError>> + Send {
         self.call(move |wallet| {
             Box::pin(async move {
-                if wallet.sent_request_is_recurring(&record).await? {
-                    return Err(PaykitError::from(Refusal::NotFound).into());
-                }
+                refuse_recurring(wallet.sent_request_is_recurring(&record).await?)?;
                 Ok(wallet.cancel_sent_request(&record, reason).await?)
             })
         })

@@ -421,6 +421,16 @@ pub(crate) async fn pay_unreadable_payee() -> PayResult {
     Box::pin(wallet.pay_without_request(payment)).await
 }
 
+/// Have the wallet of `driver` send nothing inside its calls from now on, as outside of tests
+/// ([`Paykit::send_apart`]).
+pub(crate) async fn send_apart(driver: &Driver) {
+    let apart = driver.call(|wallet| {
+        wallet.send_apart(true);
+        Box::pin(async { Ok(()) })
+    });
+    apart.await.unwrap();
+}
+
 /// A call made on the Dispatch client itself, which the Dispatch answers.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn invite(driver: &Driver) -> impl Future<Output = Result<(), WalletError>> + Send {

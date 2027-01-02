@@ -11,10 +11,7 @@ use super::request::{deadline_ms, side_name, ConversionView};
 use super::{case_name, identifiers, json_text, ActivityListView, AmountView, RequestIdView};
 use crate::input::{bytes_text, pubky_id_text, WholeNumber};
 
-/// A Payment Request that was sent. Never send a second one for it, whatever its `delivery`: a
-/// `Queued` message is tried right after the call. If the payer can't be reached then, a later `flush`
-/// tries it again. A `Kept` request is recorded by the next read of the feed that reaches the
-/// Dispatch, and its message goes after that.
+/// A Payment Request that was sent. Never send a second one for it, whatever its `delivery`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SentRequestView {

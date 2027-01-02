@@ -4,7 +4,7 @@
 use super::*;
 use crate::driver::Driver;
 use crate::test_world::{
-    self, ask_to_pay, invite, kinds, received, send_request, World, REJECTION, REQUEST,
+    self, ask_to_pay, invite, kinds, received, send_apart, send_request, World, REJECTION, REQUEST,
 };
 use crate::testing::{SlowDispatch, SlowHomeserver, TestHost, TestRuntime};
 use paykit_sdk::{AppEnv, PayOptions, Refusal, RequestRef, RequestStatus};
@@ -57,11 +57,7 @@ impl Payer {
     async fn reopen_on(&mut self, env: AppEnv) {
         self.driver.close().await.unwrap();
         self.driver = self.host.load(env, self.app).await;
-        let apart = self.driver.call(|wallet| {
-            wallet.send_apart(true);
-            Box::pin(async { Ok(()) })
-        });
-        apart.await.unwrap();
+        send_apart(&self.driver).await;
     }
 
     fn hold(&self, held: bool) {

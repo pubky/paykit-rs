@@ -8,7 +8,7 @@ use pubky_dispatch_client::transport::BoxFuture;
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
 
-use super::{argument, entries, nothing, plain, promise, with, SharedRefusals};
+use super::{argument, entries, nothing, plain, promise, pubky_id_of, with, SharedRefusals};
 use crate::driver::{Driver, PeerOutcome};
 use crate::error::WalletError;
 use crate::feed::FeedRead;
@@ -60,11 +60,8 @@ mod payments;
 ///
 /// # Asking for a payment
 ///
-/// The page saves the order with a `paymentReference` of its own, and then calls `sendRequest` once.
-/// After a `receive`, `payeeActivity` shows how the request stands. Once it shows `ProofReceived`,
-/// `confirmPayment` credits the payment and sends the payer a receipt. Only the `status` `Receipted`
-/// says that a payment is credited. The docs of `sendRequest` say when the page must not ask again,
-/// and those of `confirmPayment` what it never confirms by itself.
+/// The page calls `sendRequest` once for an order, follows the request with `payeeActivity`, and has
+/// its payment credited with `confirmPayment`: the docs of each say what the page must not do.
 ///
 /// # Events
 ///
@@ -147,7 +144,7 @@ impl JsWallet {
     /// asks no service.
     #[wasm_bindgen(js_name = keptPeer)]
     pub fn kept_peer(&self, peer: &JsValue) -> Promise {
-        let call = peer_of(peer).map(|peer| {
+        let call = pubky_id_of(peer, "peer").map(|peer| {
             self.driver
                 .read(move |wallet| Box::pin(async move { Ok(wallet.kept_peer(&peer).await?) }))
         });
@@ -157,7 +154,7 @@ impl JsWallet {
     /// Add `peer` as a contact. For several contacts, call `keepPeers` once.
     #[wasm_bindgen(js_name = keepPeer)]
     pub fn keep_peer(&self, peer: &JsValue) -> Promise {
-        let call = peer_of(peer).map(|peer| {
+        let call = pubky_id_of(peer, "peer").map(|peer| {
             self.driver
                 .call(move |wallet| Box::pin(async move { Ok(wallet.keep_peer(&peer).await?) }))
         });
@@ -190,7 +187,7 @@ impl JsWallet {
     /// Remove `peer` as a contact. A grant to reply stays, until `removeReply`.
     #[wasm_bindgen(js_name = removeKeptPeer)]
     pub fn remove_kept_peer(&self, peer: &JsValue) -> Promise {
-        let call = peer_of(peer).map(|peer| {
+        let call = pubky_id_of(peer, "peer").map(|peer| {
             self.driver.call(move |wallet| {
                 Box::pin(async move {
                     let contacts = wallet.manage_contacts().await?;
@@ -204,7 +201,7 @@ impl JsWallet {
     /// Remove the grant of `peer` to reply. A contact stays one, until `removeKeptPeer`.
     #[wasm_bindgen(js_name = removeReply)]
     pub fn remove_reply(&self, peer: &JsValue) -> Promise {
-        let call = peer_of(peer).map(|peer| {
+        let call = pubky_id_of(peer, "peer").map(|peer| {
             self.driver.call(move |wallet| {
                 Box::pin(async move {
                     let contacts = wallet.manage_contacts().await?;
@@ -217,7 +214,7 @@ impl JsWallet {
 
     /// Block `peer`, which also holds every automatic payment to them.
     pub fn block(&self, peer: &JsValue) -> Promise {
-        let call = peer_of(peer).map(|peer| {
+        let call = pubky_id_of(peer, "peer").map(|peer| {
             self.driver
                 .call(move |wallet| Box::pin(async move { Ok(wallet.block(&peer).await?) }))
         });
@@ -226,7 +223,7 @@ impl JsWallet {
 
     /// Unblock `peer`.
     pub fn unblock(&self, peer: &JsValue) -> Promise {
-        let call = peer_of(peer).map(|peer| {
+        let call = pubky_id_of(peer, "peer").map(|peer| {
             self.driver
                 .call(move |wallet| Box::pin(async move { Ok(wallet.unblock(&peer).await?) }))
         });
@@ -375,10 +372,6 @@ impl JsWallet {
             plain(|told: Option<_>| told.map(MessageDeliveryView::from)),
         )
     }
-}
-
-fn peer_of(peer: &JsValue) -> Result<[u8; 32], WalletError> {
-    input::pubky_id(&argument(peer, "peer")?, "peer")
 }
 
 /// The reason the user gives with an answer, a string or left out.

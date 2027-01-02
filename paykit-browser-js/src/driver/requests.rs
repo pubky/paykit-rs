@@ -144,11 +144,17 @@ impl Driver<Paykit> {
     }
 }
 
-/// `request`, if it is a one-time one. A recurring one is `not_found`: the package has none to show,
-/// so no answer to one may come from here either. Its cancellation would end the whole subscription.
+/// `request`, if it is a one-time one ([`refuse_recurring`]).
 fn one_time(request: RequestView) -> Result<RequestView, WalletError> {
-    if request.recurring {
+    refuse_recurring(request.recurring)?;
+    Ok(request)
+}
+
+/// Refuse a `recurring` request as `not_found`: the package has none to show, so nothing that ends
+/// one may come from here either. Its cancellation would end the whole subscription.
+pub(super) fn refuse_recurring(recurring: bool) -> Result<(), WalletError> {
+    if recurring {
         return Err(PaykitError::from(Refusal::NotFound).into());
     }
-    Ok(request)
+    Ok(())
 }

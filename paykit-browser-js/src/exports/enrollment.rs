@@ -28,7 +28,7 @@ use wasm_bindgen::JsValue;
 use zeroize::Zeroizing;
 
 use super::wallet::JsWallet;
-use super::{argument, entries, json, member, nothing, plain, promise};
+use super::{argument, entries, json, member, nothing, plain, promise, pubky_id_of};
 use crate::driver::Driver;
 use crate::enrollment::Enrollment;
 use crate::error::WalletError;
@@ -137,7 +137,7 @@ fn accept(
         Ok((
             store?,
             reference_of(reference)?,
-            input::pubky_id(&argument(identity, "identity")?, "identity")?,
+            pubky_id_of(identity, "identity")?,
             input::bytes(&argument(claim, "claim")?, "claim")?,
         ))
     };

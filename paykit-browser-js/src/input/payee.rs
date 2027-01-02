@@ -63,6 +63,8 @@ struct Endpoint {
 }
 
 /// The choices of a credit.
+// Its confirmations are no `ref` of a refusal: neither refusal names the record it is about, so a `ref`
+// could be passed with another payment.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ReceiptOptions {
@@ -111,14 +113,8 @@ pub fn request_draft(json: &str) -> Result<RequestDraft, WalletError> {
     );
     draft.proposal_expires_at_ms = time(given.proposal_expires_at_ms, "proposalExpiresAtMs")?;
     draft.payment_deadline_ms = time(given.payment_deadline_ms, "paymentDeadlineMs")?;
-    if let Some(accepted) = given.accepted_endpoint_identifiers {
-        let accepted = accepted
-            .iter()
-            .map(|id| PaymentEndpointIdentifier::new(id))
-            .collect::<Result<_, _>>()
-            .map_err(|_| invalid("acceptedEndpointIdentifiers"))?;
-        draft = draft.with_accepted_endpoint_identifiers(accepted);
-    }
+    let accepted = given.accepted_endpoint_identifiers;
+    draft.accepted_endpoint_identifiers = accepted.map(identifiers).transpose()?;
     draft.conversion = given.conversion.map(fixed_rates).transpose()?;
     draft.metadata = given.metadata_json.as_deref().map(metadata).transpose()?;
     draft.invite_code = given.invite_code;
@@ -132,16 +128,10 @@ pub fn request_draft(json: &str) -> Result<RequestDraft, WalletError> {
 ///   request;
 /// - `paymentReference`: the user's reference for a payment without a request. A receipt of a request
 ///   has the request's, and refuses one here;
-/// - `maybeCreditedConfirmed`: `true` once the user confirmed what `maybe_credited` says, that this
-///   payment may be credited already;
-/// - `unmarkedCreditConfirmed`: `true` once the user confirmed what `settlement_bucket_full` says,
-///   that the credit can't be marked, so the payment may be credited again later.
+/// - `maybeCreditedConfirmed`: `true` once the user confirmed a credit refused as `maybe_credited`;
+/// - `unmarkedCreditConfirmed`: `true` once they confirmed one refused as `settlement_bucket_full`.
 ///
-/// Each confirmation lifts only the check of its own refusal, and holds for the one record it is
-/// given with. One credit can need both. Nothing confirms both at once.
-///
-/// They are members of their own, and no `ref` of a refusal: neither refusal names the record it is
-/// about, so a `ref` could be passed with another payment.
+/// The docs of `confirmPayment` say when a page may pass these two.
 ///
 /// # Errors
 ///
@@ -208,6 +198,12 @@ fn time(given: Option<Value>, field: &'static str) -> Result<Option<u64>, Wallet
 /// The metadata of a message, from the JSON text of an object.
 fn metadata(json: &str) -> Result<Map<String, Value>, WalletError> {
     opaque::metadata(json.as_bytes()).map_err(|_| invalid("metadataJson"))
+}
+
+fn identifiers(given: Vec<String>) -> Result<Vec<PaymentEndpointIdentifier>, WalletError> {
+    let identifiers = given.iter().map(|id| PaymentEndpointIdentifier::new(id));
+    let identifiers: Result<_, _> = identifiers.collect();
+    identifiers.map_err(|_| invalid("acceptedEndpointIdentifiers"))
 }
 
 fn payment_reference(text: &str) -> Result<PaymentReference, WalletError> {

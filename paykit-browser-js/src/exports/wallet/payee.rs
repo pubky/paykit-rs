@@ -5,7 +5,7 @@ use paykit_sdk::RetainedPayeeReceipt;
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::JsValue;
 
-use super::super::{argument, json, nothing, plain};
+use super::super::{argument, json, nothing, plain, pubky_id_of};
 use super::{reason_of, JsWallet};
 use crate::error::WalletError;
 use crate::input;
@@ -25,9 +25,10 @@ impl JsWallet {
     ///
     /// **Once it resolved, the request is made. Never send a second one for it, whatever `delivery`
     /// says**: the payer could pay both. The wallet delivers it with no further call while it is
-    /// open, and `flush` tries it once more. One whose `delivery` is `Kept` waits for the Dispatch: it
-    /// goes by itself once a `receive` succeeds. If the wallet was closed before that, call `flush`
-    /// after the first `receive` that succeeds. A payer whom the user blocks gets nothing.
+    /// open, and `flush` tries it once more. One whose `delivery` is `Kept` waits for the Dispatch, and
+    /// goes by itself once a `receive` succeeds. What an earlier page left goes with the `flush` that
+    /// follows each opening of the wallet, as the README says. A payer whom the user blocks gets
+    /// nothing.
     ///
     /// # When it rejects
     ///
@@ -46,10 +47,7 @@ impl JsWallet {
     /// **The package never sends a request again by itself, and the page must not either.**
     #[wasm_bindgen(js_name = sendRequest)]
     pub fn send_request(&self, to: &JsValue, draft: &JsValue) -> Promise {
-        let read = || {
-            let to = input::pubky_id(&argument(to, "to")?, "to")?;
-            Ok((to, input::request_draft(&json(draft))?))
-        };
+        let read = || Ok((pubky_id_of(to, "to")?, input::request_draft(&json(draft))?));
         let call = read().map(|(to, draft)| self.driver.send_request(to, draft));
         self.promise(call, plain(SentRequestView::from))
     }
@@ -96,8 +94,8 @@ impl JsWallet {
     /// was made, in Unix milliseconds by the payment method, or with `null`.
     ///
     /// A time doesn't promise that `confirmPayment` credits the payment. The call can add a notice,
-    /// `CreditNeedsUser` or `SettlementBucketFull`, for a payment that isn't credited by itself. What `null` means, and when
-    /// this rejects, is in the docs of `confirmPayment`.
+    /// `CreditNeedsUser` or `SettlementBucketFull`, for a payment that isn't credited by itself. The
+    /// docs of `confirmPayment` say which `record` this takes, what `null` means, and when it rejects.
     #[wasm_bindgen(js_name = verifyPayment)]
     pub fn verify_payment(&self, record: &JsValue) -> Promise {
         let call = record_of(record).map(|record| self.driver.verify_payment(record));
@@ -113,6 +111,10 @@ impl JsWallet {
     ///
     /// A payment is credited once. To call this again is safe, also after a call that got no answer:
     /// it resolves with the ID of the receipt there is, also if another app of the user issued it.
+    ///
+    /// `record` is that of an entry of `payeeActivity`, or one that a notice names. That can be the
+    /// record of a Billing Period of a recurring request, and its payment is credited too: only the
+    /// calls that would end a recurring request refuse it.
     ///
     /// `options` is an object, `{}` at first: what
     /// [`receipt_options`](crate::input::receipt_options) reads.
@@ -192,7 +194,7 @@ impl JsWallet {
     pub fn publish_list_to(&self, recipient: &JsValue, endpoints: &JsValue) -> Promise {
         let read = || {
             Ok((
-                recipient_of(recipient)?,
+                pubky_id_of(recipient, "recipient")?,
                 input::private_list(&json(endpoints))?,
             ))
         };
@@ -209,8 +211,8 @@ impl JsWallet {
     /// watching its endpoints, and use none of them for anyone else.
     #[wasm_bindgen(js_name = withdrawListFrom)]
     pub fn withdraw_list_from(&self, recipient: &JsValue) -> Promise {
-        let call =
-            recipient_of(recipient).map(|recipient| self.driver.withdraw_list_from(recipient));
+        let call = pubky_id_of(recipient, "recipient")
+            .map(|recipient| self.driver.withdraw_list_from(recipient));
         self.promise(call, nothing)
     }
 }
@@ -218,10 +220,6 @@ impl JsWallet {
 /// The key of an activity record.
 fn record_of(record: &JsValue) -> Result<[u8; 32], WalletError> {
     input::fixed_bytes(&argument(record, "record")?, "record")
-}
-
-fn recipient_of(recipient: &JsValue) -> Result<[u8; 32], WalletError> {
-    input::pubky_id(&argument(recipient, "recipient")?, "recipient")
 }
 
 #[cfg(test)]
