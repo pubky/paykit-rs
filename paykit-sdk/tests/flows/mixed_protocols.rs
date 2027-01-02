@@ -6,8 +6,8 @@ use paykit_sdk::{
     AppScopes, Paykit, PaykitBackup, PaykitConfig, PaykitProtocol, Rail, RequestedScopes,
 };
 use pubky_dispatch_client::app::{
-    App, AppBackup, AppError, Effect, LocalWrite, MissedEntries, Outcome, Protocol, ProtocolSet,
-    ReceiveContext, ReceivedMessage, Refusal, ResendNeeded, StoreFailure,
+    App, AppBackup, AppError, AppEvent, Effect, EventId, LocalWrite, MissedEntries, Outcome,
+    Protocol, ProtocolSet, ReceiveContext, ReceivedMessage, Refusal, ResendNeeded, StoreFailure,
 };
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
@@ -15,7 +15,7 @@ use pubky_dispatch_client::testing::{AppSpec, Seeds, TestIdentity, TestSigner};
 use pubky_dispatch_core::message::Message;
 use pubky_dispatch_core::records::AppCert;
 
-use crate::common::{store, FinishRestore, World, ALICE_ORIGIN};
+use crate::common::{draft, request_from, store, FinishRestore, World, ALICE_ORIGIN};
 
 struct Chat;
 
@@ -1600,4 +1600,56 @@ async fn restored_and_read(w: &World) -> Paykit {
     crate::common::finish_listing(&mut app).await;
     assert!(app.app().reconcile_mode());
     app
+}
+
+#[tokio::test]
+async fn test_mixed_protocols_acknowledged_event_goes_and_a_later_one_still_comes() {
+    let w = world();
+    let mut wallet = mixed(&w, "mixed", store()).await;
+    wallet.receive(None).await.unwrap();
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut shop = w.shop().await;
+    let mut given_up = Vec::new();
+    for value in ["1", "2"] {
+        let request = draft(value, w.clock.now_ms());
+        let request = request_from(&mut shop, w.alice_id(), request).await;
+        wallet.receive(None).await.unwrap();
+        // The end of its rejection is an event.
+        wallet.app_mut().hold_queued(&w.bob_id()).await.unwrap();
+        given_up.push(wallet.reject_request(&request, None).await.unwrap());
+        wallet.app_mut().withdraw_queued(&w.bob_id()).await.unwrap();
+    }
+    async fn ends(wallet: &mut Paykit) -> Vec<(String, EventId)> {
+        let events = wallet.unacknowledged_events().await.unwrap();
+        let ends = events.into_iter().filter_map(|event| match &event {
+            AppEvent::MessageUndelivered { msg_id, .. } => Some((msg_id.clone(), event.id()?)),
+            _ => None,
+        });
+        ends.collect()
+    }
+    let told = ends(&mut wallet).await;
+    let messages: Vec<&String> = told.iter().map(|(message, _)| message).collect();
+    assert_eq!(messages, given_up.iter().collect::<Vec<_>>());
+    wallet.acknowledge_events(told[0].1).await.unwrap();
+    assert_eq!(ends(&mut wallet).await, told[1..]);
+    wallet.acknowledge_events(told[1].1).await.unwrap();
+    assert_eq!(ends(&mut wallet).await, []);
+}
+
+#[tokio::test]
+async fn test_mixed_protocols_paykit_acknowledges_for_itself_alone() {
+    let w = world();
+    let backup = {
+        let mut original = mixed(&w, "mixed", store()).await;
+        original.app_mut().invite(&w.bob_id()).await.unwrap();
+        original.receive(None).await.unwrap();
+        original.backup().await.unwrap()
+    };
+    let mut app = restored_mixed(&w, &backup).await;
+    // What a restore tells is for every protocol of the app.
+    let told = app.unacknowledged_events().await.unwrap();
+    let id = told.iter().rev().find_map(AppEvent::id).unwrap();
+    assert_eq!(app.app().event_owners(id).unwrap(), ["paykit", "chat"]);
+    app.acknowledge_events(id).await.unwrap();
+    assert_eq!(app.app().event_owners(id).unwrap(), ["chat"]);
 }

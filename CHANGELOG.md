@@ -16,6 +16,13 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `handoff_cases` lists what the rail must answer about a handoff in each situation, and `payment`
   makes the `RailPayment` to call its `pay` with. It needs the feature `test-support`.
 
+### Messages and events
+
+- In Rust, `Paykit::acknowledge_events` acknowledges the duty events up to one for Paykit. Before, a
+  host passed the name `"paykit"` to `App::ack_events_for`, which still works.
+- In Rust, `delivery_code` gives the stable code of the failure that `MessageDelivery::Queued` or
+  `MessageDelivery::Failed` keeps as text, as the Kotlin and Swift bindings show it.
+
 ### Browser
 
 - The new crate `paykit-browser-js` is the start of a package for JavaScript in a browser. It enrolls

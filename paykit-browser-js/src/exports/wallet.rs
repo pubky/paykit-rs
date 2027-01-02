@@ -253,9 +253,7 @@ impl JsWallet {
         let through = argument(through, "through").and_then(|id| input::event_id(&id, "through"));
         let call = through.map(|through| {
             self.driver.tidy(move |wallet| {
-                Box::pin(
-                    async move { Ok(wallet.app_mut().ack_events_for("paykit", through).await?) },
-                )
+                Box::pin(async move { Ok(wallet.acknowledge_events(through).await?) })
             })
         });
         self.promise(call, nothing)

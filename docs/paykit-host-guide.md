@@ -2400,7 +2400,7 @@ repeat its duties. A cancelled Swift task still gets its report. Acknowledging a
 receive that failed or whose report was lost, read and retain committed duties from
 `wallet.unacknowledged_events()` before the next acknowledgement, and show them.
 Wait for a later successful `receive` so the SDK can process its duties, then
-acknowledge for `"paykit"` with `App::ack_events_for` up to the last duty in
+acknowledge with `Paykit::acknowledge_events` up to the last duty in
 that successful report. One duty waits: an `AppEvent::StoredEntryDropped` for
 `WaitingReason::Admission` that is still unacknowledged after that `receive` isn't
 counted yet, because the 64 losses of dropped messages the app keeps are full.

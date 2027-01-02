@@ -1,7 +1,6 @@
 //! Where a message this app sent stands (Dispatch spec 11).
 
-use paykit_sdk::MessageDelivery;
-use pubky_dispatch_core::http::ErrorCode;
+use paykit_sdk::{delivery_code, MessageDelivery};
 use serde::Serialize;
 
 use crate::input::{bytes_text, WholeNumber};
@@ -85,44 +84,6 @@ impl From<MessageDelivery> for MessageDeliveryView {
                 failed_at_ms: failed_at_ms.into(),
             },
             _ => Self::Other,
-        }
-    }
-}
-
-/// The code of a delivery failure. The client keeps a failure only as text, which can hold what the
-/// service said after its error code (`<status> <name>`, Dispatch wire 7.6), so no text of it is
-/// passed on: one that names no code this version knows is `unknown`.
-fn delivery_code(error: &str) -> &'static str {
-    match error {
-        "the batch carrying it was dropped" => "batch_dropped",
-        "not sealed" => "not_sealed",
-        "timed out" => "timeout",
-        _ => {
-            let error = error
-                .strip_prefix("the batch carrying it was refused: ")
-                .unwrap_or(error);
-            let header = error.split_once(':').map_or(error, |(header, _)| header);
-            let checked = |name: &str, status: &str| {
-                ErrorCode::parse(name)
-                    .filter(|code| Some(code.status()) == status.parse::<u16>().ok())
-            };
-            // `<status> <name> before the body was read (status <status>)`: both statuses
-            // name the same answer.
-            if let Some((answer, status)) = header
-                .strip_suffix(')')
-                .and_then(|s| s.split_once(" before the body was read (status "))
-            {
-                return answer
-                    .split_once(' ')
-                    .filter(|(named, _)| *named == status)
-                    .and_then(|(_, name)| checked(name, status))
-                    .map_or("unknown", ErrorCode::as_str);
-            }
-            let code = match header.split_once(' ') {
-                Some((status, name)) => checked(name, status),
-                None => ErrorCode::parse(header),
-            };
-            code.map_or("unknown", ErrorCode::as_str)
         }
     }
 }

@@ -350,9 +350,8 @@ pub(crate) async fn unacknowledged(driver: &Driver) -> Vec<AppEvent> {
 /// Acknowledge every event up to `last`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn acknowledge(driver: &Driver, last: EventId) {
-    let acknowledged = driver.tidy(move |wallet| {
-        Box::pin(async move { Ok(wallet.app_mut().ack_events_for("paykit", last).await?) })
-    });
+    let acknowledged = driver
+        .tidy(move |wallet| Box::pin(async move { Ok(wallet.acknowledge_events(last).await?) }));
     acknowledged.await.unwrap();
 }
 

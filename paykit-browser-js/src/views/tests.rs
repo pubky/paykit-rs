@@ -551,9 +551,9 @@ fn test_views_delivery_has_its_state_and_times() {
         (
             MessageDelivery::Queued {
                 tries: 2,
-                last_error: Some("timed out".into()),
+                last_error: Some("429 rate_limited: outside text".into()),
             },
-            json!({"kind": "Queued", "tries": 2, "lastError": "timeout"}),
+            json!({"kind": "Queued", "tries": 2, "lastError": "rate_limited"}),
         ),
         (
             MessageDelivery::Queued {
@@ -589,60 +589,6 @@ fn test_views_delivery_has_its_state_and_times() {
         ),
     ] {
         assert_eq!(json_of(MessageDeliveryView::from(delivery)), expected);
-    }
-}
-
-#[test]
-fn test_views_delivery_failure_is_a_code_as_in_the_other_bindings() {
-    const KNOWN: [(&str, &str); 9] = [
-        ("the batch carrying it was dropped", "batch_dropped"),
-        ("not sealed", "not_sealed"),
-        ("timed out", "timeout"),
-        ("429 rate_limited: outside text", "rate_limited"),
-        ("rate_limited", "rate_limited"),
-        ("rate_limited: outside text", "rate_limited"),
-        (
-            "the batch carrying it was refused: 429 rate_limited: outside text",
-            "rate_limited",
-        ),
-        (
-            "the batch carrying it was refused: rate_limited",
-            "rate_limited",
-        ),
-        (
-            "429 rate_limited before the body was read (status 429): outside text",
-            "rate_limited",
-        ),
-    ];
-    const UNKNOWN: [&str; 11] = [
-        "",
-        "outside text",
-        "outside: rate_limited",
-        "500 rate_limited",
-        "x rate_limited",
-        "429 a_later_code: outside text",
-        "429 rate_limited outside text",
-        "500 rate_limited before the body was read (status 429)",
-        "429 rate_limited before the body was read (status 500)",
-        "500 rate_limited before the body was read (status 500)",
-        "rate_limited before the body was read (status 429)",
-    ];
-    for (text, code) in KNOWN
-        .into_iter()
-        .chain(UNKNOWN.map(|text| (text, "unknown")))
-    {
-        let queued = || MessageDelivery::Queued {
-            tries: 1,
-            last_error: Some(text.into()),
-        };
-        let view = json_of(MessageDeliveryView::from(queued()));
-        assert_eq!(view["lastError"], code, "{text}");
-        let other = paykit::MessageDelivery::from(queued());
-        let expected = paykit::MessageDelivery::Queued {
-            tries: 1,
-            last_error: Some(code.into()),
-        };
-        assert_eq!(other, expected, "{text}");
     }
 }
 
