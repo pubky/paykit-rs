@@ -10,6 +10,7 @@ use paykit_sdk::{PaykitError, RailError, Refusal};
 use std::collections::HashMap;
 use tokio::task::JoinHandle;
 
+mod payee;
 mod payee_turns;
 mod payments;
 mod peers;

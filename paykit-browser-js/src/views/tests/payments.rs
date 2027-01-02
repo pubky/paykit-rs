@@ -29,10 +29,6 @@ fn request_json(request: RequestView) -> Value {
     json_of(OneTimeRequestView::new(request, |_| None))
 }
 
-fn object(value: Value) -> serde_json::Map<String, Value> {
-    value.as_object().unwrap().clone()
-}
-
 /// A world whose request is paid, with the payee's receipt received. With it, the payment as the
 /// journal has it, whose proof stands for the text of the method's proof.
 async fn with_receipt() -> (World, Paykit, PaymentView) {
@@ -41,19 +37,12 @@ async fn with_receipt() -> (World, Paykit, PaymentView) {
     let attempt = paid.outcome.unwrap().attempt_id();
     let payment = wallet.payments().await.unwrap().remove(0);
     let proof = payment.proof.clone().unwrap().into_members();
-    let details = ReceiptDetails::new().with_metadata(object(metadata()));
+    let details = ReceiptDetails::new().with_metadata(metadata());
     world.confirm_payment(&attempt, proof, details).await;
     Box::pin(wallet.receive(None)).await.unwrap();
     let payment = wallet.payments().await.unwrap().remove(0);
     (world, wallet, payment)
 }
-
-/// Metadata with a number that JavaScript would round.
-fn metadata() -> Value {
-    json!({"order": 9_007_199_254_740_993_u64})
-}
-
-const METADATA: &str = r#"{"order":9007199254740993}"#;
 
 fn period() -> PeriodRef {
     PeriodRef {
@@ -88,7 +77,7 @@ async fn test_views_request_has_every_member() {
     request.accepted_endpoint_identifiers =
         Some(vec![PaymentEndpointIdentifier::new(BOLT11).unwrap()]);
     request.conversion = Some(Conversion::PerPeriod);
-    request.metadata = Some(object(metadata()));
+    request.metadata = Some(metadata());
     request.status = RequestStatus::Cancelled;
     request.stop_reason = Some("sold out".into());
     request.stopped_by = Some(StoppedBy::Payee);

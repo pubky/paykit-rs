@@ -2,20 +2,19 @@
 //! choices of a payment and of its preview, a hold to release, and an outcome to acknowledge.
 
 use paykit_sdk::{
-    payload_hash, AttemptId, HeldRequest, PayOptions, PayOutcome, PaymentAmount,
-    PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentMode, Refusal, RequestRef,
-    UserConfirmed,
+    payload_hash, AttemptId, HeldRequest, PayOptions, PayOutcome, PaymentEndpointIdentifier,
+    PaymentEndpointPayload, PaymentMode, Refusal, RequestRef, UserConfirmed,
 };
 use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::object::{members, object};
-use super::{amount, fixed_bytes, pubky_id};
+use super::object::{amount, invalid, members, object, required};
+use super::{fixed_bytes, pubky_id};
 use crate::error::WalletError;
 use crate::refusals::Refusals;
 use crate::views::payment::{PaymentOutcomeCase, PaymentOutcomeView};
-use crate::views::{AmountView, RequestIdView};
+use crate::views::RequestIdView;
 
 /// The choices of a payment made by hand.
 #[derive(Deserialize)]
@@ -95,7 +94,7 @@ pub fn payment_options(json: &str, refusals: &Refusals) -> Result<PayOptions, Wa
     let identifier = required(shown.identifier, "identifier")?;
     let payload = required(shown.payload, "payload")?;
     let hash = required(shown.payload_hash, "payloadHash")?;
-    let amount = required(shown.amount, "amount")?;
+    let shown_amount = required(shown.amount, "amount")?;
     let public_endpoints = required(shown.public_endpoints, "publicEndpoints")?;
     required(shown.confirmations, "confirmations")?;
 
@@ -118,7 +117,7 @@ pub fn payment_options(json: &str, refusals: &Refusals) -> Result<PayOptions, Wa
             PaymentEndpointIdentifier::new(&identifier).map_err(|_| invalid("identifier"))?,
         )
         .with_expected_payload_hash(hash)
-        .with_expected_amount(shown_amount(amount)?))
+        .with_expected_amount(amount(shown_amount, "amount")?))
 }
 
 /// The choices of a preview, from the JSON text of the `options` of `requestDestinationPreview`. A
@@ -222,20 +221,6 @@ fn choices(
         }
     }
     Ok(options)
-}
-
-/// The member `field` of an object, which has to be there.
-fn required<T>(given: Option<T>, field: &'static str) -> Result<T, WalletError> {
-    given.ok_or(invalid(field))
-}
-
-fn shown_amount(given: Map<String, Value>) -> Result<PaymentAmount, WalletError> {
-    let given: AmountView = members(given).ok_or(invalid("amount"))?;
-    amount(&given.asset, &given.value, "amount")
-}
-
-fn invalid(field: &'static str) -> WalletError {
-    WalletError::InvalidInput { field }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

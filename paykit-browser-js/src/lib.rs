@@ -6,8 +6,8 @@
 //!
 //! - [`error`]: what a failed call means for the host, by the same cases and codes as the Swift
 //!   and Kotlin bindings (`paykit-ffi`);
-//! - [`input`]: how IDs, amounts and whole numbers are written in JavaScript, and the options of a
-//!   payment and of its preview;
+//! - [`input`]: how IDs, amounts and whole numbers are written in JavaScript, the options of a
+//!   payment and of its preview, and what a payee passes: a request, a credit's options, a list;
 //! - [`views`]: the shapes of what a page gets, such as a request, a payment or an error;
 //! - [`refusals`]: the refusals a page was shown, kept for the user to confirm;
 //! - [`enrollment`]: an app's request, its approval and its join, kept in the host's store;

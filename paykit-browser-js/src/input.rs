@@ -13,6 +13,10 @@
 //! it can't have, so that no misspelled member is ignored, and its `null` is as good as a member
 //! left out. Only an outcome to acknowledge is taken exactly as the page got it. An error names the
 //! field and never repeats its contents.
+//!
+//! The two times of a request the user sends are the exception to `null`, which is refused there:
+//! JSON writes it for `NaN` and for an invalid `Date`, and the request would go out with no time limit
+//! where its sender meant one.
 
 use paykit_sdk::{Asset, Decimal, PaymentAmount};
 use pubky_dispatch_client::app::EventId;
@@ -21,10 +25,13 @@ use serde::{Serialize, Serializer};
 
 use crate::error::WalletError;
 
+mod metadata;
 mod object;
+mod payee;
 mod payment;
 mod scopes;
 
+pub use payee::{private_list, receipt_options, request_draft};
 pub use payment::{
     attempt_id, held_request, payment_options, payment_outcome, preview_options, request_id,
 };
