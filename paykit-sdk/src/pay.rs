@@ -8459,7 +8459,8 @@ impl Paykit {
     /// spec Section 5). The reads this call makes take time, so the deadline is judged after
     /// them, by the service time then, with nothing awaited between that and the payment
     /// method's call. From the deadline on the attempt is written `failed` and refused as
-    /// [`Refusal::AttemptFailed`] over [`Refusal::DeadlinePassed`]; nothing is paid.
+    /// [`Refusal::AttemptFailed`] over [`Refusal::DeadlinePassed`]; nothing is paid. A hold
+    /// found before that check leaves the attempt waiting, as it does without a deadline.
     pub async fn fund_staged_attempt_before(
         &mut self,
         attempt_id: AttemptId,

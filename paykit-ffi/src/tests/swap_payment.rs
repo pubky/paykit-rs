@@ -1983,6 +1983,20 @@ fn test_swap_payment_is_not_funded_when_its_time_runs_out_while_the_record_is_re
     });
 }
 
+/// The first claim read from here on takes `ms`: funding reads it only once its evidence is
+/// written.
+fn slow_claim_read(world: &World, ms: u64) {
+    let (clock, slow) = (world.clock().clone(), AtomicBool::new(true));
+    world.distort(move |request, _| {
+        if request.method == "GET"
+            && request.url().contains("/claims")
+            && slow.swap(false, Ordering::SeqCst)
+        {
+            clock.advance_ms(ms);
+        }
+    });
+}
+
 /// The funding deadline is judged again after the reads before the handoff: one that passes
 /// during them starts no payment, though funding was recorded as started in time, and one still
 /// ahead after them changes nothing (swap spec Section 5, "Funding deadline").
@@ -2001,16 +2015,7 @@ fn test_swap_payment_is_not_funded_when_the_deadline_passes_right_before_the_han
                 buyer
                     .put(|record| record["contract"]["accepted_at"] = json!(rfc3339(accepted_ms)))
                     .await?;
-                // The claim is read only once the funding evidence is written.
-                let (clock, slow) = (world.clock().clone(), AtomicBool::new(true));
-                world.distort(move |request, _| {
-                    if request.method == "GET"
-                        && request.url().contains("/claims")
-                        && slow.swap(false, Ordering::SeqCst)
-                    {
-                        clock.advance_ms(slow_ms);
-                    }
-                });
+                slow_claim_read(world, slow_ms);
                 assert_eq!(ended(buyer.fund(world, &attempt).await)?, told);
                 let record = buyer.read().await?;
                 assert!(record.funding_started || record.observed.funding_txid.is_some());
@@ -2028,6 +2033,39 @@ fn test_swap_payment_is_not_funded_when_the_deadline_passes_right_before_the_han
                 Ok(())
             });
         }
+    }
+}
+
+/// So is a submarine invoice's life, where it runs short before the funding deadline (swap spec
+/// Section 5, "Submarine invoice lifetime").
+#[test]
+fn test_swap_payment_is_not_funded_when_the_invoice_runs_short_right_before_the_handoff() {
+    for (slow_ms, told) in [
+        (30_000, ("funded", "paid")),
+        (90_000, ("unfunded", "failed")),
+    ] {
+        run(Backend::Scripted, async move |world: &World| {
+            let buyer = buyer(world, Dir::Submarine).await?;
+            let attempt = buyer.contracted(world).await?;
+            let lockup = SwapLockup {
+                txid: TXID.into(),
+                invoice_expires_at_s: world.now_ms() / 1000 + 600 + 600 * 7 + 60,
+            };
+            slow_claim_read(world, slow_ms);
+            let funding = Box::pin(
+                buyer
+                    .wallet
+                    .swap_fund_payment(attempt.clone(), Some(lockup)),
+            );
+            assert_eq!(ended(funding.await)?, told);
+            let record = buyer.read().await?;
+            assert!(record.observed.funding_txid.is_some());
+            assert_eq!(record.unfunded, told.0 == "unfunded");
+            if record.unfunded {
+                buyer.assert_never_paid(&attempt).await?;
+            }
+            Ok(())
+        });
     }
 }
 

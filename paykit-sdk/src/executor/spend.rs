@@ -1550,6 +1550,7 @@ mod tests {
             blocked_confirmed: false,
             renewed,
             confirmed_for: None,
+            handoff_before_ms: None,
         };
         let pay = AppScopes::new().pay().build().unwrap();
         let mut wallet = Box::pin(w.join(&w.alice, "wallet", pay)).await;
