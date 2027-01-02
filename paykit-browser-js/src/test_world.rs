@@ -177,14 +177,20 @@ impl World {
         assert!(receipt.unwrap().is_some());
     }
 
+    /// Have the payee publish `payload` as its one public endpoint, in place of an earlier one.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn publish_endpoint(&mut self, payload: &str) {
+        let endpoint = PaymentEndpointIdentifier::new(BOLT11).unwrap();
+        let payload = PaymentEndpointPayload::new(payload).unwrap();
+        let published = Box::pin(self.shop.set_public_endpoint(endpoint, payload)).await;
+        published.unwrap();
+    }
+
     /// Have the payee publish [`PUBLIC_PAYLOAD`], and then ask for 0.001 btc with no endpoint named.
     /// The world's request is that one from now on, once the wallet receives it.
     #[cfg(target_arch = "wasm32")]
     pub(crate) async fn ask_for_any_endpoint(&mut self) {
-        let endpoint = PaymentEndpointIdentifier::new(BOLT11).unwrap();
-        let payload = PaymentEndpointPayload::new(PUBLIC_PAYLOAD).unwrap();
-        let published = Box::pin(self.shop.set_public_endpoint(endpoint, payload)).await;
-        published.unwrap();
+        self.publish_endpoint(PUBLIC_PAYLOAD).await;
         let mut draft = draft(amount("btc", "0.001"));
         draft.destination = RequestDestination::Any;
         let payer = self.payer.identity().public();

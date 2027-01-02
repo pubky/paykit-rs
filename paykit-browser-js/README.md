@@ -138,8 +138,9 @@ the senders that received messages wait for.
    refusal in its `confirmations`.
 2. Once the user approved it, call `payRequest(id, { destination, confirmed })` with that destination,
    unchanged, and the `ref` of each refusal the user confirmed. The `confirmations` inside the
-   destination confirm nothing. If what was shown changed since, nothing is paid, and the page
-   previews again.
+   destination confirm nothing. If what was shown changed since, nothing is paid. The call rejects
+   with `destination_changed`, or with `public_endpoint_changed` if the payee replaced a public
+   endpoint, and the page previews again.
 3. Look at the `outcome` of what it resolves with. **The page offers to pay again only when
    `outcome.paid` is `"No"`, with a new preview.** With `"Yes"` it is paid, with `"Maybe"` it may be,
    and `outcome.kind` says what to show.
@@ -159,8 +160,8 @@ and after their yes call `confirmPossiblyCancelled` with the `ref` in `held`, th
 again. A payment that wasn't started yet takes the same `ref` in `confirmed`.
 
 The docs of `payRequest` in
-[`src/exports/wallet/payments.rs`](src/exports/wallet/payments.rs) list each outcome, and what the
-page does for each rejection.
+[`src/exports/wallet/payments.rs`](src/exports/wallet/payments.rs) list each outcome. What the page
+does when a call rejects is there, and in the docs of `requestDestinationPreview`.
 
 ### Previews and payments in the driver
 

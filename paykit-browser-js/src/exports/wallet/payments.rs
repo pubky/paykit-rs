@@ -130,6 +130,30 @@ impl JsWallet {
     /// Homeserver, which this package can't read. Then this call and `payRequest` reject with
     /// `may_be_paid`, and the `doubt` of the refusal has `mayBeMoved`. The user may know of that
     /// payment: ask, and never confirm it for them.
+    ///
+    /// # When it rejects
+    ///
+    /// Show the error. With these, the page or the user can also do something, and then the page
+    /// previews again:
+    ///
+    /// - a refusal whose `ref` isn't `null`, and `identity_unconfirmed`, can be confirmed, as above;
+    /// - `payment_in_progress`, `being_handled_by_other_wallet` and `may_be_paid_reconcile` say that
+    ///   an earlier attempt is paying the request or may have paid it. Call `resumePayments`;
+    /// - `waiting_for_list` and `no_private_lists` say that the payee gave the wallet no endpoint in
+    ///   private that it can pay now. After the first, a later `receive` may bring one. The user may
+    ///   choose a public endpoint instead: preview with `publicEndpoints: true`. Never choose that
+    ///   for them;
+    /// - `waiting_for_list_clock_behind` says that the device's clock is behind. Ask the user to
+    ///   correct it;
+    /// - `counterparty_blocked` says that the user blocks the payee. Call `unblock` if they want that;
+    /// - `scope_missing` and `app_removed` need the user's signer: to approve the scope that the
+    ///   `evidence` names, or to connect the app again;
+    /// - with the `kind` `RetryLater` and any other `code`, such as `records_not_listed`, the wallet
+    ///   waits for something. Wait for `retryAfterMs` if it isn't `null`, and call `receive` until a
+    ///   read has no `more`.
+    ///
+    /// The table "Wallet errors" of the host guide has every `code`. If its step is a call this
+    /// package doesn't have, the page only shows the error.
     #[wasm_bindgen(js_name = requestDestinationPreview)]
     pub fn request_destination_preview(&self, id: &JsValue, options: &JsValue) -> Promise {
         let call =
@@ -188,11 +212,15 @@ impl JsWallet {
     ///   attempt is paying it or may have paid it;
     /// - with the `kind` `OutcomeUnknown` or `Storage`, an attempt may be recorded and still open. Call
     ///   `resumePayments`, and look at the request's `status`, before the user decides again;
-    /// - `destination_changed` says that the user approved something that isn't so any more. Preview
-    ///   again;
+    /// - `destination_changed`, and for a public endpoint also `public_endpoint_changed` and
+    ///   `no_destination`, say that the user approved something that isn't so any more. Preview again;
+    /// - `attempt_failed` says that the payment ended just before the payment method was given it. The
+    ///   `code` in its `refusal` says why: do what this list says for that one;
     /// - a refusal whose `ref` isn't `null` can be confirmed: show it, and pay with its `ref` if the
     ///   user says so. Of those without one, only `identity_unconfirmed` can be, by
-    ///   `unconfirmedIdentity`. Never confirm one the user didn't see.
+    ///   `unconfirmedIdentity`. Never confirm one the user didn't see;
+    /// - with any other `code`, show the error. Some ask for a step of their own first, which the docs
+    ///   of `requestDestinationPreview` tell. Then preview again, before the user decides again.
     ///
     /// # When the page goes away
     ///

@@ -311,7 +311,7 @@ async fn asked_for_any_endpoint() -> (World, JsValue) {
 
 #[wasm_bindgen_test]
 async fn test_exports_destination_is_paid_by_the_public_endpoints_it_was_previewed_with() {
-    let (world, wallet) = asked_for_any_endpoint().await;
+    let (mut world, wallet) = asked_for_any_endpoint().await;
     let told = on_page(
         &world,
         &wallet,
@@ -319,19 +319,36 @@ async fn test_exports_destination_is_paid_by_the_public_endpoints_it_was_preview
         // The payee gave the wallet no endpoint in private.
         const asPrivate = { ...shown, publicEndpoints: false };
         const error = await refused(w.payRequest(id, named(asPrivate)));
-        const unpaid = handoffs.length;
-        const { outcome } = await w.payRequest(id, named(shown));
-        return [shown.payload, shown.publicEndpoints, error.code, unpaid, outcome.kind, paidTo,
-            handoffs.length];",
+        return [shown, error.code, handoffs.length];",
+    )
+    .await;
+    let shown = &told[0];
+    assert_eq!(shown["payload"], PUBLIC_PAYLOAD);
+    assert_eq!(shown["publicEndpoints"], true);
+    assert_eq!(told, json!([shown, "waiting_for_list", 0]));
+
+    // The user approved an endpoint that the payee then replaces.
+    let replaced = "lnbc1replaced";
+    in_time(world.publish_endpoint(replaced)).await;
+    let told = on_page(
+        &world,
+        &wallet,
+        &format!(
+            "const {{ kind, code, refusal }} = await refused(w.payRequest(id, named({shown})));
+            const unpaid = [handoffs.length, (await w.request(id)).status];
+            const [now] = await w.requestDestinationPreview(id, {{ publicEndpoints: true }});
+            const {{ outcome }} = await w.payRequest(id, named(now));
+            return [[kind, code, refusal.ref], unpaid, now.payload, outcome.kind, paidTo,
+                handoffs.length];"
+        ),
     )
     .await;
     let expected = json!([
-        PUBLIC_PAYLOAD,
-        true,
-        "waiting_for_list",
-        0,
+        ["NeedsUser", "public_endpoint_changed", null],
+        [0, "Open"],
+        replaced,
         "Paid",
-        PUBLIC_PAYLOAD,
+        replaced,
         1
     ]);
     assert_eq!(told, expected);
