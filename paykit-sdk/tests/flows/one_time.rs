@@ -2333,6 +2333,45 @@ async fn test_one_time_cancellation_while_its_record_awaits_its_key_stops_it_pas
     assert!(!value["cancellation"].is_null(), "{value}");
 }
 
+#[tokio::test]
+async fn test_request_to_answer_refuses_as_the_answer_while_the_record_awaits_its_key() {
+    // The wallet holds the request's record and can't read it yet, so it never says that there is
+    // no such request.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    let mut shop = w.shop().await;
+    let (requests, _) = sealed_requests(&w, &mut wallet, &mut phone, &mut shop, 1).await;
+    let refused = wallet.reject_request(&requests[0], None).await.unwrap_err();
+    let waits = Refusal::NotNow(paykit_sdk::NotNowReason::ValueAwaitsKey);
+    assert_eq!(refused.refusal(), Some(&waits));
+    let refused = wallet.request_to_answer(&requests[0]).await.unwrap_err();
+    assert_eq!(refused.refusal(), Some(&waits));
+
+    let unknown = paykit_sdk::RequestRef {
+        request_hash: [0; 32],
+        ..requests[0]
+    };
+    let refused = wallet.request_to_answer(&unknown).await.unwrap_err();
+    assert_eq!(refused.refusal(), Some(&Refusal::NotFound));
+}
+
+#[tokio::test]
+async fn test_request_to_answer_needs_the_scope_of_an_answer() {
+    let w = World::new();
+    let scopes = paykit_sdk::AppScopes::new().contacts();
+    let mut wallet = w.join(&w.alice, "contacts", scopes.build().unwrap()).await;
+    let request = paykit_sdk::RequestRef {
+        payee: w.bob_id(),
+        request_hash: [0; 32],
+    };
+    let refused = wallet.reject_request(&request, None).await.unwrap_err();
+    let missing = Refusal::ScopeMissing("paykit_pay".into());
+    assert_eq!(refused.refusal(), Some(&missing));
+    let refused = wallet.request_to_answer(&request).await.unwrap_err();
+    assert_eq!(refused.refusal(), Some(&missing));
+}
+
 /// Whether `wallet` keeps a stop for bob's request `hash`, from any of bob's apps: one copy is
 /// kept per original signing certificate (Paykit spec 8.1).
 async fn keeps_stop(w: &World, wallet: &paykit_sdk::Paykit, hash: [u8; 32]) -> bool {

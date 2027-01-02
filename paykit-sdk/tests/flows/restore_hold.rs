@@ -503,6 +503,67 @@ fn fail_paykit_listing(w: &World) {
 }
 
 #[tokio::test]
+async fn test_request_to_answer_lists_the_records_that_a_read_waits_for() {
+    // The listing after a `missed` item gets no answer. A mere read of the request waits for it,
+    // and the call before an answer makes it, as the answer would.
+    let w = World::new();
+    let (mut wallet, mut shop, request) = received_request(&w, "1").await;
+    missed(&w);
+    fail_paykit_listing(&w);
+    let read = wallet.receive(None).await.unwrap();
+    assert!(read.records_unlisted.is_some());
+    let waits = Some(Refusal::NotNow(paykit_sdk::NotNowReason::RecordsNotListed));
+    let unread = wallet.request(&request).await.unwrap_err();
+    assert_eq!(unread.refusal(), waits.as_ref());
+
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+            path: "records?collection".into(),
+            after: 0,
+        });
+    let unlisted = wallet.request_to_answer(&request).await.unwrap_err();
+    assert_eq!(unlisted.refusal(), waits.as_ref());
+
+    let asked = wallet.request_to_answer(&request).await.unwrap();
+    assert_eq!(asked.request, request);
+    assert!(!asked.recurring);
+    assert!(wallet.request(&request).await.unwrap() == asked);
+    // It answers nothing by itself.
+    wallet.flush().await.unwrap();
+    shop.receive(None).await.unwrap();
+    let sent = shop.payee_activity().await.unwrap();
+    assert!(sent[0].stopped_by.is_none());
+}
+
+#[tokio::test]
+async fn test_request_to_answer_makes_the_first_read_a_restore_owes() {
+    let w = World::new();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    let rail = Arc::clone(&w.rail) as Arc<dyn Rail>;
+    let env = w.env(&w.alice, store());
+    let restored = Paykit::restore(env, PaykitConfig::default(), &backup, rail, w.timer());
+    let mut restored = restored.await.unwrap();
+    assert!(restored.request(&request).await.is_err());
+    // A first read that fails is the call's error, as it is the answer's.
+    let lose_the_read = || {
+        let path = "/feed".into();
+        let fault = pubky_dispatch_client::testing::Fault::Unreachable { path, after: 0 };
+        w.alice.dispatch().fail_next(fault);
+    };
+    lose_the_read();
+    let of_the_answer = restored.reject_request(&request, None).await.unwrap_err();
+    lose_the_read();
+    let error = restored.request_to_answer(&request).await.unwrap_err();
+    assert_eq!(error.to_string(), of_the_answer.to_string());
+
+    let asked = restored.request_to_answer(&request).await.unwrap();
+    assert_eq!(asked.request, request);
+}
+
+#[tokio::test]
 async fn test_restore_hold_missed_item_holds_an_open_request_until_the_user_confirms() {
     // A payee's cancellation may be among the entries a `missed` item tells of: every open
     // request is held as after a restore (Paykit spec 7.2).

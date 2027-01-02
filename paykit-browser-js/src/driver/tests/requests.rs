@@ -2,7 +2,7 @@
 
 use paykit_lib::periods::{AnchoredRule, Recurrence, Unit};
 use paykit_sdk::{HeldRequest, PayOptions, ReceiptDetails, ReceiptsOf, RequestRef, RequestStatus};
-use pubky_dispatch_client::testing::START_MS;
+use pubky_dispatch_client::testing::{Fault, START_MS};
 use std::slice::from_ref;
 
 use super::payments::Payer;
@@ -29,6 +29,49 @@ async fn miss_a_message(p: &Payer) -> HeldRequest {
     p.driver.receive().await.unwrap();
     let request = p.driver.request(p.world.request).await.unwrap();
     request.held.unwrap()
+}
+
+/// The next listing of the shared records gets no answer from the wallet's Dispatch, once `after`
+/// pages of one went through.
+fn lose_a_listing(p: &Payer, after: usize) {
+    p.world.own_dispatch().fail_next(Fault::Unreachable {
+        path: "records?collection".into(),
+        after,
+    });
+}
+
+/// Have the wallet of `p` miss a message, and get no answer to the listing after it.
+async fn leave_the_records_unlisted(p: &Payer) {
+    p.world.miss_a_message();
+    // The client lists the wallet's collections as it reads the item, and Paykit does after it.
+    lose_a_listing(p, 4);
+    let read = p.driver.receive().await.unwrap();
+    assert!(read.records_unlisted.is_some());
+    let request = p.driver.request(p.world.request).await;
+    assert_eq!(code(request), "records_not_listed");
+}
+
+/// Reject `request`, or cancel it, as the driver does.
+async fn answer(p: &Payer, rejects: bool, request: RequestRef) -> Result<String, WalletError> {
+    if rejects {
+        p.driver.reject_request(request, None).await
+    } else {
+        p.driver.cancel_request(request, None).await
+    }
+}
+
+/// Reject `request`, or cancel it, as the SDK does by itself.
+async fn sdk_answer(p: &Payer, rejects: bool, request: RequestRef) -> Result<String, WalletError> {
+    let answered = p.driver.call(move |wallet| {
+        Box::pin(async move {
+            Ok(if rejects {
+                wallet.reject_request(&request, None).await?
+            } else {
+                wallet.cancel_request(&request, None).await?
+            })
+        })
+    });
+    answered.await
 }
 
 #[tokio::test]
@@ -195,6 +238,64 @@ async fn test_driver_answers_a_request_with_the_users_reason() {
         assert_eq!(received(&mut p.world.shop).await, [kind]);
         let asked = p.world.shop.payee_activity().await.unwrap();
         assert_eq!(asked[0].stop_reason.as_deref(), Some("sold out"));
+    }
+}
+
+/// An answer to a request whose records aren't listed lists them, and is sent.
+async fn answers_once_the_records_are_listed(rejects: bool, status: RequestStatus, kind: &str) {
+    let mut p = Payer::new().await;
+    let request = p.world.request;
+    leave_the_records_unlisted(&p).await;
+    answer(&p, rejects, request).await.unwrap();
+    assert_eq!(p.status().await, status);
+    p.driver.flush().await.unwrap();
+    assert_eq!(received(&mut p.world.shop).await, [kind]);
+}
+
+#[tokio::test]
+async fn test_driver_rejection_lists_the_records_first() {
+    answers_once_the_records_are_listed(true, RequestStatus::Rejected, REJECTION).await;
+}
+
+#[tokio::test]
+async fn test_driver_cancellation_lists_the_records_first() {
+    answers_once_the_records_are_listed(false, RequestStatus::Cancelled, CANCELLATION).await;
+}
+
+#[tokio::test]
+async fn test_driver_recurring_request_is_not_answered_once_the_records_are_listed() {
+    for rejects in [true, false] {
+        let mut p = Payer::new().await;
+        let recurring = receive_a_recurring_request(&mut p).await;
+        leave_the_records_unlisted(&p).await;
+        assert_eq!(code(answer(&p, rejects, recurring).await), "not_found");
+        let shown = p
+            .driver
+            .read(move |wallet| Box::pin(async move { Ok(wallet.request(&recurring).await?) }));
+        let shown = shown.await.unwrap();
+        assert!(shown.recurring && shown.stopped_by.is_none());
+        p.driver.flush().await.unwrap();
+        assert_eq!(received(&mut p.world.shop).await, [""; 0]);
+    }
+}
+
+#[tokio::test]
+async fn test_driver_answer_fails_as_the_sdks_while_the_records_cannot_be_listed() {
+    for rejects in [true, false] {
+        let mut p = Payer::new().await;
+        let recurring = receive_a_recurring_request(&mut p).await;
+        leave_the_records_unlisted(&p).await;
+        for request in [p.world.request, recurring] {
+            lose_a_listing(&p, 0);
+            let sdk = code(sdk_answer(&p, rejects, request).await);
+            lose_a_listing(&p, 0);
+            let told = code(answer(&p, rejects, request).await);
+            assert_eq!([&*sdk, &*told], ["records_not_listed"; 2]);
+        }
+        p.driver.flush().await.unwrap();
+        assert_eq!(received(&mut p.world.shop).await, [""; 0]);
+        // Nothing of it was kept, so the user may answer again.
+        answer(&p, rejects, p.world.request).await.unwrap();
     }
 }
 

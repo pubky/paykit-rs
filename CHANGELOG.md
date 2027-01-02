@@ -21,6 +21,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   Only `No` allows another payment.
 - In Rust, `PayOptions::decides_destination` says whether the choices of a payment name a destination
   or confirm something of one. A preview refuses those.
+- In Rust, `Paykit::request_to_answer` gives a request to a host that judges it before it rejects or
+  cancels it. Unlike `Paykit::request`, it lists the records first if they aren't listed, as the
+  rejection and the cancellation do.
 - In Rust, `payload_hash` gives the hash that names a Payment Endpoint Payload, as
   `ShownDestination::payload_hash` and `PayOptions::expected_payload_hash` have it.
 - Acknowledging a failed payment outcome whose `reason` is empty is refused as a usage error where the

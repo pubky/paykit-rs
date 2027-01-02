@@ -40,7 +40,7 @@ impl Driver<Paykit> {
         &self,
         request: RequestRef,
     ) -> impl Future<Output = Result<RequestView, WalletError>> + Send {
-        self.read(move |wallet| Box::pin(async move { one_time(wallet, &request).await }))
+        self.read(move |wallet| Box::pin(async move { one_time(wallet.request(&request).await?) }))
     }
 
     /// Reject `request` for the user, with the `reason` the payee is told
@@ -48,7 +48,9 @@ impl Driver<Paykit> {
     ///
     /// # Errors
     ///
-    /// As [`Self::call`] and [`Self::request`]. Nothing was sent for a recurring request.
+    /// As [`Self::call`], and `not_found` for a recurring request, for which nothing was sent. While
+    /// the records aren't listed they are listed first ([`Paykit::request_to_answer`]), and
+    /// `records_not_listed` says that they couldn't be.
     pub fn reject_request(
         &self,
         request: RequestRef,
@@ -56,7 +58,7 @@ impl Driver<Paykit> {
     ) -> impl Future<Output = Result<String, WalletError>> + Send {
         self.call(move |wallet| {
             Box::pin(async move {
-                one_time(wallet, &request).await?;
+                one_time(wallet.request_to_answer(&request).await?)?;
                 Ok(wallet.reject_request(&request, reason).await?)
             })
         })
@@ -67,7 +69,9 @@ impl Driver<Paykit> {
     ///
     /// # Errors
     ///
-    /// As [`Self::call`] and [`Self::request`]. Nothing was sent for a recurring request.
+    /// As [`Self::call`], and `not_found` for a recurring request, for which nothing was sent. While
+    /// the records aren't listed they are listed first ([`Paykit::request_to_answer`]), and
+    /// `records_not_listed` says that they couldn't be.
     pub fn cancel_request(
         &self,
         request: RequestRef,
@@ -75,7 +79,7 @@ impl Driver<Paykit> {
     ) -> impl Future<Output = Result<String, WalletError>> + Send {
         self.call(move |wallet| {
             Box::pin(async move {
-                one_time(wallet, &request).await?;
+                one_time(wallet.request_to_answer(&request).await?)?;
                 Ok(wallet.cancel_request(&request, reason).await?)
             })
         })
@@ -137,10 +141,9 @@ impl Driver<Paykit> {
     }
 }
 
-/// The one-time request `request`. A recurring one is `not_found`: the package has none to show, so
-/// no answer to one may come from here either. Its cancellation would end the whole subscription.
-async fn one_time(wallet: &Paykit, request: &RequestRef) -> Result<RequestView, WalletError> {
-    let request = wallet.request(request).await?;
+/// `request`, if it is a one-time one. A recurring one is `not_found`: the package has none to show,
+/// so no answer to one may come from here either. Its cancellation would end the whole subscription.
+fn one_time(request: RequestView) -> Result<RequestView, WalletError> {
     if request.recurring {
         return Err(PaykitError::from(Refusal::NotFound).into());
     }
