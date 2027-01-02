@@ -109,6 +109,39 @@ async fn test_driver_contacts_a_closed_wallet_did_not_get_to_have_its_error() {
 }
 
 #[tokio::test]
+async fn test_driver_contacts_are_removed_after_a_turn_that_only_reads_the_lists() {
+    let p = Payer::new().await;
+    let all = people(SEVERAL_TURNS);
+    let added = p.driver.keep_peers(named(&all)).await.unwrap();
+    assert_eq!(cases(&added), vec![None; SEVERAL_TURNS]);
+    let remove = p.driver.remove_peers(named(&all));
+    // It is queued behind the first turn, which answers for no contact yet.
+    let (outcomes, between) = tokio::join!(remove, kept(&p.driver, all[0]));
+    assert_eq!(between, KeptPeer::Kept);
+    assert_eq!(cases(&outcomes.unwrap()), vec![None; SEVERAL_TURNS]);
+    for peer in [all[0], all[SEVERAL_TURNS - 1]] {
+        assert_eq!(kept(&p.driver, peer).await, KeptPeer::NotKept);
+    }
+}
+
+#[tokio::test]
+async fn test_driver_removal_closed_after_it_read_the_lists_fails_as_a_whole() {
+    let p = Payer::new().await;
+    let all = named(&people(SEVERAL_TURNS));
+    p.driver.keep_peers(all.clone()).await.unwrap();
+    let remove = p.driver.remove_peers(all);
+    // It runs right behind the first turn.
+    let shared = Arc::clone(&p.driver.shared);
+    let close = p.driver.call(move |_| {
+        shared.close();
+        Box::pin(async { Ok(()) })
+    });
+    let (removed, closed) = tokio::join!(remove, close);
+    closed.unwrap();
+    assert_eq!(refused(removed), "Closed");
+}
+
+#[tokio::test]
 async fn test_driver_call_for_contacts_fails_when_its_first_turn_does() {
     let p = Payer::new().await;
     p.world.remove(p.app);

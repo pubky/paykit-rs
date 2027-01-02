@@ -15,7 +15,7 @@ use paykit_sdk::{
     ReceiveSummary, Refusal, RequestCount, RequestDestination, RequestDraft, SettlementSubject,
     StopSubject, KEPT_MESSAGE_MS,
 };
-use pubky_dispatch_client::app::{AppError, AppEvent, HeldCursor, RecordTarget};
+use pubky_dispatch_client::app::{AppError, AppEvent, Delivery, HeldCursor, RecordTarget};
 use pubky_dispatch_client::client::answers::{AllowList, Flagged, InviteCodeStatus};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::TransportError;
@@ -579,6 +579,10 @@ fn test_views_delivery_has_its_state_and_times() {
                 failed_at_ms: 6,
             },
             json!({"kind": "Failed", "reason": "not_sealed", "failedAtMs": 6}),
+        ),
+        (
+            MessageDelivery::Other(Delivery::Accepted { accepted_at_ms: 7 }),
+            json!({"kind": "Other"}),
         ),
     ] {
         assert_eq!(json_of(MessageDeliveryView::from(delivery)), expected);

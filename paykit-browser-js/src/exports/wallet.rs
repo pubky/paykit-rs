@@ -124,8 +124,9 @@ impl JsWallet {
     /// One that can't be added keeps no other from it. The other calls go on meanwhile.
     ///
     /// It rejects when it fails before any contact has its answer, and then wrote nothing.
-    /// Otherwise an `error` of the kind `OutcomeUnknown` can mean that the contact was added: see
-    /// `keptPeer` after the next whole read of the feed.
+    /// Otherwise an `error` of the kind `OutcomeUnknown`, `Storage` or `Recovery` can mean that the
+    /// contact was added: see `keptPeer` after the next whole read of the feed. With any other kind
+    /// it wasn't.
     #[wasm_bindgen(js_name = keepPeers)]
     pub fn keep_peers(&self, peers: &JsValue) -> Promise {
         let call = peers_of(peers).map(|peers| self.driver.keep_peers(peers));
@@ -133,7 +134,8 @@ impl JsWallet {
     }
 
     /// Remove each of `peers` for the user, as a contact and with the grant to reply. It answers as
-    /// `keepPeers` does. One that isn't there is removed as well, and a blocked one stays blocked.
+    /// `keepPeers` does, and an `error` of the same three kinds can mean that the contact was
+    /// removed. One that isn't there is removed as well, and a blocked one stays blocked.
     #[wasm_bindgen(js_name = removePeers)]
     pub fn remove_peers(&self, peers: &JsValue) -> Promise {
         let call = peers_of(peers).map(|peers| self.driver.remove_peers(peers));

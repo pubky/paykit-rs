@@ -185,6 +185,7 @@ async fn test_exports_enrollment_names_the_argument_it_refuses() {
         let call = prepare(page.store(), &reference, &auth, &wrong);
         assert_eq!(field(refused(call).await), "scopes");
     }
+    let secret = |length| format!("{{ secret: '{}' }}", bytes_text(&vec![8; length]));
     for (members, name) in [
         ("{ clientId: 1 }", "clientId"),
         ("{ clientKey: undefined }", "clientKey"),
@@ -192,6 +193,9 @@ async fn test_exports_enrollment_names_the_argument_it_refuses() {
         ("{ capabilities: null }", "capabilities"),
         ("{ secret: undefined }", "secret"),
         ("{ secret: 'hidden' }", "secret"),
+        // One byte short, and one too many.
+        (&secret(31), "secret"),
+        (&secret(33), "secret"),
     ] {
         let auth = sign_in("/pub/a/:rw", members);
         let call = prepare(page.store(), &reference, &auth, &scopes);

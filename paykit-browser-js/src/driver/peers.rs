@@ -17,6 +17,9 @@ pub struct PeerOutcome {
     pub peer: String,
     /// `None` once it is done for this contact, else why it isn't known to be, as the call for it
     /// alone would fail.
+    ///
+    /// `OutcomeUnknown`, `Storage` and `Recovery` can mean that it was applied: its answer is
+    /// missing, or the wallet stopped before it could tell. With any other error it wasn't.
     pub error: Option<WalletError>,
 }
 
@@ -28,7 +31,8 @@ impl Driver<Paykit> {
     /// The call takes as many turns as the contacts need, and the other calls go between two of
     /// them. When a later turn fails, as when the wallet closes, each contact without an outcome by
     /// then has that error. An addition the Dispatch didn't answer is an error too: it may have
-    /// been applied, and otherwise goes again by itself.
+    /// been applied, and otherwise goes again by itself. [`PeerOutcome::error`] says which errors
+    /// leave open whether it was applied.
     ///
     /// # Errors
     ///
@@ -122,16 +126,17 @@ fn for_peers(
     }
 }
 
-/// The error of a contact's answer. A request that may have written the contact is kept, so an
-/// error that names no kept batch wrote nothing of it.
+/// The error of a contact's answer. A request without an answer is kept, so an unknown outcome
+/// that names no kept batch wrote nothing of the contact. A failure of the store and an alarm stay
+/// as they are.
 fn why_not(error: PaykitError) -> WalletError {
     WalletError::from(error).before_the_call_wrote()
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use pubky_dispatch_client::app::AppError;
-    use pubky_dispatch_client::error::TransportError;
+    use pubky_dispatch_client::app::{Alarm, AppError};
+    use pubky_dispatch_client::error::{StoreError, TransportError};
 
     use super::*;
 
@@ -144,5 +149,18 @@ mod tests {
             error: Box::new(timeout()),
         };
         assert_eq!(why_not(kept.into()).case(), "OutcomeUnknown");
+    }
+
+    #[test]
+    fn test_driver_contact_after_a_store_failure_or_an_alarm_keeps_that_case() {
+        let alarm = AppError::Alarm(Alarm::Equivocation { version: 1 });
+        let kept = AppError::Kept {
+            batch_id: [9; 16],
+            error: Box::new(alarm.clone()),
+        };
+        let store = AppError::Store(StoreError::Corrupt);
+        for (error, case) in [(alarm, "Recovery"), (kept, "Recovery"), (store, "Storage")] {
+            assert_eq!(why_not(error.into()).case(), case);
+        }
     }
 }

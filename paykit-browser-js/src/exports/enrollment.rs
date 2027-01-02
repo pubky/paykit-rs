@@ -226,12 +226,18 @@ fn scopes_of(scopes: &JsValue) -> Result<AppScopes, WalletError> {
 
 /// Its secret is wiped here as it is dropped. The page's own text of it stays with the page.
 fn auth_request_of(given: &JsValue) -> Result<AuthRequest, WalletError> {
-    let secret = Zeroizing::new(member(given, "secret")?);
+    let field = "secret";
+    let secret = Zeroizing::new(member(given, field)?);
+    // `fixed_bytes` would free the decoded bytes without wiping them.
+    let secret = Zeroizing::new(input::bytes(&secret, field)?);
     Ok(AuthRequest {
         client_id: member(given, "clientId")?,
         client_key: input::fixed_bytes(&member(given, "clientKey")?, "clientKey")?,
         caps: member(given, "capabilities")?,
-        secret: input::fixed_bytes(&secret, "secret")?,
+        secret: secret
+            .as_slice()
+            .try_into()
+            .map_err(|_| WalletError::InvalidInput { field })?,
     })
 }
 
