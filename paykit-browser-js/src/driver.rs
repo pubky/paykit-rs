@@ -38,6 +38,10 @@ use crate::payment::{is_paid, PaymentResult};
 use crate::peer_work::{Peers, Tasks};
 use crate::runtime::{before, refuse_reentry};
 
+mod peers;
+
+pub use peers::PeerOutcome;
+
 /// The first wait before a late answer that couldn't be recorded is tried again, in
 /// milliseconds, and the longest the wait grows to.
 const SETTLE_RETRY_MS: u64 = 2_000;

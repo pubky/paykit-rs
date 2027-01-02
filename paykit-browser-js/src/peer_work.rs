@@ -221,7 +221,7 @@ impl Tasks {
         let mut state = self.state();
         state
             .tries
-            .retain(|(messages, _)| !messages.is_disjoint(left));
+            .retain(|(messages, told)| !told.is_canceled() && !messages.is_disjoint(left));
         let waits = std::mem::take(&mut state.deliveries).into_iter();
         let (waiting, tried) = waits
             .filter(|(_, tell)| !tell.is_canceled())

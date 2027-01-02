@@ -1,5 +1,5 @@
 //! The driver with a stand-in wallet: the order of its calls, its closing, and when a late
-//! answer is let go. `payments`, `payee_turns` and `removed_app` have the SDK's own wallet.
+//! answer is let go. `payments`, `payee_turns`, `peers` and `removed_app` have the SDK's own wallet.
 
 use super::*;
 use crate::runtime::PAY_LIMIT_MS;
@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 
 mod payee_turns;
 mod payments;
+mod peers;
 mod removed_app;
 
 const APP: AppId = [1; 16];

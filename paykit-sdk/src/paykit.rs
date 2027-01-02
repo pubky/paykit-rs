@@ -14,11 +14,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use paykit_lib::app_record::PROTOCOL_NAME;
 use paykit_lib::derive::request_obligation_blinded;
 use paykit_lib::scopes::{acts_as_payee, MANAGE_CONTACTS};
 use paykit_lib::Label;
 use pubky_dispatch_client::app::{
-    App, AppBackup, AppConfig, AppEnv, AppError, AppEvent, HeldCursor, IdentityRefresh,
+    App, AppBackup, AppConfig, AppEnv, AppError, AppEvent, EventId, HeldCursor, IdentityRefresh,
     JoinRequest, ProtocolSet, ReceiveReport, WaitingCalls,
 };
 use pubky_dispatch_client::clock::Clock;
@@ -1919,19 +1920,18 @@ impl Paykit {
     /// recorded and queued here, and [`Paykit::flush`] sends it: a receive waits for no
     /// counterparty that can't be reached to deliver one.
     ///
-    /// **Acknowledging duty events.** Once this call has returned, the host may acknowledge
-    /// for Paykit the duty events up to the last one its summary's report shows, with
-    /// [`App::ack_events_for`] under `"paykit"`, the name [`PaykitProtocol`] registers,
-    /// whether the call returned early, as with an account gone, or not: the SDK has kept what
-    /// it needs of the events about stored entries before it returns. One case waits for the
-    /// host: with as many notices of lost messages unacknowledged as the SDK keeps, a message
-    /// dropped while it waited for admission may not be counted yet. The host then
-    /// acknowledges such notices ([`Paykit::acknowledge_notice`]) and calls this again before
-    /// it acknowledges the events: with its event gone, the message is never counted. The
-    /// app-wide [`App::ack_events`] acknowledges each event for every protocol it is for, so
-    /// in an app with other protocols the host calls it only once each of those has handled
-    /// the event too. The SDK itself acknowledges for Paykit each event it took, one by one
-    /// ([`App::ack_event_with`]); the rest wait for the host, such as
+    /// **Acknowledging duty events.** Once this call has returned, the host may acknowledge for
+    /// Paykit the duty events up to the last one its summary's report shows, with
+    /// [`Paykit::acknowledge_events`], whether the call returned early, as with an account
+    /// gone, or not: the SDK has kept what it needs of the events about stored entries before
+    /// it returns. One case waits for the host: with as many notices of lost messages
+    /// unacknowledged as the SDK keeps, a message dropped while it waited for admission may not
+    /// be counted yet. The host then acknowledges such notices ([`Paykit::acknowledge_notice`])
+    /// and calls this again before it acknowledges the events: with its event gone, the message
+    /// is never counted. The app-wide [`App::ack_events`] acknowledges each event for every
+    /// protocol it is for, so in an app with other protocols the host calls it only once each
+    /// of those has handled the event too. The SDK itself acknowledges for Paykit each event it
+    /// took, one by one ([`App::ack_event_with`]); the rest wait for the host, such as
     /// `AppEvent::ListsUnverified`, which the host shows the user, and none of them holds back
     /// an event the SDK took. An entry the client dropped while it waited
     /// (`AppEvent::StoredEntryDropped`), unverified, for a key or for admission, counts in its
@@ -2053,6 +2053,25 @@ impl Paykit {
     pub async fn unacknowledged_events(&mut self) -> Result<Vec<AppEvent>> {
         let events = self.app.unacknowledged_events().await?;
         self.shown_events(events).await
+    }
+
+    /// Acknowledge for Paykit the duty event `through` and every one before it: none of them
+    /// comes again. One that is for another protocol of the app too stays kept for that one
+    /// ([`App::ack_events_for`]).
+    ///
+    /// The host first keeps what the events say. Then, once a [`Paykit::receive`] has returned,
+    /// it acknowledges up to the last duty event of that receive's report, and no further.
+    /// After a receive that failed it waits for a later one that returns. "Acknowledging duty
+    /// events" in the docs of [`Paykit::receive`] has the whole rule, with the one event that
+    /// may have to wait longer, and so has the host guide (`docs/paykit-host-guide.md`) under
+    /// "Notices and errors".
+    ///
+    /// # Errors
+    ///
+    /// The client's errors, such as its refusal of an ID of another store.
+    pub async fn acknowledge_events(&mut self, through: EventId) -> Result<()> {
+        self.app.ack_events_for(PROTOCOL_NAME, through).await?;
+        Ok(())
     }
 
     async fn receive_inner(
@@ -2773,7 +2792,9 @@ mod tests {
     use std::sync::Arc;
 
     use paykit_lib::AttemptId;
-    use pubky_dispatch_client::app::{AppEnv, AppEvent, HeldCursor, JoinRequest, UserConfirmed};
+    use pubky_dispatch_client::app::{
+        AppEnv, AppEvent, EventId, HeldCursor, JoinRequest, UserConfirmed,
+    };
 
     use super::{Paykit, PaykitBackup, PaykitConfig, ReceiveSummary};
     use crate::pay::{PayOptions, UnrequestedPayment};
@@ -2888,6 +2909,9 @@ mod tests {
         assert_send(&Paykit::restore(env, config, backup, rail, timer));
         assert_send(&wallet.backup());
         assert_send(&wallet.receive(None));
+        assert_send(&wallet.unacknowledged_events());
+        let through = EventId::from_bytes(&[0; 24]).unwrap();
+        assert_send(&wallet.acknowledge_events(through));
         assert_send(&wallet.flush());
         assert_send(&wallet.public_endpoints(&key, Some(confirmed)));
         assert_send(&wallet.set_public_endpoints(std::collections::BTreeMap::new(), None));

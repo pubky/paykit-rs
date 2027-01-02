@@ -274,13 +274,12 @@ impl NativeWallet {
         let id = EventId::from_bytes(&through).map_err(|_| WalletError::invalid("event id"))?;
         self.tidy_wallet(move |app| {
             Box::pin(async move {
-                let client = app.app_mut();
                 // Paykit and `swap` are every protocol the app runs: one commit acknowledges
                 // the duties for both.
-                if client.protocols().contains(swap_protocol::PROTOCOL) {
-                    client.ack_events(id).await?;
+                if app.app().protocols().contains(swap_protocol::PROTOCOL) {
+                    app.app_mut().ack_events(id).await?;
                 } else {
-                    client.ack_events_for("paykit", id).await?;
+                    app.acknowledge_events(id).await?;
                 }
                 Ok(())
             })

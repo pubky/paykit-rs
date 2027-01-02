@@ -25,12 +25,12 @@ use crate::method::HostRail;
 use crate::test_world::{self, received, World, BOLT11, PAYLOAD};
 
 /// The value of a JavaScript expression.
-fn js(expression: &str) -> JsValue {
+pub(crate) fn js(expression: &str) -> JsValue {
     js_sys::eval(&format!("({expression})")).unwrap()
 }
 
 /// A payment method, with `members` in place of its own.
-fn method(members: &str) -> JsValue {
+pub(crate) fn method(members: &str) -> JsValue {
     js(&format!(
         r#"{{
         declaration: {{
@@ -52,7 +52,8 @@ fn method(members: &str) -> JsValue {
     ))
 }
 
-fn rail(members: &str) -> HostRail {
+/// The rail of a payment method, with `members` in place of its own.
+pub(crate) fn rail(members: &str) -> HostRail {
     host_rail(&method(members)).unwrap()
 }
 
@@ -466,7 +467,7 @@ async fn test_host_method_error_codes() {
 }
 
 /// A wallet of the SDK on a payment method, with a request to pay.
-async fn payer(members: &str) -> (World, Driver) {
+pub(crate) async fn payer(members: &str) -> (World, Driver) {
     let rail = Arc::new(rail(members));
     let (world, wallet) = World::new(Arc::clone(&rail) as Arc<_>, Arc::new(WorkerRuntime)).await;
     (world, Driver::start(wallet, rail))

@@ -42,6 +42,9 @@ jobs:
       # The libraries alone: `--all-targets` above also turns on the test-only features of the
       # dev-dependencies, which the libraries must build without.
       - run: cargo check --locked --target wasm32-unknown-unknown -p paykit-browser -p paykit-browser-js --lib
+      # Links the WebAssembly module a page's worker loads, in its release profile. No other step
+      # or job does.
+      - run: cargo build --locked --profile browser-release --target wasm32-unknown-unknown -p paykit-browser-js --lib
       # The host pieces exist only on wasm32, so the native docs job never builds their docs.
       - run: cargo doc --locked --no-deps --target wasm32-unknown-unknown -p paykit-browser -p paykit-browser-js
         env:

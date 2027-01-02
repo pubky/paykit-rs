@@ -291,6 +291,11 @@ impl PaymentRefusal {
         &self.0
     }
 
+    /// What was refused, as a stable snake_case name: the code of the failure it comes as.
+    pub fn code(&self) -> &'static str {
+        refusal_case(&self.0).1
+    }
+
     /// A fixed description for display: the refusal's code and what its case means.
     pub fn reason(&self) -> String {
         let (category, code) = refusal_case(&self.0);
@@ -306,12 +311,16 @@ impl PaymentRefusal {
     }
 }
 
+impl From<Refusal> for PaymentRefusal {
+    fn from(refusal: Refusal) -> Self {
+        Self(refusal)
+    }
+}
+
 /// Only the code: the SDK's refusal text can quote what the Dispatch or the network said.
 impl std::fmt::Debug for PaymentRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("PaymentRefusal")
-            .field(&refusal_case(&self.0).1)
-            .finish()
+        f.debug_tuple("PaymentRefusal").field(&self.code()).finish()
     }
 }
 

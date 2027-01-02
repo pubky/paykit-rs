@@ -10,7 +10,7 @@ use paykit_sdk::rail::FakeRail;
 use paykit_sdk::{
     AppEnv, AppScopes, Asset, Decimal, PayOptions, Paykit, PaykitConfig, PaymentAmount,
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Rail, RequestDestination,
-    RequestDraft, RequestRef, Timer,
+    RequestDraft, RequestRef, RequestedScopes, Timer,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use paykit_sdk::{PayResult, PaymentMode, RequestStatus, UnrequestedPayment};
@@ -24,8 +24,10 @@ use pubky_dispatch_client::testing::ScriptedDispatch;
 use pubky_dispatch_client::testing::{
     AppSpec, ProtocolSpec, Router, Seeds, TestHomeserver, TestIdentity, TestSigner, START_MS,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use pubky_dispatch_core::records::RemovedApp;
+use pubky_dispatch_core::records::{
+    AppCert, AppCertBody, AppRequest, Approval, ApprovalClaim, AuthRequest, ListedApp, RemovedApp,
+    DEFAULT_CERT_LIFETIME_MS,
+};
 
 use crate::driver::Driver;
 use crate::error::WalletError;
@@ -110,14 +112,12 @@ impl World {
     /// Have the payer's Dispatch hold a wait on the feed, as the service does, until the feed shows
     /// something or the wait has passed by [`Self::clock`]
     /// ([`ScriptedDispatch::release_held_reads`]). Without this it answers every wait at once.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn hold_feed_waits(&self) {
         let dispatch = self.payer.dispatch().holding_transport();
         self.router.add(self.payer.origin(), dispatch);
     }
 
     /// The payer's Dispatch can't be reached.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn lose_own_dispatch(&self) {
         self.router.remove(self.payer.origin());
     }
@@ -129,7 +129,6 @@ impl World {
     }
 
     /// What the wallet runs on, to load it again.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn env(&self) -> AppEnv {
         let router = Arc::clone(&self.router) as Arc<_>;
         self.payer
@@ -137,14 +136,12 @@ impl World {
     }
 
     /// The Dispatch takes the payer's `app` no more, and nothing says that it was removed.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn revoke(&self, app: [u8; 16]) {
         self.payer.dispatch().revoke(app).unwrap();
     }
 
     /// The payer's signer removes `app`: revoked at the Dispatch, then published (Dispatch spec
     /// 12.2).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn remove(&self, app: [u8; 16]) {
         self.revoke(app);
         let removed = RemovedApp {
@@ -176,6 +173,49 @@ fn signer(
     );
     router.add_dispatch(signer.origin(), signer.dispatch());
     signer
+}
+
+/// The signer of someone with a Dispatch of their own, and no app yet.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn newcomer() -> TestSigner {
+    let clock = Arc::new(TestClock::new(START_MS));
+    let homeserver = Arc::new(TestHomeserver::new());
+    signer("newcomer", &clock, &homeserver, &Router::new())
+}
+
+/// The claim by which `signer` approves the app's signed request, made at the sign-in `auth`, for
+/// `scopes`. An app approved before gets another certificate.
+pub(crate) fn approve(
+    signer: &TestSigner,
+    auth: &AuthRequest,
+    signed_request: &[u8],
+    scopes: &RequestedScopes,
+) -> Vec<u8> {
+    let key = signer.identity().key();
+    let request = AppRequest::verify(&serde_json::from_slice(signed_request).unwrap()).unwrap();
+    let body = AppCertBody::new(
+        signer.identity().public(),
+        request.body().signing_key,
+        request.body().bundle_key,
+        scopes.scopes.clone(),
+        &scopes.permissions,
+        START_MS,
+        START_MS + DEFAULT_CERT_LIFETIME_MS,
+    );
+    let cert = AppCert::issue(key, body).unwrap();
+    let listed = ListedApp {
+        app_id: cert.app_id(),
+        cert: cert.hash(),
+    };
+    let doc = signer.next_doc(|doc| {
+        doc.apps.retain(|app| app.app_id != listed.app_id);
+        doc.apps.push(listed);
+    });
+    let doc = doc.unwrap();
+    let has_keys = |scope: &str| signer.spec().has_keys(scope);
+    let approval = Approval::issue(key, &request, cert, doc, &has_keys).unwrap();
+    let claim = ApprovalClaim::sign(key, auth, &approval).unwrap();
+    claim.plaintext()
 }
 
 /// The app of `payee`.
@@ -289,7 +329,6 @@ pub(crate) async fn status(driver: &Driver, request: RequestRef) -> RequestStatu
 
 /// Reject `request`, and give the message up before it was sent. Its end is an event that waits
 /// for an acknowledgement.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn give_up_a_message(driver: &Driver, request: RequestRef) {
     let given_up = driver.call(move |wallet| {
         Box::pin(async move {
@@ -311,14 +350,13 @@ pub(crate) async fn unacknowledged(driver: &Driver) -> Vec<AppEvent> {
 /// Acknowledge every event up to `last`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn acknowledge(driver: &Driver, last: EventId) {
-    let acknowledged = driver.tidy(move |wallet| {
-        Box::pin(async move { Ok(wallet.app_mut().ack_events_for("paykit", last).await?) })
-    });
+    let acknowledged = driver
+        .tidy(move |wallet| Box::pin(async move { Ok(wallet.acknowledge_events(last).await?) }));
     acknowledged.await.unwrap();
 }
 
 /// An app of `signer` with `scopes`, joined on `env`.
-async fn join(
+pub(crate) async fn join(
     signer: &TestSigner,
     env: AppEnv,
     scopes: AppScopes,

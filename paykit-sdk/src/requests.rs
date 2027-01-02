@@ -442,7 +442,7 @@ pub enum MessageDelivery {
         /// How many times it was tried. A try that finds the recipient still out of reach may
         /// not count.
         tries: u64,
-        /// The last failure, without content.
+        /// The last failure, as the client's text. Show its [`delivery_code`] instead.
         last_error: Option<String>,
     },
     /// "Waiting for them to admit you": the recipient's Dispatch answered `403 not_admitted`,
@@ -477,7 +477,7 @@ pub enum MessageDelivery {
     /// Dispatch although the message was never sent, and the host reads the request's state
     /// ([`Paykit::payee_activity`]) before it sends it again.
     Failed {
-        /// Why, without content.
+        /// Why, as the client's text. Show its [`delivery_code`] instead.
         reason: String,
         /// When, app clock: when it was refused or given up, or its batch dropped.
         failed_at_ms: u64,
@@ -524,6 +524,49 @@ impl MessageDelivery {
             Delivery::Kept { batch_id, .. } => Self::Kept { batch_id },
             // A state a later client adds, which this SDK doesn't name.
             other => Self::Other(other),
+        }
+    }
+}
+
+/// The code of a delivery failure, from the text a [`MessageDelivery`] keeps of it: the
+/// `last_error` of [`MessageDelivery::Queued`] or the `reason` of [`MessageDelivery::Failed`].
+///
+/// It is `batch_dropped`, `not_sealed`, `timeout` or an error code of the Dispatch, such as
+/// `rate_limited` (Dispatch wire 7.6), and `unknown` for every other text. The client keeps a
+/// failure only as text, which can hold what the service said after its error code, so a host
+/// shows, logs or passes on this code and never the text.
+#[must_use]
+pub fn delivery_code(error: &str) -> &'static str {
+    match error {
+        "the batch carrying it was dropped" => "batch_dropped",
+        "not sealed" => "not_sealed",
+        "timed out" => "timeout",
+        _ => {
+            let error = error
+                .strip_prefix("the batch carrying it was refused: ")
+                .unwrap_or(error);
+            let header = error.split_once(':').map_or(error, |(header, _)| header);
+            let checked = |name: &str, status: &str| {
+                ErrorCode::parse(name)
+                    .filter(|code| Some(code.status()) == status.parse::<u16>().ok())
+            };
+            // `<status> <name> before the body was read (status <status>)`: both statuses
+            // name the same answer.
+            if let Some((answer, status)) = header
+                .strip_suffix(')')
+                .and_then(|s| s.split_once(" before the body was read (status "))
+            {
+                return answer
+                    .split_once(' ')
+                    .filter(|(named, _)| *named == status)
+                    .and_then(|(_, name)| checked(name, status))
+                    .map_or("unknown", ErrorCode::as_str);
+            }
+            let code = match header.split_once(' ') {
+                Some((status, name)) => checked(name, status),
+                None => ErrorCode::parse(header),
+            };
+            code.map_or("unknown", ErrorCode::as_str)
         }
     }
 }
@@ -6104,6 +6147,99 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn test_delivery_code_names_each_failure_it_knows() {
+        for (text, code) in [
+            ("the batch carrying it was dropped", "batch_dropped"),
+            ("not sealed", "not_sealed"),
+            ("timed out", "timeout"),
+            ("429 rate_limited: outside text", "rate_limited"),
+            ("403 not_admitted", "not_admitted"),
+            ("rate_limited", "rate_limited"),
+            ("rate_limited: outside text", "rate_limited"),
+            (
+                "the batch carrying it was refused: 413 too_large: outside text",
+                "too_large",
+            ),
+            // The service's own words name no code.
+            (
+                "429 rate_limited: 404 not_found before the body was read (status 404)",
+                "rate_limited",
+            ),
+            (
+                "404 not_found before the body was read (status 404)",
+                "not_found",
+            ),
+            (
+                "429 rate_limited before the body was read (status 429): outside text",
+                "rate_limited",
+            ),
+        ] {
+            assert_eq!(delivery_code(text), code, "{text}");
+        }
+    }
+
+    #[test]
+    fn test_delivery_code_of_any_other_text_is_unknown() {
+        for text in [
+            "",
+            "outside text",
+            "outside: rate_limited",
+            "outside text: 429 rate_limited",
+            // A status that isn't the code's, and a code the Dispatch doesn't define.
+            "500 rate_limited",
+            "x rate_limited",
+            "429 a_later_code: outside text",
+            "429 rate_limited outside text",
+            // The two statuses disagree, or aren't the code's, or the name is bare.
+            "500 rate_limited before the body was read (status 429)",
+            "429 rate_limited before the body was read (status 500)",
+            "500 rate_limited before the body was read (status 500)",
+            "rate_limited before the body was read (status 429)",
+        ] {
+            assert_eq!(delivery_code(text), "unknown", "{text}");
+        }
+    }
+
+    /// The texts the client writes from its own errors, as the outbox keeps them: a rewording
+    /// of one fails here rather than turning its code into `unknown`. The two sentences of a
+    /// dropped or refused kept batch are the client's own words, as above.
+    #[test]
+    fn test_delivery_code_reads_what_the_client_writes() {
+        let answer = |code: ErrorCode| ClientError::Dispatch {
+            status: code.status(),
+            code,
+            message: "outside text".into(),
+            current: Value::Null,
+            known_version: None,
+            retry_after: None,
+            head_present: false,
+        };
+        for code in ErrorCode::ALL {
+            let unread = ClientError::BodyUnread {
+                status: code.status(),
+                code,
+                retry_after: None,
+            };
+            for text in [
+                answer(code).to_string(),
+                unread.to_string(),
+                format!("the batch carrying it was refused: {code}"),
+            ] {
+                assert_eq!(delivery_code(&text), code.as_str(), "{text}");
+            }
+        }
+        let timeout = pubky_dispatch_client::error::TransportError::Timeout;
+        assert_eq!(delivery_code(&timeout.to_string()), "timeout");
+        // A code the client doesn't know (Dispatch wire 7.6).
+        let later = ClientError::UnknownCode {
+            status: 403,
+            code: "a_later_code".into(),
+            retry_after: None,
+        };
+        assert_eq!(delivery_code(&later.to_string()), "unknown");
     }
 
     fn view(state: &str, outcome: &str) -> ClaimView {

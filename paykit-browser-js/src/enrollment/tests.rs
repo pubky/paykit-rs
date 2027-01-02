@@ -3,13 +3,12 @@
 
 use super::*;
 use crate::error::StorageError;
-use crate::test_world::paykit_spec;
+use crate::test_world::{approve, paykit_spec};
 use crate::testing::NoWait;
 use paykit_sdk::rail::FakeRail;
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{Fault, FaultStore, MemoryStore};
 use pubky_dispatch_client::testing::{Seeds, TestHomeserver, TestIdentity, TestSigner, START_MS};
-use pubky_dispatch_core::records::{AppCertBody, ListedApp, DEFAULT_CERT_LIFETIME_MS};
 use pubky_dispatch_core::scopes::Permission;
 
 const REFERENCE: [u8; 16] = [1; 16];
@@ -64,37 +63,7 @@ impl World {
         request: &EnrollmentRequest,
         scopes: &RequestedScopes,
     ) -> Vec<u8> {
-        let key = self.signer.identity().key();
-        let request =
-            AppRequest::verify(&serde_json::from_slice(&request.signed_request).unwrap()).unwrap();
-        let body = request.body();
-        let cert = AppCert::issue(
-            key,
-            AppCertBody::new(
-                self.identity(),
-                body.signing_key,
-                body.bundle_key,
-                scopes.scopes.clone(),
-                &scopes.permissions,
-                START_MS,
-                START_MS + DEFAULT_CERT_LIFETIME_MS,
-            ),
-        )
-        .unwrap();
-        let listed = ListedApp {
-            app_id: cert.app_id(),
-            cert: cert.hash(),
-        };
-        let doc = self.signer.next_doc(|doc| {
-            doc.apps.retain(|app| app.app_id != listed.app_id);
-            doc.apps.push(listed);
-        });
-        let doc = doc.unwrap();
-        let has_keys = |scope: &str| self.signer.spec().has_keys(scope);
-        let approval = Approval::issue(key, &request, cert, doc, &has_keys).unwrap();
-        ApprovalClaim::sign(key, auth, &approval)
-            .unwrap()
-            .plaintext()
+        approve(&self.signer, auth, &request.signed_request, scopes)
     }
 
     /// An enrollment up to its accepted approval. Returns the claim.

@@ -1,9 +1,11 @@
 //! What the host's JavaScript gives a wallet, in the worker that runs it: the Homeserver reader,
-//! the payment method, and the choice of the store's wrapping key. `wasm32-unknown-unknown` only.
+//! the payment method, the choice of the store's wrapping key, and the callback that takes what the
+//! feed loop reads. `wasm32-unknown-unknown` only.
 //!
 //! A callback may return a promise or a plain value. Nothing of an error it throws is passed on
 //! or shown: only the error's `code` is read, and compared with the codes named here. Calling the
-//! wallet before a callback returns is refused ([`WalletError::Reentrant`]).
+//! wallet before a callback returns is refused ([`WalletError::Reentrant`]), except from the one of
+//! the feed loop ([`hand_over`]), which the wallet doesn't wait for.
 
 use js_sys::{Array, Function, Object, Promise, Reflect};
 use paykit_browser::send::run_local;
@@ -18,10 +20,12 @@ use crate::error::WalletError;
 use crate::runtime::{in_callback, Runtime};
 
 mod environment;
+mod feed;
 mod homeserver;
 mod method;
 
 pub use environment::{app_env, config, open_store, wrapping_key};
+pub use feed::{hand_over, until_aborted};
 pub use homeserver::JsHomeserver;
 pub use method::host_rail;
 
@@ -107,6 +111,30 @@ fn member(object: &JsValue, name: &str) -> Option<JsValue> {
     Reflect::get(object, &name.into()).ok()
 }
 
+/// The member `name`, `None` when it is left out or null.
+pub(crate) fn optional(object: &JsValue, name: &str) -> Option<JsValue> {
+    member(object, name).filter(|value| !value.is_null() && !value.is_undefined())
+}
+
+/// The member `name`.
+///
+/// # Errors
+///
+/// [`WalletError::InvalidInput`] naming it, when it is left out or null.
+pub(crate) fn required(object: &JsValue, name: &'static str) -> Result<JsValue, WalletError> {
+    optional(object, name).ok_or(WalletError::InvalidInput { field: name })
+}
+
+/// The text `name`, `None` when it is anything else.
+pub(crate) fn text(object: &JsValue, name: &str) -> Option<String> {
+    member(object, name)?.as_string()
+}
+
+/// The entries of an array, `None` for anything else.
+pub(crate) fn list(value: &JsValue) -> Option<Vec<JsValue>> {
+    Some(value.dyn_ref::<Array>()?.to_vec())
+}
+
 /// Whether what a callback threw has this `code`.
 fn has_code(thrown: &JsValue, code: &str) -> bool {
     member(thrown, "code").is_some_and(|known| known.as_string().as_deref() == Some(code))
@@ -123,4 +151,4 @@ fn object<const N: usize>(members: [(&str, JsValue); N]) -> JsValue {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

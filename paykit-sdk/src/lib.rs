@@ -179,8 +179,8 @@ pub use receive::{
 pub use reconcile::{Doubtful, ReconcileFinish, ReconcileReport, Resolution};
 pub use refusal_reasons::{HeldForUserReason, ListingRetry, NotNowReason, RecoveryReason};
 pub use requests::{
-    AcceptOptions, ActivityList, MessageDelivery, PayeeActivity, PayeeStatus, RequestDraft,
-    RequestRef, RequestStatus, RequestView, SentMessage, SentRequest, StoppedBy,
+    delivery_code, AcceptOptions, ActivityList, MessageDelivery, PayeeActivity, PayeeStatus,
+    RequestDraft, RequestRef, RequestStatus, RequestView, SentMessage, SentRequest, StoppedBy,
 };
 pub use resend::{ResendSelection, RESEND_COOLDOWN_MS};
 #[cfg(feature = "test-support")]

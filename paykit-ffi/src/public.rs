@@ -2,11 +2,11 @@
 
 use crate::{NativeWallet, WalletError};
 use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
+use paykit_sdk::delivery_code;
 use pubky_dispatch_client::{
     app::{Publication, DEFAULT_CALL_BUDGET_MS},
     transport::TransportError,
 };
-use pubky_dispatch_core::http::ErrorCode;
 use std::{collections::BTreeMap, fmt, time::Duration};
 
 /// A public Payment Endpoint in the app's signed record (Paykit spec 4).
@@ -176,45 +176,6 @@ impl From<paykit_sdk::MessageDelivery> for MessageDelivery {
                 failed_at_ms,
             },
             _ => Self::Other,
-        }
-    }
-}
-
-// The outbox can store a formatted Dispatch answer, including the service's message.
-// Only a recognized code crosses the binding (Dispatch wire 7.6). The pinned client keeps a
-// failure only as its text, whose error code reads `<status> <name>`; a text these bindings
-// don't recognize is `unknown`, never another code.
-fn delivery_code(error: &str) -> &'static str {
-    match error {
-        "the batch carrying it was dropped" => "batch_dropped",
-        "not sealed" => "not_sealed",
-        "timed out" => "timeout",
-        _ => {
-            let error = error
-                .strip_prefix("the batch carrying it was refused: ")
-                .unwrap_or(error);
-            let header = error.split_once(':').map_or(error, |(header, _)| header);
-            let checked = |name: &str, status: &str| {
-                ErrorCode::parse(name)
-                    .filter(|code| Some(code.status()) == status.parse::<u16>().ok())
-            };
-            // `<status> <name> before the body was read (status <status>)`: both statuses
-            // name the same answer.
-            if let Some((answer, status)) = header
-                .strip_suffix(')')
-                .and_then(|s| s.split_once(" before the body was read (status "))
-            {
-                return answer
-                    .split_once(' ')
-                    .filter(|(named, _)| *named == status)
-                    .and_then(|(_, name)| checked(name, status))
-                    .map_or("unknown", ErrorCode::as_str);
-            }
-            let code = match header.split_once(' ') {
-                Some((status, name)) => checked(name, status),
-                None => ErrorCode::parse(header),
-            };
-            code.map_or("unknown", ErrorCode::as_str)
         }
     }
 }
