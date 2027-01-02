@@ -7,7 +7,7 @@
 //!
 //! A read holds the wallet until the Dispatch answers, or until its request's time limit. So after a
 //! request without an answer ([`OwnDispatch`](crate::own_dispatch::OwnDispatch)) the loop first
-//! asks, without the wallet, whether the Dispatch answers again.
+//! asks, without the wallet, whether the Dispatch answers again. So does [`Driver::receive`].
 
 use std::future::Future;
 use std::sync::Arc;
@@ -149,7 +149,7 @@ fn is_final(error: &WalletError) -> bool {
 /// It never keeps a read from what that does without this answer. An app whose reads wait for
 /// something else, as a paused one's do, asks nothing, and an account that is at a later generation
 /// needs no answer of the Dispatch it left (Dispatch spec 12.5, 12.6).
-async fn dispatch_answers(shared: &Shared<Paykit>) -> Result<(), WalletError> {
+pub(crate) async fn dispatch_answers(shared: &Shared<Paykit>) -> Result<(), WalletError> {
     let dispatch = &shared.own_dispatch;
     if dispatch.unanswered().is_none() {
         return Ok(());

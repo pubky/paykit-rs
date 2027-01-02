@@ -250,8 +250,9 @@ impl JsWallet {
     /// further. If it fails, acknowledge nothing until a later read succeeds: "Events" in the docs of
     /// `Wallet` has the whole rule.
     ///
-    /// While the user's Dispatch doesn't answer, this holds up the other calls until its time limit,
-    /// up to 40 seconds. To read again and again, call `followFeed`, which asks the Dispatch first.
+    /// After a request that the user's Dispatch didn't answer, this first asks whether it answers
+    /// again, and the other calls go on meanwhile. If it doesn't, this rejects with the error of a
+    /// read without an answer. To read again and again, call `followFeed`.
     pub fn receive(&self) -> Promise {
         self.promise(Ok(self.driver.receive()), |summary, refusals| {
             js_value(&ReceiveReportView::new(summary, refusals))

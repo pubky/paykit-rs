@@ -260,10 +260,10 @@ other answer and every error of `onRead` end the loop. A failed read is handed o
 
 While the user's own Dispatch doesn't answer, the loop leaves the wallet to the other calls. After a
 request without an answer it first asks, without the wallet, whether the Dispatch answers again. If
-it doesn't, `onRead` gets the error of a read without an answer. A read that is under way as the
-Dispatch falls silent still holds the wallet until its time limit, up to 40 seconds. So does the read
-that comes once the sender of a waiting message was looked up, and each `receive` the page calls
-itself. These ask nothing first: to read again and again, follow the feed.
+it doesn't, `onRead` gets the error of a read without an answer. A `receive` that the page calls
+itself does the same, and rejects with that error. A read that is under way as the Dispatch falls
+silent still holds the wallet until its time limit, up to 40 seconds. So does the read that comes once
+the sender of a waiting message was looked up, which asks nothing first.
 
 After each read that succeeded, the host stores what the events say, and only then acknowledges up to
 the last event with an `id` among those in that read's report and those it had listed before the read.

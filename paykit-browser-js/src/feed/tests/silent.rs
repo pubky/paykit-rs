@@ -1,4 +1,4 @@
-//! The loop while the user's own Dispatch doesn't answer.
+//! The reads of the feed while the user's own Dispatch doesn't answer.
 
 use super::*;
 use crate::testing::SlowHomeserver;
@@ -387,4 +387,87 @@ async fn test_feed_question_ends_for_a_message_that_can_be_judged() {
     s.p.host.runtime.settled().await;
     let read: Vec<String> = follower.events().into_iter().flat_map(kinds).collect();
     assert_eq!(read, [REQUEST]);
+}
+
+#[tokio::test]
+async fn test_feed_receive_asks_a_silent_dispatch_while_the_calls_go_on() {
+    let mut s = Silent::new().await;
+    s.unanswered_call().await;
+    s.feed_reads();
+    s.silence(true);
+    let read = tokio::spawn(s.p.driver.receive());
+    s.p.host.runtime.settled().await;
+    assert_eq!((s.feed_reads(), s.under_way()), (vec![ASK], 1));
+    // No time passes for them.
+    let call = s.p.driver.call(|_| Box::pin(async { Ok(()) }));
+    call.await.unwrap();
+    assert_eq!(s.p.status().await, RequestStatus::Open);
+    s.pass(LIMIT_MS - 1).await;
+    assert!(!read.is_finished());
+    s.pass(1).await;
+    assert!(read.is_finished());
+    let error = read.await.unwrap().unwrap_err();
+    assert_eq!(error.case(), "OutcomeUnknown");
+    assert_eq!(error.failure().unwrap().code, "transport_no_answer");
+    assert_eq!(s.feed_reads(), [""; 0]);
+}
+
+#[tokio::test]
+async fn test_feed_receive_reads_once_the_dispatch_answers_again() {
+    let mut s = Silent::new().await;
+    send_request(&mut s.p.world.shop, s.p.id).await;
+    s.unanswered_call().await;
+    s.feed_reads();
+    s.silence(true);
+    let read = tokio::spawn(s.p.driver.receive());
+    s.p.host.runtime.settled().await;
+    assert_eq!(s.feed_reads(), [ASK]);
+    s.silence(false);
+    let read = read.await.unwrap().unwrap();
+    assert_eq!(kinds(read.report.events), [REQUEST]);
+    assert!(!s.feed_reads().contains(&ASK));
+    // The next one asks nothing either.
+    s.p.driver.receive().await.unwrap();
+    assert!(!s.feed_reads().contains(&ASK));
+}
+
+#[tokio::test]
+async fn test_feed_receive_is_queued_at_once_unless_it_asks() {
+    for asks in [false, true] {
+        let mut s = Silent::new().await;
+        if asks {
+            s.unanswered_call().await;
+        }
+        s.feed_reads();
+        drop(s.p.driver.receive());
+        s.p.host.runtime.settled().await;
+        let reads: &[&str] = if asks { &[] } else { &[READ] };
+        assert_eq!(s.feed_reads(), reads);
+    }
+}
+
+#[tokio::test]
+async fn test_feed_receive_that_asks_ends_as_the_wallet_closes() {
+    let mut s = Silent::new().await;
+    s.unanswered_call().await;
+    s.feed_reads();
+    s.silence(true);
+    let read = tokio::spawn(s.p.driver.receive());
+    s.p.host.runtime.settled().await;
+    assert_eq!((s.feed_reads(), s.under_way()), (vec![ASK], 1));
+    s.p.driver.close().await.unwrap();
+    s.p.host.runtime.settled().await;
+    assert!(read.is_finished());
+    assert!(matches!(read.await.unwrap(), Err(WalletError::Closed)));
+    assert_eq!((s.feed_reads(), s.under_way()), (vec![], 0));
+}
+
+#[tokio::test]
+async fn test_feed_receive_from_inside_a_callback_asks_nothing() {
+    let mut s = Silent::new().await;
+    s.unanswered_call().await;
+    s.feed_reads();
+    let read = in_callback(|| s.p.driver.receive());
+    assert!(matches!(read.await, Err(WalletError::Reentrant)));
+    assert_eq!(s.feed_reads(), [""; 0]);
 }

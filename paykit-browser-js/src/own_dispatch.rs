@@ -10,8 +10,9 @@ use pubky_dispatch_client::transport::{
 use crate::input::pubky_id_text;
 
 /// A wallet's transport, which notes whether the last request to the user's own account got an
-/// answer. After one that didn't, the feed loop asks the Dispatch without the wallet before it
-/// reads ([`Driver::follow_feed`](crate::driver::Driver::follow_feed)).
+/// answer. After one that didn't, the Dispatch is asked without the wallet before the feed is read
+/// ([`Driver::follow_feed`](crate::driver::Driver::follow_feed),
+/// [`Driver::receive`](crate::driver::Driver::receive)).
 ///
 /// Each wallet has its own: [`Self::before`] puts it into what the wallet is opened on, and
 /// [`Driver::start`](crate::driver::Driver::start) takes the same one.
