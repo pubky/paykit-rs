@@ -327,6 +327,8 @@ impl NativeWallet {
     /// every check of a payment anew and calls the payment method's `pay` with the attempt ID.
     /// `pay` then pays the hold invoice, or broadcasts exactly the lockup named here.
     ///
+    /// The deadline is judged once more after those checks, right before `pay`.
+    ///
     /// Past the deadline, or with too little of a submarine invoice's life left, or when the
     /// payment was cancelled or can't be made any more, the record gets `unfunded` and the
     /// attempt ends: `Unfunded`. So it does, with nothing written, on a compacted record. An
@@ -471,7 +473,9 @@ impl NativeWallet {
                         SwapWrite::AwaitsRecovery { .. } => return Err(later(AWAITS_RECOVERY)),
                     }
                 }
-                match app.fund_staged_attempt(attempt).await {
+                // The reads before the handoff take time too, so the deadline is judged again
+                // after them, right before the payment method's call (swap spec Section 5).
+                match app.fund_staged_attempt_before(attempt, deadline).await {
                     Ok(PayOutcome::Resolved { .. }) => {
                         let outcome = told(&payment(app, &attempt).await?, resolved(&attempt));
                         ended(app, &attempt, Some(&link), outcome).await

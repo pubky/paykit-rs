@@ -2458,6 +2458,9 @@ pub(crate) enum Handoff {
         /// an unconfirmed Dispatch lookup was given for: it covers that version only (Paykit
         /// spec 7.2 step 1).
         confirmed_for: Option<[u8; 32]>,
+        /// The caller's own deadline for this handoff, a service time
+        /// ([`Paykit::fund_staged_attempt_before`]): none goes from then on.
+        handoff_before_ms: Option<u64>,
     },
     /// A repeat under the same idempotency key, harmless only within the method's
     /// idempotency retention (Paykit spec 7.2), and made only while it can complete before
@@ -8398,7 +8401,7 @@ impl Paykit {
                 }
                 // The agreement came: the wait ends with a handoff on a view renewed after it,
                 // whatever the view taken at the attempt showed.
-                CommitOutcome::Proceed => on_heap(|| self.end_wait(entry)).await,
+                CommitOutcome::Proceed => on_heap(|| self.end_wait(entry, None)).await,
             };
         }
         // The entry stays `Attempted`, known unsubmitted, through the acceptance's journaling
@@ -8418,6 +8421,7 @@ impl Paykit {
                     blocked_confirmed,
                     renewed: None,
                     confirmed_for,
+                    handoff_before_ms: None,
                 },
                 acceptance,
                 Some(&claim),
@@ -8447,6 +8451,28 @@ impl Paykit {
     /// restored from a backup, or one that went on to its handoff, is refused as
     /// [`Refusal::Usage`].
     pub async fn fund_staged_attempt(&mut self, attempt_id: AttemptId) -> Result<PayOutcome> {
+        self.fund_staged(attempt_id, None).await
+    }
+
+    /// [`Paykit::fund_staged_attempt`] for an attempt that may be handed off only before
+    /// `deadline_ms`, a service time in milliseconds, such as a swap's funding deadline (swap
+    /// spec Section 5). The reads this call makes take time, so the deadline is judged after
+    /// them, by the service time then, with nothing awaited between that and the payment
+    /// method's call. From the deadline on the attempt is written `failed` and refused as
+    /// [`Refusal::AttemptFailed`] over [`Refusal::DeadlinePassed`]; nothing is paid.
+    pub async fn fund_staged_attempt_before(
+        &mut self,
+        attempt_id: AttemptId,
+        deadline_ms: u64,
+    ) -> Result<PayOutcome> {
+        self.fund_staged(attempt_id, Some(deadline_ms)).await
+    }
+
+    async fn fund_staged(
+        &mut self,
+        attempt_id: AttemptId,
+        handoff_before_ms: Option<u64>,
+    ) -> Result<PayOutcome> {
         let _delivery = self.delivery_operation();
         self.refuse_held_back()?;
         self.refresh_own()?;
@@ -8461,7 +8487,7 @@ impl Paykit {
         if let Some(answer) = staged_answer(&entry)? {
             return Ok(answer);
         }
-        let outcome = on_heap(|| self.end_wait(entry)).await?;
+        let outcome = on_heap(|| self.end_wait(entry, handoff_before_ms)).await?;
         // Kept for `payment_outcomes`, as [`Paykit::finish_pay_result`] keeps the outcome of
         // every other payment call.
         let _ = self.record_payment_outcome(&outcome).await;
@@ -8484,7 +8510,14 @@ impl Paykit {
     /// Before that view, a payment of a request or a Billing Period the user started judges
     /// what waits of the payee's, which may be their cancellation (Paykit spec 8.1, "Messages
     /// not judged yet").
-    pub(crate) async fn end_wait(&mut self, mut entry: JournalEntry) -> Result<PayOutcome> {
+    ///
+    /// `handoff_before_ms` is the caller's own deadline for the handoff
+    /// ([`Paykit::fund_staged_attempt_before`]), judged with the last checks before it.
+    pub(crate) async fn end_wait(
+        &mut self,
+        mut entry: JournalEntry,
+        handoff_before_ms: Option<u64>,
+    ) -> Result<PayOutcome> {
         let attempt_id = entry.attempt()?;
         let by = entry.started_by();
         self.app
@@ -8630,6 +8663,7 @@ impl Paykit {
                     blocked_confirmed,
                     renewed: Some((orphan_after_s, (read_service_ms, read_instant))),
                     confirmed_for,
+                    handoff_before_ms,
                 },
                 acceptance,
                 None,
@@ -13518,6 +13552,22 @@ impl Paykit {
             .max(read_ms)
     }
 
+    /// The service time at device time `now`, for a deadline the caller sets: the latest one
+    /// verified, or that of the claim read `renewed` names plus the time since ([`Answered`]),
+    /// if later. Only the device clock's progress counts, not what it shows, so one set wrong
+    /// ends no attempt early.
+    fn service_time_since(
+        &self,
+        answered: &Answered,
+        now: u64,
+        renewed: Option<(u64, (u64, web_time::Instant))>,
+    ) -> u64 {
+        let read_ms = renewed.map_or(answered.opened_at_ms, |(_, (service_ms, _))| service_ms);
+        self.service_time()
+            .unwrap_or(0)
+            .max(read_ms.saturating_add(answered.age_ms(now)))
+    }
+
     /// Whether the app's own certificate has expired by the service time a handoff goes at
     /// now ([`Paykit::service_time_at_handoff`]), with the clock tolerance (Paykit spec 7.2
     /// step 1, "Handoff window"; Dispatch spec 3.2).
@@ -13701,9 +13751,16 @@ impl Paykit {
                 }
             }
             Handoff::First {
-                answered, renewed, ..
+                answered,
+                renewed,
+                handoff_before_ms,
+                ..
             } => {
-                if deadline_passed {
+                if deadline_passed
+                    || handoff_before_ms.is_some_and(|deadline| {
+                        self.service_time_since(&answered, now, renewed) >= deadline
+                    })
+                {
                     return Ok(FinalCheck::Refused(Refusal::DeadlinePassed));
                 }
                 if let Some((orphan_after_s, read_at)) = renewed {
@@ -16325,6 +16382,7 @@ mod judged_plan_tests {
                 blocked_confirmed: false,
                 renewed: None,
                 confirmed_for: None,
+                handoff_before_ms: None,
             };
             let checked = Box::pin(
                 r.wallet
