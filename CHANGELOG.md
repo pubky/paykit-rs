@@ -43,11 +43,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - Once a `receive` has returned, a host may also acknowledge the duty events it had listed before, with
   none in that receive's report. Until now the docs allowed only the report's own, so the listed ones
   came back at every start. The host guide has the rule under "Notices and errors".
-- What the user sends while their Dispatch doesn't answer goes by itself once a `receive`, or a later
-  write, has reached the Dispatch again. Before, a lone request with `delivery` `Kept` reached the
-  payer only after a `flush`. An app closed before that still calls `flush` after its first `receive`
-  that succeeds. A Rust host does nothing new: `Paykit::kept_to_send` is now `true` then, and
-  `Paykit::send_kept` sends the messages (Paykit spec 8.1).
+- What the user sends while their Dispatch doesn't answer goes by itself once a `receive`, a
+  `resume_payments` or a later write, also a refused one, has reached the Dispatch again. Before, a
+  lone request with `delivery` `Kept` reached the payer only after a `flush`. An app closed before
+  that still calls `flush` after its first `receive` that succeeds. A Rust host does nothing new:
+  `Paykit::kept_to_send` is now `true` then, and `Paykit::send_kept` sends the messages (Paykit spec
+  8.1).
 - In Rust, `delivery_code` gives the stable code of the failure that `MessageDelivery::Queued` or
   `MessageDelivery::Failed` keeps as text, as the Kotlin and Swift bindings show it.
 

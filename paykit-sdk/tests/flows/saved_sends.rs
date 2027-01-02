@@ -668,6 +668,96 @@ async fn test_saved_sends_go_by_themselves_once_a_later_write_sent_them() {
     );
 }
 
+/// Bringing the payments up to date sends what was saved as a receive does: the messages that waited
+/// go with no read and no flush, also where it didn't get to all that was saved.
+#[tokio::test]
+async fn test_saved_sends_go_by_themselves_once_a_resume_sent_them() {
+    // A resume tries the saved writes twice, four each time.
+    for requests in [1, 10] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = Box::pin(shop(&w)).await;
+        let stall = Stall::before(&w, &w.bob, BOB_ORIGIN);
+        stall.set(ALL);
+        let (mut messages, mut batches) = (Vec::new(), Vec::new());
+        for _ in 0..requests {
+            let draft = draft("1", w.clock.now_ms());
+            let sent = shop.send_request(w.alice_id(), draft).await.unwrap();
+            batches.push(saved(&w, &shop, &sent.msg_id, &sent.delivery).await);
+            messages.push(sent.msg_id);
+        }
+        if shop.kept_to_send() {
+            shop.send_kept().await.unwrap();
+        }
+        // While the Dispatch is silent, no resume asks for a send.
+        for _ in 0..2 {
+            shop.resume_payments().await.unwrap();
+            assert!(!shop.kept_to_send(), "{requests}");
+        }
+        assert_batches(&shop, &batches, false).await;
+
+        stall.set(None);
+        shop.resume_payments().await.unwrap();
+        let (went, left) = batches.split_at(requests.min(8));
+        assert_batches(&shop, went, true).await;
+        assert_batches(&shop, left, false).await;
+        assert!(received(&mut wallet).await.is_empty(), "{requests}");
+        assert!(shop.kept_to_send(), "{requests}");
+        send_saved(&mut shop, left, &messages).await;
+        let all = vec!["paykit.payment_request"; requests];
+        assert_eq!(received(&mut wallet).await, all);
+        // Nothing waits any more.
+        shop.resume_payments().await.unwrap();
+        assert!(!shop.kept_to_send(), "{requests}");
+    }
+}
+
+/// With nothing saved, a resume asks for no send, whether the Dispatch answers or not.
+#[tokio::test]
+async fn test_saved_sends_resume_with_nothing_saved_asks_for_none() {
+    let w = World::new();
+    let mut shop = Box::pin(shop(&w)).await;
+    let stall = Stall::before(&w, &w.bob, BOB_ORIGIN);
+    for part in [None, ALL] {
+        stall.set(part);
+        shop.resume_payments().await.unwrap();
+        assert!(!shop.kept_to_send(), "{part:?}");
+    }
+}
+
+/// A cancellation made again sends the saved one, which the payee then gets with no read and no
+/// flush, though the call itself is refused.
+#[tokio::test]
+async fn test_saved_sends_cancellation_made_again_goes_by_itself() {
+    for recurring in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let now = w.clock.now_ms();
+        let asked = match recurring {
+            true => monthly(now, None),
+            false => draft("1", now),
+        };
+        let request = request_from(&mut shop, w.alice_id(), asked).await;
+        received(&mut wallet).await;
+        let stall = Stall::before(&w, &w.alice, ALICE_ORIGIN);
+        stall.set(WRITES);
+        let kept = Box::pin(wallet.cancel_request(&request, None)).await;
+        assert!(kept.unwrap_err().kept_batch().is_some(), "{recurring}");
+        assert!(!wallet.kept_to_send(), "{recurring}");
+
+        stall.set(None);
+        let again = Box::pin(wallet.cancel_request(&request, None)).await;
+        assert_eq!(again.unwrap_err().refusal(), Some(&Refusal::Cancelled));
+        assert!(received(&mut shop).await.is_empty(), "{recurring}");
+        assert!(wallet.kept_to_send(), "{recurring}");
+        wallet.send_kept().await.unwrap();
+        assert!(!wallet.kept_to_send(), "{recurring}");
+        let cancellation = ["paykit.payment_request_cancellation"];
+        assert_eq!(received(&mut shop).await, cancellation, "{recurring}");
+    }
+}
+
 /// A payee unblocks a payer and sends them a request in one stall: once it ends, the request
 /// goes with the unblock.
 #[tokio::test]
