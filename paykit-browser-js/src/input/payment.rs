@@ -19,7 +19,7 @@ use crate::views::RequestIdView;
 /// The choices of a payment made by hand.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PaymentOptions {
+pub(super) struct PaymentOptions {
     destination: Option<Map<String, Value>>,
     unconfirmed_identity: Option<bool>,
     confirmed: Option<Vec<String>>,
@@ -29,7 +29,7 @@ struct PaymentOptions {
 /// [`ShownDestinationView`](crate::views::payment::ShownDestinationView) writes it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Destination {
+pub(super) struct Destination {
     app_id: Option<String>,
     identifier: Option<String>,
     payload: Option<String>,
@@ -43,7 +43,7 @@ struct Destination {
 /// The choices of a preview.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PreviewOptions {
+pub(super) struct PreviewOptions {
     public_endpoints: Option<bool>,
     unconfirmed_identity: Option<bool>,
     confirmed: Option<Vec<String>>,
@@ -224,4 +224,4 @@ fn choices(
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests;
+pub(super) mod tests;

@@ -1,0 +1,57 @@
+// Written by the tests of paykit-browser-js. Never edit it by hand.
+import type { CallTable, PaykitCalls, WalletCalls } from "./calls.js";
+
+/** The functions that give a wallet, with the names of their arguments. */
+export const paykitCalls = {
+  acceptApproval: ["host","reference","identity","claim"],
+  beginEnrollment: ["host","reference","scopes"],
+  completeEnrollment: ["host","reference"],
+  openWallet: ["host","appId"],
+  prepareEnrollment: ["host","reference","authRequest","scopes"],
+} as const satisfies CallTable<PaykitCalls>;
+
+/** The calls of a wallet, with the names of their arguments. */
+export const walletCalls = {
+  acknowledgeEvents: ["through"],
+  acknowledgeNotice: ["id"],
+  acknowledgePaymentOutcome: ["outcome"],
+  allowList: [],
+  block: ["peer"],
+  blockedCounterparties: [],
+  cancelRequest: ["id","reason"],
+  cancelSentRequest: ["record","reason"],
+  close: [],
+  confirmPayment: ["record","options"],
+  confirmPossiblyCancelled: ["id","ref"],
+  flush: [],
+  followFeed: ["onRead","signal"],
+  keepPeer: ["peer"],
+  keepPeers: ["peers"],
+  keptPeer: ["peer"],
+  messageDelivery: ["messageId"],
+  messageDeliveryAfterTry: ["messageId"],
+  notices: [],
+  payRequest: ["id","options"],
+  payeeActivity: [],
+  payment: ["attemptId"],
+  paymentOutcomes: [],
+  payments: [],
+  publishListTo: ["recipient","endpoints"],
+  receipts: [],
+  receive: [],
+  rejectRequest: ["id","reason"],
+  removeKeptPeer: ["peer"],
+  removePeers: ["peers"],
+  removeReply: ["peer"],
+  request: ["id"],
+  requestDestinationPreview: ["id","options"],
+  requestReceipts: ["id"],
+  requests: [],
+  resumePayments: [],
+  retainedPayeeReceipts: [],
+  sendRequest: ["to","draft"],
+  unacknowledgedEvents: [],
+  unblock: ["peer"],
+  verifyPayment: ["record"],
+  withdrawListFrom: ["recipient"],
+} as const satisfies CallTable<WalletCalls>;

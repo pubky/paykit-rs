@@ -11,7 +11,7 @@ use crate::error::WalletError;
 /// left out, or `null`, isn't asked for.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct WalletScopes {
+pub(super) struct WalletScopes {
     pay: Option<bool>,
     request: Option<bool>,
     request_labels: Option<Vec<String>>,

@@ -8,7 +8,7 @@
 //!   and Kotlin bindings (`paykit-ffi`);
 //! - [`input`]: how IDs, amounts and whole numbers are written in JavaScript, the options of a
 //!   payment and of its preview, and what a payee passes: a request, a credit's options, a list;
-//! - [`views`]: the shapes of what a page gets, such as a request, a payment or an error;
+//! - [`views`]: the shapes of what a page and its payment method get, such as a request or an error;
 //! - [`refusals`]: the refusals a page was shown, kept for the user to confirm;
 //! - [`enrollment`]: an app's request, its approval and its join, kept in the host's store;
 //! - [`driver`]: the one owner of a wallet, which runs the page's calls in their order, and its
@@ -44,6 +44,8 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod calls;
 pub mod driver;
 pub mod enrollment;
 pub mod error;

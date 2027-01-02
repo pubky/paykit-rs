@@ -5,7 +5,7 @@ use paykit_sdk::{Notice, NoticeKind, RequestCount, SettlementSubject, StopSubjec
 use serde::Serialize;
 
 use super::peer::pubky_ids;
-use super::{case_name, identifiers, RequestIdView};
+use super::{case_names, identifiers, RequestIdView};
 use crate::input::{bytes_text, pubky_id_text, WholeNumber};
 
 /// A notice. Which fields are set depends on its kind, as the docs of [`Notice`] say.
@@ -54,31 +54,7 @@ impl From<Notice> for NoticeView {
     fn from(notice: Notice) -> Self {
         Self {
             id: notice.id,
-            kind: case_name!(
-                notice.kind,
-                NoticeKind {
-                    PaidAfterFailed,
-                    HeldWithoutPay,
-                    MessageGivenUp,
-                    AllowancePlacementExpired,
-                    AllowanceAcceptanceBeforeLoss,
-                    AllowanceWithdrawalConfirmed,
-                    PossiblyDelivered,
-                    ListDeliveryUnknown,
-                    BlockedMessagesLost,
-                    SettlementBucketFull,
-                    CreditNeedsUser,
-                    SettlementMarksChanged,
-                    SettlementCreditedTwice,
-                    SettlementCreditedElsewhere,
-                    DuplicatePaymentProof,
-                    DroppedMessagesLost,
-                    FloorRaiseWaiting,
-                    StopNotRecorded,
-                    PublicEndpointChangeNotPublished,
-                    RequestsNotRecorded,
-                }
-            ),
+            kind: notice_kind(notice.kind),
             settlement: notice.settlement.map(Into::into),
             attempt_id: notice.attempt_id.map(|id| id.to_text()),
             message_id: notice.msg_id,
@@ -97,11 +73,43 @@ impl From<Notice> for NoticeView {
             endpoints_offered: identifiers(&notice.endpoints_offered),
             endpoints_changed: identifiers(&notice.endpoints_changed),
             stop: notice.stop.map(Into::into),
-            request_count: notice
-                .request_count
-                .map(|count| case_name!(count, RequestCount { Sender, AllSenders })),
+            request_count: notice.request_count.map(request_count),
             most_counted: pubky_ids(&notice.most_counted),
         }
+    }
+}
+
+case_names! {
+    fn notice_kind(NoticeKind) in NOTICE_KINDS {
+        PaidAfterFailed,
+        HeldWithoutPay,
+        MessageGivenUp,
+        AllowancePlacementExpired,
+        AllowanceAcceptanceBeforeLoss,
+        AllowanceWithdrawalConfirmed,
+        PossiblyDelivered,
+        ListDeliveryUnknown,
+        BlockedMessagesLost,
+        SettlementBucketFull,
+        CreditNeedsUser,
+        SettlementMarksChanged,
+        SettlementCreditedTwice,
+        SettlementCreditedElsewhere,
+        DuplicatePaymentProof,
+        DroppedMessagesLost,
+        FloorRaiseWaiting,
+        StopNotRecorded,
+        PublicEndpointChangeNotPublished,
+        RequestsNotRecorded,
+        _ => "Other",
+    }
+}
+
+case_names! {
+    fn request_count(RequestCount) in REQUEST_COUNTS {
+        Sender,
+        AllSenders,
+        _ => "Other",
     }
 }
 

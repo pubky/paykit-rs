@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use super::receipt::ReceiptView;
 use super::refusal::RefusalView;
-use super::{case_name, identifiers, json_text, ActivityListView, AmountView, RequestIdView};
+use super::{case_names, identifiers, json_text, ActivityListView, AmountView, RequestIdView};
 use crate::input::{bytes_text, WholeNumber};
 use crate::refusals::Refusals;
 
@@ -83,23 +83,7 @@ impl OneTimeRequestView {
                 .map(identifiers),
             conversion: request.conversion.map(Into::into),
             metadata_json: request.metadata.map(json_text),
-            status: case_name!(
-                request.status,
-                RequestStatus {
-                    Open,
-                    BeingPaidHere,
-                    BeingHandledByOtherWallet,
-                    MayBePaid,
-                    Paid,
-                    Rejected,
-                    Cancelled,
-                    Expired,
-                    Held,
-                    Unrecorded,
-                    Blocked,
-                    Divergent,
-                }
-            ),
+            status: request_status(request.status),
             stop_reason: request.stop_reason,
             stopped_by: request.stopped_by.map(side_name),
             held: request.held.map(|held| {
@@ -127,6 +111,24 @@ impl ActivityListView<OneTimeRequestView> {
     }
 }
 
+case_names! {
+    fn request_status(RequestStatus) in REQUEST_STATUSES {
+        Open,
+        BeingPaidHere,
+        BeingHandledByOtherWallet,
+        MayBePaid,
+        Paid,
+        Rejected,
+        Cancelled,
+        Expired,
+        Held,
+        Unrecorded,
+        Blocked,
+        Divergent,
+        _ => "Other",
+    }
+}
+
 /// The payment deadline of a one-time request, in Unix milliseconds.
 pub(super) fn deadline_ms(deadline: PaymentDeadline) -> Option<WholeNumber> {
     match deadline {
@@ -136,11 +138,11 @@ pub(super) fn deadline_ms(deadline: PaymentDeadline) -> Option<WholeNumber> {
     }
 }
 
-/// The side that stopped a request.
-pub(super) fn side_name(side: StoppedBy) -> &'static str {
-    match side {
-        StoppedBy::Payer => "Payer",
-        StoppedBy::Payee => "Payee",
+case_names! {
+    /// The side that stopped a request.
+    pub(super) fn side_name(StoppedBy) in SIDES {
+        Payer,
+        Payee,
     }
 }
 

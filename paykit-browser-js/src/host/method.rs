@@ -2,24 +2,23 @@
 
 use std::sync::Arc;
 
-use js_sys::Array;
 use paykit_sdk::rail::ProofCheck;
 use paykit_sdk::{
-    AttemptId, CandidateId, EndpointSelection, EndpointSource, PaidFor, PaymentAmount,
-    PaymentEndpointCandidate, PaymentEndpointIdentifier, PaymentEndpointPayload, RailDeclaration,
-    RailError, RailOutcome, RailPaid, RailPayment,
+    AttemptId, CandidateId, EndpointSelection, PaymentAmount, PaymentEndpointCandidate,
+    PaymentEndpointIdentifier, PaymentEndpointPayload, RailDeclaration, RailError, RailOutcome,
+    RailPaid, RailPayment,
 };
 use pubky_dispatch_client::transport::BoxFuture;
 use serde_json::{Map, Value};
 use wasm_bindgen::JsValue;
 
-use super::{
-    has_code, list, member, object, optional, required, text, Callback, Given, WorkerRuntime,
-};
+use super::{has_code, list, member, optional, required, text, Callback, Given, WorkerRuntime};
 use crate::error::WalletError;
-use crate::input::{self, bytes_text, pubky_id_text};
+use crate::input::{self, pubky_id_text};
 use crate::method::{EndpointSupport, HostRail, PaymentMethod};
-use crate::views::json_text;
+use crate::views::js::js_value;
+use crate::views::method::{EndpointCandidateView, MethodPaymentView, MethodProofView};
+use crate::views::{json_text, AmountView};
 
 /// The rail of one wallet on the host's payment method `method`, an object whose `declaration`
 /// and `endpoints` are read here, once:
@@ -37,7 +36,9 @@ use crate::views::json_text;
 ///   `payload`, `source` and `paidFor`: `{ payable, undecided }`, two lists of IDs;
 /// - `transfer(identifier, payload, amount)`: the amount it would send, or null;
 /// - `settlementId(identifier, proofJson)`: a base64url text, or null for a proof that names
-///   none;
+///   none. Every app of the payee gives the same for one settlement, and for Bitcoin and USDT
+///   exactly what their documents define, or one payment could be credited twice (host guide,
+///   "Crediting a payment exactly once");
 /// - `pay(payment)`: an outcome, `{ status: "Paid", proofJson, paidAtMs }`,
 ///   `{ status: "Failed" }` or `{ status: "Pending" }`. `proofJson` is the text of a JSON object.
 ///   It is decoded before it is signed, so a number can lose its spelling, and a large one its
@@ -146,20 +147,22 @@ impl PaymentMethod for JsMethod {
         candidates: &[PaymentEndpointCandidate],
         requested_amount: Option<&PaymentAmount>,
     ) -> Result<EndpointSelection, RailError> {
-        let candidates: Array = candidates.iter().map(candidate).collect();
-        let requested = requested_amount.map_or(JsValue::NULL, amount);
-        self.select_endpoints
-            .call(&[candidates.into(), requested], |given| {
-                let given = given.map_err(failure)?;
-                let ids = |name| member(&given, name).as_ref().and_then(candidate_ids);
-                let (Some(payable), Some(undecided)) = (ids("payable"), ids("undecided")) else {
-                    return Err(invalid_selection());
-                };
-                let selection = EndpointSelection::new(payable);
-                Ok(undecided.into_iter().fold(selection, |selection, id| {
-                    selection.with_undecided(id, unknown())
-                }))
-            })
+        let candidates = candidates.iter().map(EndpointCandidateView::from);
+        let arguments = [
+            js_value(&candidates.collect::<Vec<_>>()).map_err(failure)?,
+            js_value(&requested_amount.map(AmountView::from)).map_err(failure)?,
+        ];
+        self.select_endpoints.call(&arguments, |given| {
+            let given = given.map_err(failure)?;
+            let ids = |name| member(&given, name).as_ref().and_then(candidate_ids);
+            let (Some(payable), Some(undecided)) = (ids("payable"), ids("undecided")) else {
+                return Err(invalid_selection());
+            };
+            let selection = EndpointSelection::new(payable);
+            Ok(undecided.into_iter().fold(selection, |selection, id| {
+                selection.with_undecided(id, unknown())
+            }))
+        })
     }
 
     fn transfer(
@@ -171,7 +174,7 @@ impl PaymentMethod for JsMethod {
         let arguments = [
             endpoint.as_str().into(),
             payload.as_str().into(),
-            amount(requested),
+            js_value(&AmountView::from(requested)).map_err(failure)?,
         ];
         self.transfer.call(&arguments, |given| {
             nullable(given, |given| {
@@ -182,21 +185,9 @@ impl PaymentMethod for JsMethod {
     }
 
     fn pay(&self, payment: RailPayment) -> BoxFuture<'static, Result<RailOutcome, RailError>> {
-        let allowance = payment.allowance_record_key;
-        let payment = object([
-            ("payer", pubky_id_text(&payment.payer).into()),
-            ("payee", pubky_id_text(&payment.payee).into()),
-            ("identifier", payment.endpoint_id.as_str().into()),
-            ("payload", payment.payload.as_str().into()),
-            ("amount", amount(&payment.amount)),
-            ("attemptId", payment.idempotency_key.to_text().into()),
-            ("paymentReference", or_null(payment.payment_reference)),
-            ("userStarted", payment.user_started.into()),
-            (
-                "allowanceRecordKey",
-                or_null(allowance.map(|key| bytes_text(&key))),
-            ),
-        ]);
+        let Ok(payment) = js_value(&MethodPaymentView::from(payment)) else {
+            return not_asked();
+        };
         self.pay.call_async(vec![payment], |given| {
             let given = given.map_err(failure)?;
             outcome(&given).ok_or_else(unknown)
@@ -214,7 +205,10 @@ impl PaymentMethod for JsMethod {
     }
 
     fn verify(&self, check: ProofCheck) -> BoxFuture<'static, Result<Option<u64>, RailError>> {
-        self.verify.call_async(vec![proof(check)], |given| {
+        let Ok(proof) = js_value(&MethodProofView::from(check)) else {
+            return not_asked();
+        };
+        self.verify.call_async(vec![proof], |given| {
             nullable(given, |given| {
                 input::whole_number(given.as_f64()?, "paidAtMs").ok()
             })
@@ -226,10 +220,11 @@ impl PaymentMethod for JsMethod {
         check: ProofCheck,
         sender: [u8; 32],
     ) -> BoxFuture<'static, Result<bool, RailError>> {
-        let Some(paid_by) = &self.paid_by else {
-            return Box::pin(async { Err(unknown()) });
+        let (Some(paid_by), Ok(proof)) = (&self.paid_by, js_value(&MethodProofView::from(check)))
+        else {
+            return not_asked();
         };
-        let arguments = vec![proof(check), pubky_id_text(&sender).into()];
+        let arguments = vec![proof, pubky_id_text(&sender).into()];
         paid_by.call_async(arguments, |given| {
             let given = given.map_err(failure)?;
             given.as_bool().ok_or_else(unknown)
@@ -263,6 +258,11 @@ fn failure(thrown: JsValue) -> RailError {
 
 fn unknown() -> RailError {
     RailError::Unavailable("the payment method can't tell".into())
+}
+
+/// The answer of a function that can't be called, which leaves a payment open.
+fn not_asked<T>() -> BoxFuture<'static, Result<T, RailError>> {
+    Box::pin(async { Err(unknown()) })
 }
 
 fn invalid_selection() -> RailError {
@@ -306,54 +306,4 @@ fn candidate_ids(ids: &JsValue) -> Option<Vec<CandidateId>> {
         u32::try_from(id).ok().map(CandidateId::new)
     };
     list(ids)?.iter().map(id).collect()
-}
-
-fn candidate(candidate: &PaymentEndpointCandidate) -> JsValue {
-    let source = match candidate.source {
-        EndpointSource::Request => "Request",
-        EndpointSource::PeriodDetails => "PeriodDetails",
-        EndpointSource::PrivatePaymentList => "PrivatePaymentList",
-        EndpointSource::Public => "Public",
-    };
-    object([
-        ("id", candidate.id.get().into()),
-        ("identifier", candidate.endpoint_id.as_str().into()),
-        ("payload", candidate.payload.as_str().into()),
-        ("source", source.into()),
-        ("paidFor", paid_for(candidate.paid_for)),
-    ])
-}
-
-fn paid_for(paid_for: PaidFor) -> JsValue {
-    match paid_for {
-        PaidFor::Request => "Request",
-        PaidFor::BillingPeriod => "BillingPeriod",
-        PaidFor::Unrequested => "Unrequested",
-    }
-    .into()
-}
-
-fn proof(check: ProofCheck) -> JsValue {
-    let payload = check.payload.map(|payload| payload.as_str().to_owned());
-    object([
-        ("payer", pubky_id_text(&check.payer).into()),
-        ("payee", pubky_id_text(&check.payee).into()),
-        ("identifier", check.endpoint_id.as_str().into()),
-        ("payload", or_null(payload)),
-        ("amount", amount(&check.amount)),
-        ("paidFor", paid_for(check.paid_for)),
-        ("attemptId", check.attempt_id.to_text().into()),
-        ("proofJson", json_text(check.proof).into()),
-    ])
-}
-
-fn amount(amount: &PaymentAmount) -> JsValue {
-    object([
-        ("asset", amount.asset.as_str().into()),
-        ("value", amount.value.as_str().into()),
-    ])
-}
-
-fn or_null(text: Option<String>) -> JsValue {
-    text.map_or(JsValue::NULL, Into::into)
 }

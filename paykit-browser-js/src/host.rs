@@ -7,7 +7,7 @@
 //! wallet before a callback returns is refused ([`WalletError::Reentrant`]), except from the one of
 //! the feed loop ([`hand_over`]), which the wallet doesn't wait for.
 
-use js_sys::{Array, Function, Object, Promise, Reflect};
+use js_sys::{Array, Function, Promise, Reflect};
 use paykit_browser::send::run_local;
 use paykit_browser::timer::JsTimer;
 use paykit_sdk::Timer;
@@ -138,16 +138,6 @@ pub(crate) fn list(value: &JsValue) -> Option<Vec<JsValue>> {
 /// Whether what a callback threw has this `code`.
 fn has_code(thrown: &JsValue, code: &str) -> bool {
     member(thrown, "code").is_some_and(|known| known.as_string().as_deref() == Some(code))
-}
-
-/// An object with these members.
-fn object<const N: usize>(members: [(&str, JsValue); N]) -> JsValue {
-    let object = Object::new();
-    for (name, value) in members {
-        // A plain new object takes every member.
-        let _ = Reflect::set(&object, &name.into(), &value);
-    }
-    object.into()
 }
 
 #[cfg(test)]

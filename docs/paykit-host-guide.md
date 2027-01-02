@@ -132,13 +132,30 @@ payee's endpoints with a payer's payment method, not only with the payee's own c
 `ProofCheck::payload` (`payload` of `MethodProof`) is what the payment must have been made
 to: the payload the request or the period details gave, or, for a proof that names a
 version of a Private Payment List this app shared, the payload that version offered this
-payer. The wallet keeps what each version offered until 30 days after the list's expiry,
-so a method needs no record of its own of which address or invoice went to which payer.
-Compare the payment with it. It is absent where the wallet knows none: a proof of a public
-endpoint, of a list another of the identity's apps shared, or one that arrives after those
-30 days, as can happen for a request to a required app or to any destination and for a
-payment without a request. Then check that the payment went to one of the payee's own
-endpoints for that identifier, earlier ones included (Paykit spec 7.2, 8.4).
+payer. The wallet keeps what each version offered until 30 days after the list's expiry.
+Compare the payment with it. For a proof with a `payload`, a method needs no record of its
+own of which address or invoice went to which payer. For an LNURL, it needs its service's
+record of which LNURL the invoice was issued for.
+
+`payload` is absent where the wallet knows none: a proof of a public endpoint, of a list
+another of the identity's apps shared, or one that arrives after those 30 days, as can
+happen for a request to a required app or to any destination and for a payment without a
+request (Paykit spec 7.2, 8.4). Then the method's own record of what this app offered
+decides, so keep one for good:
+
+- **Where the proof itself doesn't show who paid, as for Bitcoin,** it isn't enough that the
+  payment went to one of the payee's own endpoints: anyone can name an address that someone
+  else paid. The record must show that this app gave `payer` that address, that invoice, or
+  the LNURL that the invoice was issued for, in a Private Payment List. A public one never
+  counts (the payee's checks
+  [on-chain](../specs/bitcoin-payment-proofs.md#the-payees-checks-on-chain) and
+  [over Lightning](../specs/bitcoin-payment-proofs.md#the-payees-checks-over-lightning)).
+- **Where the proof shows it, as the signature of a USDT proof does,** the payment must have
+  gone to an address that this app offered for that identifier, a public or an earlier one
+  included ([the payee's checks](../specs/usdt-payment-proofs.md#the-payees-checks)).
+
+If the method can't read its record now, it answers with an error, never that the payment
+isn't verified.
 
 ## Open a wallet and pay a one-time request
 

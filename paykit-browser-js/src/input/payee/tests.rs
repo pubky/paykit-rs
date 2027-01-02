@@ -2,6 +2,7 @@ use paykit_sdk::PaymentAmount;
 use serde_json::json;
 
 use super::*;
+use crate::input::testing::{with, without};
 use crate::input::{amount, bytes_text, MAX_SAFE_INTEGER};
 
 const IDENTIFIER: &str = "btc-lightning-bolt11";
@@ -34,20 +35,6 @@ fn id(text: &str) -> PaymentEndpointIdentifier {
 
 fn payload(text: &str) -> PaymentEndpointPayload {
     PaymentEndpointPayload::new(text).unwrap()
-}
-
-/// `given` with `member` set to `value`.
-fn with(given: &Value, member: &str, value: Value) -> Value {
-    let mut given = given.clone();
-    given[member] = value;
-    given
-}
-
-/// `given` with no `member`.
-fn without(given: &Value, member: &str) -> Value {
-    let mut given = given.clone();
-    given.as_object_mut().unwrap().remove(member).unwrap();
-    given
 }
 
 fn draft(given: &Value) -> Result<RequestDraft, WalletError> {

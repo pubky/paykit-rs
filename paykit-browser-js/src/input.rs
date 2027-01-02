@@ -28,7 +28,11 @@ use crate::error::WalletError;
 mod object;
 mod payee;
 mod payment;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod samples;
 mod scopes;
+#[cfg(test)]
+mod testing;
 
 pub use payee::{private_list, receipt_options, request_draft};
 pub use payment::{

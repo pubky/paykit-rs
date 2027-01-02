@@ -2,6 +2,7 @@ use paykit_sdk::{BlockedPayment, PaymentDoubt, Refusal};
 use serde_json::json;
 
 use super::*;
+use crate::input::testing::{with, without};
 use crate::input::{amount, bytes_text, pubky_id_text};
 use crate::test_world::{may_be_paid, world, PAYLOAD};
 use crate::views::refusal::RefusalView;
@@ -9,7 +10,7 @@ use crate::views::refusal::RefusalView;
 const ATTEMPT: [u8; 16] = [7; 16];
 
 /// A payment to a private destination as the user was shown it, and the choices it gives.
-fn shown_destination() -> (Value, PayOptions) {
+pub(in crate::input) fn shown_destination() -> (Value, PayOptions) {
     let payload = PaymentEndpointPayload::new(PAYLOAD).unwrap();
     let hash = payload_hash(&payload);
     let given = json!({ "destination": {
@@ -23,13 +24,6 @@ fn shown_destination() -> (Value, PayOptions) {
         .with_expected_payload_hash(hash)
         .with_expected_amount(amount("btc", "0.001", "amount").unwrap());
     (given, choices)
-}
-
-/// `given` with `member` set to `value`.
-fn with(given: &Value, member: &str, value: Value) -> Value {
-    let mut given = given.clone();
-    given[member] = value;
-    given
 }
 
 /// `given` with `member` of its destination set to `value`.
@@ -154,10 +148,8 @@ fn test_payment_options_refuse_a_destination_with_a_member_left_out() {
                 refused(pay(&shown_with(&given, member, json!(null)))),
                 member
             );
-            let mut without = given.clone();
-            let shown = without["destination"].as_object_mut().unwrap();
-            shown.remove(member);
-            assert_eq!(refused(pay(&without)), member);
+            let shown = without(&given["destination"], member);
+            assert_eq!(refused(pay(&with(&given, "destination", shown))), member);
         }
     }
     for none in [json!({}), json!({ "destination": null })] {
@@ -391,7 +383,7 @@ fn test_payment_options_take_no_confirmation_from_the_destination() {
 }
 
 /// Every outcome the SDK gives, each with its `kind`, its `paid` and the other members of its view.
-fn outcomes() -> Vec<(PayOutcome, &'static str, &'static str, Value)> {
+pub(in crate::input) fn outcomes() -> Vec<(PayOutcome, &'static str, &'static str, Value)> {
     let attempt = AttemptId::from_bytes(ATTEMPT);
     let none = || json!({});
     vec![
@@ -463,11 +455,8 @@ fn test_payment_outcome_is_shown_by_its_case_and_taken_back_the_same() {
         let unfit = ["Yes", "Maybe", "No"].into_iter().filter(|p| *p != paid);
         let unfit = unfit.map(Value::from).chain([json!(true), Value::Null]);
         others.extend(unfit.map(|paid| with(&shown, "paid", paid)));
-        others.extend(shown.as_object().unwrap().keys().map(|member| {
-            let mut without = shown.clone();
-            without.as_object_mut().unwrap().remove(member);
-            without
-        }));
+        let members = shown.as_object().unwrap().keys();
+        others.extend(members.map(|member| without(&shown, member)));
         for other in others {
             let read = payment_outcome(&other.to_string());
             assert_eq!(refused(read), "outcome", "{other}");

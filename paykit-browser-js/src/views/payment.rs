@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::error::ErrorView;
 use super::receipt::ReceiptView;
 use super::refusal::RefusalView;
-use super::{case_name, json_text, AmountView, BillingPeriodView};
+use super::{case_names, json_text, AmountView, BillingPeriodView};
 use crate::error::WalletError;
 use crate::input::{bytes_text, pubky_id_text};
 use crate::payment::PaymentResult;
@@ -194,6 +194,9 @@ pub struct PaymentResultView {
 /// The call then gave the payment method nothing, or nothing new: a payment that may have been made
 /// is always an outcome. But an earlier attempt may have paid, which a `code` such as `may_be_paid`
 /// or `already_paid` says.
+///
+/// A page logs of it only what [`ErrorView`] allows, and never `publicFailures`: they name the
+/// payee's apps.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaymentErrorView {
@@ -248,16 +251,18 @@ impl From<PublicAppFailure> for PublicFailureView {
         Self {
             app_id: bytes_text(&failure.app_id),
             // Its text can quote what a server said.
-            kind: case_name!(
-                failure.reason,
-                PublicAppFailureReason {
-                    Homeserver,
-                    Refused,
-                    Expired,
-                    OverBound,
-                }
-            ),
+            kind: public_failure(failure.reason),
         }
+    }
+}
+
+case_names! {
+    fn public_failure(PublicAppFailureReason) in PUBLIC_FAILURES {
+        Homeserver,
+        Refused,
+        Expired,
+        OverBound,
+        _ => "Other",
     }
 }
 
@@ -316,19 +321,7 @@ impl From<PaymentView> for PaymentEntryView {
             allowance: payment.allowance.map(|record| bytes_text(&record)),
             amount: (&payment.amount).into(),
             endpoint: payment.endpoint_id.as_str().to_owned(),
-            stage: case_name!(
-                payment.stage,
-                Stage {
-                    Recorded,
-                    Attempted,
-                    Paying,
-                    RailPaid,
-                    RailFailed,
-                    AcceptanceOwed,
-                    Finished,
-                    Abandoned,
-                }
-            ),
+            stage: stage(payment.stage),
             commit_pending: payment.commit_pending,
             restored: payment.restored,
             paid_by_method: payment.paid_by_method,
@@ -338,5 +331,19 @@ impl From<PaymentView> for PaymentEntryView {
             rate: payment.rate.as_ref().map(Into::into),
             receipt: payment.receipt.map(Into::into),
         }
+    }
+}
+
+case_names! {
+    fn stage(Stage) in STAGES {
+        Recorded,
+        Attempted,
+        Paying,
+        RailPaid,
+        RailFailed,
+        AcceptanceOwed,
+        Finished,
+        Abandoned,
+        _ => "Other",
     }
 }

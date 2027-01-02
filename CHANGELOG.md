@@ -61,7 +61,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   requests, lists them with their payments, checks and credits a payment, and shares and withdraws
   Private Payment Lists. While the user's Dispatch doesn't answer, the reads of the feed leave the
   wallet to the other calls. Its README lists what is missing, such as recurring requests.
-  It isn't published: there is no npm package.
+  It isn't published.
+- `paykit-browser-npm` is the start of its npm package. It has the TypeScript types of what crosses
+  between a page and `paykit-browser-js`, and can't run a wallet yet. It isn't published either.
 
 ## [0.2.0-rc25] - 2027-01-02
 

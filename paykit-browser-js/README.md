@@ -302,8 +302,10 @@ with `Closed` once the wallet closes, and with `app_removed` once the app was re
   shows it. `confirmPossiblyCancelled` answers `not_found` too, and the request stays held.
   `verifyPayment` and `confirmPayment` don't refuse it: a notice can name the `record` of one of its
   Billing Periods, and they check and credit that payment.
-- There is no npm package, and no test in a real browser. So opening the durable store through these
-  functions isn't tested yet: Node has no Origin Private File System.
+- The npm package, [`paykit-browser-npm`](../paykit-browser-npm/README.md), has only the types of these
+  calls: no worker, no client for the page and no WebAssembly module.
+- There is no test in a real browser. So opening the durable store through these functions isn't tested
+  yet: Node has no Origin Private File System.
 - The browser can't read the payment records that moved to the user's Homeserver (Paykit spec 6.1),
   since the Homeserver reader has only `get`. Previews, payments and a payee's confirmation of a
   payment are judged without them. The lists count such payments in `notLoaded`. A request that one
@@ -366,8 +368,10 @@ The second command runs the tests of `exports` and `host` under Node, with the `
 version in `Cargo.lock`. Opening a durable store needs a browser: the tests check the arguments up to
 there, and go on with a store in memory.
 
-`tests/exports.rs` compares the names in the tables under [Calls](#calls) with those the sources
-export. `tests/errors.rs` maps the same SDK errors through this crate and through `paykit-ffi`, and
+`src/calls.rs` compares the names in the tables under [Calls](#calls) with those the sources export.
+Other tests hold the types of the npm package to this crate, and its
+[README](../paykit-browser-npm/README.md#keep-the-types-right) says what to do when they fail.
+`tests/errors.rs` maps the same SDK errors through this crate and through `paykit-ffi`, and
 compares them with each other and with the host guide's table. The `Browser` workflow
 (`.github/workflows/browser.yml`) checks the `wasm32-unknown-unknown` build, and links the
 WebAssembly module in the `browser-release` profile.

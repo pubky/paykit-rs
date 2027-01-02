@@ -1,7 +1,11 @@
 //! What the native tests of several modules share.
 
+use std::collections::BTreeSet;
+use std::fmt::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::{env, fs};
 
 use futures_channel::oneshot;
 use paykit_sdk::rail::ProofCheck;
@@ -14,6 +18,7 @@ use pubky_dispatch_client::app::HomeserverReader;
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::testing::{Router, TestSigner, START_MS};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::driver::Driver;
@@ -22,6 +27,104 @@ use crate::method::{EndpointSupport, HostRail, PaymentMethod};
 use crate::own_dispatch::OwnDispatch;
 use crate::runtime::{within, Runtime};
 use crate::test_world::BOLT11;
+
+/// The text of a TypeScript file with lists of samples, which compiles only if each sample has the
+/// type of its list.
+#[derive(Default)]
+pub(crate) struct SampleFile {
+    lists: String,
+    /// The type of each list.
+    types: String,
+    /// The names of the package's types.
+    imports: BTreeSet<String>,
+}
+
+impl SampleFile {
+    /// Add `samples` as the list `name`, whose entries have the `type_name` of the package.
+    pub(crate) fn list(&mut self, name: &str, type_name: &str, samples: Vec<impl Serialize>) {
+        writeln!(self.lists, "\nexport const {name} = [").unwrap();
+        for sample in samples {
+            writeln!(self.lists, "  {},", serde_json::to_string(&sample).unwrap()).unwrap();
+        }
+        writeln!(self.lists, "] as const satisfies readonly {type_name}[];").unwrap();
+        writeln!(self.types, "  {name}: {type_name};").unwrap();
+        let words = type_name.split(|c: char| !c.is_ascii_alphanumeric());
+        let types = words.filter(|word| !word.is_empty());
+        self.imports.extend(types.map(str::to_owned));
+    }
+
+    pub(crate) fn text(&self) -> String {
+        let imports = self.imports.iter();
+        let imports: String = imports.map(|name| format!("  {name},\n")).collect();
+        format!(
+            "import type {{\n{imports}}} from \"../src/index.js\";\n{}\n\
+             /** The type of the entries of each list. */\n\
+             export interface SampleTypes {{\n{}}}\n",
+            self.lists, self.types
+        )
+    }
+}
+
+/// Check that `text` is the file at `path` in `paykit-browser-npm`. With
+/// `PAYKIT_BROWSER_WRITE_SHAPES=1` in the environment it is written instead.
+pub(crate) fn assert_written(path: &str, text: &str) {
+    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../paykit-browser-npm");
+    let asked = env::var("PAYKIT_BROWSER_WRITE_SHAPES").ok();
+    write_or_check(&package.join(path), text, asked.as_deref());
+}
+
+fn write_or_check(file: &Path, text: &str, asked: Option<&str>) {
+    let text =
+        format!("// Written by the tests of paykit-browser-js. Never edit it by hand.\n{text}");
+    if asked == Some("1") {
+        return fs::write(file, text).unwrap();
+    }
+    // Not `assert_eq!`, which would print both files.
+    assert!(
+        fs::read_to_string(file).is_ok_and(|written| written == text),
+        "{} isn't what this crate gives. Write it again, and fix the types of the package: \
+         PAYKIT_BROWSER_WRITE_SHAPES=1 cargo test --locked -p paykit-browser-js --lib",
+        file.display()
+    );
+}
+
+/// Each struct and enum that the module `name` of this crate and the files in its folder declare, after
+/// the name of its file. Those in folders further down are for tests.
+pub(crate) fn declared_types(name: &str) -> Vec<(String, String)> {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let in_folder = fs::read_dir(source.join(name)).unwrap();
+    let in_folder = in_folder.map(|entry| entry.unwrap().path());
+    let files = in_folder.filter(|path| path.is_file());
+    let mut declared = Vec::new();
+    for file in files.chain([source.join(name).with_extension("rs")]) {
+        let module = file.file_stem().unwrap().to_str().unwrap();
+        for line in fs::read_to_string(&file).unwrap().lines() {
+            let mut words = line.split(' ').skip_while(|word| word.starts_with("pub"));
+            if let (Some("struct" | "enum"), Some(rest)) = (words.next(), words.next()) {
+                let name = rest.split(|c: char| !c.is_ascii_alphanumeric()).next();
+                declared.push((module.to_owned(), name.unwrap().to_owned()));
+            }
+        }
+    }
+    declared
+}
+
+#[test]
+fn test_testing_file_that_is_old_or_missing_is_refused_and_written_only_if_asked() {
+    let file = env::temp_dir().join(format!("paykit-browser-js-{}.ts", std::process::id()));
+    let refused = |text: &str, asked: Option<&str>| {
+        let check = std::panic::catch_unwind(|| write_or_check(&file, text, asked));
+        let message = *check.unwrap_err().downcast::<String>().unwrap();
+        assert!(message.contains("PAYKIT_BROWSER_WRITE_SHAPES=1 cargo test"));
+    };
+    refused("old", None);
+    refused("old", Some("0"));
+    assert!(!file.exists());
+    write_or_check(&file, "old", Some("1"));
+    refused("new", None);
+    write_or_check(&file, "old", None);
+    fs::remove_file(&file).unwrap();
+}
 
 /// A timer whose waits are over at once.
 pub(crate) struct NoWait;

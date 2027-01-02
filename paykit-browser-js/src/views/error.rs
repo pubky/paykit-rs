@@ -2,12 +2,17 @@
 
 use serde::Serialize;
 
+use super::case_names;
 use super::refusal::RefusalView;
 use crate::error::{SettlementWarningOutcome, StorageError, WalletError};
 use crate::input::{bytes_text, WholeNumber};
 use crate::refusals::Refusals;
 
-/// Why a call failed. A page branches on `kind` and `code`, and shows or logs the rest.
+/// Why a call failed. A page branches on `kind` and `code`.
+///
+/// A page never logs the whole object: its `refusal` can name who is paid, for what and how much. It
+/// logs only `kind`, `code`, `context`, `field`, `serviceCode`, `retryAfterMs`, `quotaLimit`,
+/// `settlementBucket`, `settlementWarning` and the `code` of `refusal`.
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ErrorView {
@@ -31,7 +36,7 @@ pub struct ErrorView {
     pub settlement_warning: Option<&'static str>,
     /// The ID of a batch kept for this call, which the wallet sends again by itself.
     pub kept_batch: Option<String>,
-    /// The payment refusal behind the failure.
+    /// The payment refusal behind the failure. All of it but its `code` stays out of logs.
     pub refusal: Option<RefusalView>,
 }
 
@@ -48,10 +53,7 @@ impl ErrorView {
             retry_after_ms: failure.retry_after_ms.map(Into::into),
             quota_limit: failure.quota_limit,
             settlement_bucket: failure.settlement_bucket,
-            settlement_warning: failure.settlement_warning.map(|outcome| match outcome {
-                SettlementWarningOutcome::Failed => "Failed",
-                SettlementWarningOutcome::OutcomeUnknown => "OutcomeUnknown",
-            }),
+            settlement_warning: failure.settlement_warning.map(settlement_warning),
             kept_batch: failure.kept_batch.map(|id| bytes_text(&id)),
             refusal: failure
                 .refusal
@@ -76,6 +78,13 @@ impl ErrorView {
             },
             ..Self::default()
         }
+    }
+}
+
+case_names! {
+    fn settlement_warning(SettlementWarningOutcome) in SETTLEMENT_WARNINGS {
+        Failed,
+        OutcomeUnknown,
     }
 }
 

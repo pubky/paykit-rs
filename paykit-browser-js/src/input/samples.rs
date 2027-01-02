@@ -1,0 +1,235 @@
+//! Samples of every object a page passes, as the TypeScript of `paykit-browser-npm/test/inputs.gen.ts`.
+//! The compiler checks there that the package's types take them, and allow nothing else: the samples
+//! have every member that the parsers here know, left out and `null` wherever its parser takes that.
+
+use std::collections::BTreeSet;
+
+use paykit_sdk::PaymentDoubt;
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+
+use super::payment::tests::{outcomes, shown_destination};
+use super::testing::with;
+use super::*;
+use crate::refusals::Refusals;
+use crate::test_world::{may_be_paid, BOLT11, PAYLOAD};
+use crate::testing::{assert_written, declared_types, SampleFile, ONCHAIN};
+use crate::views::payment::PaymentOutcomeView;
+use crate::views::refusal::RefusalView;
+use crate::views::{AmountView, RequestIdView};
+
+/// The names `T` knows, as its own refusal of another one lists them.
+fn names<T: DeserializeOwned>() -> Vec<String> {
+    let refusal = serde_json::from_str::<T>(r#"{"":null}"#).err().unwrap();
+    let refusal = refusal.to_string();
+    let (_, known) = refusal.split_once("expected").unwrap();
+    known
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(Into::into)
+        .collect()
+}
+
+/// An object of which each member is there, and whether the crate takes another in its place.
+struct Input<'a> {
+    full: Value,
+    takes: &'a dyn Fn(&Value) -> bool,
+}
+
+impl<'a> Input<'a> {
+    /// An object whose members are `names`.
+    fn new(names: Vec<String>, full: Value, takes: &'a dyn Fn(&Value) -> bool) -> Self {
+        let input = Self { full, takes };
+        assert_eq!(input.members(), names.into_iter().collect(), "its members");
+        input
+    }
+
+    fn members(&self) -> BTreeSet<String> {
+        self.full.as_object().unwrap().keys().cloned().collect()
+    }
+
+    /// The object after `change` was made to each member, as far as the crate takes that.
+    fn changed(&self, change: fn(&mut Value, &str)) -> Value {
+        let mut given = self.full.clone();
+        for member in self.members() {
+            if self.takes_change(&member, change) {
+                change(&mut given, &member);
+            }
+        }
+        given
+    }
+
+    fn takes_change(&self, member: &str, change: fn(&mut Value, &str)) -> bool {
+        let mut given = self.full.clone();
+        change(&mut given, member);
+        (self.takes)(&given)
+    }
+
+    /// Each form the crate takes: with every member, with the other answer to each yes or no, with
+    /// the least members, and with `null` wherever it can be.
+    fn samples(&self) -> Vec<Value> {
+        let mut samples = vec![self.full.clone()];
+        for change in [decline, leave_out, set_null] {
+            let changed = self.changed(change);
+            if !samples.contains(&changed) {
+                samples.push(changed);
+            }
+        }
+        for sample in &samples {
+            assert!((self.takes)(sample), "{sample}");
+        }
+        samples
+    }
+}
+
+fn decline(given: &mut Value, member: &str) {
+    if let Some(answer) = given[member].as_bool() {
+        given[member] = json!(!answer);
+    }
+}
+
+fn leave_out(given: &mut Value, member: &str) {
+    given.as_object_mut().unwrap().remove(member).unwrap();
+}
+
+fn set_null(given: &mut Value, member: &str) {
+    given[member] = Value::Null;
+}
+
+#[test]
+fn test_inputs_have_the_types_of_the_npm_package() {
+    let mut file = SampleFile::default();
+    let amount = json!({"asset": "btc", "value": "0.001"});
+    let app_id = bytes_text(&[1; 16]);
+
+    let all_scopes = json!({
+        "pay": true, "request": true, "requestLabels": ["shop1"], "allowance": true,
+        "allowanceExecute": true, "contacts": true, "manageContacts": true, "recovery": true,
+        "extensions": ["paykit-cap"],
+    });
+    let takes = |given: &Value| scopes(&given.to_string()).is_ok();
+    let input = Input::new(names::<scopes::WalletScopes>(), all_scopes, &takes);
+    file.list("walletScopes", "WalletScopes", input.samples());
+
+    let id = json!({"payee": pubky_id_text(&[3; 32]), "requestHash": bytes_text(&[4; 32])});
+    let takes = |given: &Value| request_id(&given.to_string()).is_ok();
+    let input = Input::new(names::<RequestIdView>(), id, &takes);
+    file.list("requestIds", "RequestId", input.samples());
+
+    let mut refusals = Refusals::default();
+    let refusal = may_be_paid(PaymentDoubt::default()).into();
+    let refusal = RefusalView::new(&refusal, &mut refusals);
+    let reference = refusal.reference.clone().unwrap();
+    let options = json!({
+        "publicEndpoints": true, "unconfirmedIdentity": true, "confirmed": [reference],
+    });
+    let takes = |given: &Value| preview_options(&given.to_string(), &refusals).is_ok();
+    let input = Input::new(names::<payment::PreviewOptions>(), options, &takes);
+    file.list("previewOptions", "PreviewOptions", input.samples());
+
+    let (given, _) = shown_destination();
+    let shown = with(&given["destination"], "confirmations", json!([refusal]));
+    let options = json!({
+        "destination": shown, "unconfirmedIdentity": true, "confirmed": [reference],
+    });
+    let takes = |given: &Value| payment_options(&given.to_string(), &refusals).is_ok();
+    let input = Input::new(names::<payment::PaymentOptions>(), options.clone(), &takes);
+    file.list("paymentOptions", "PaymentOptions", input.samples());
+    let takes_shown = |given: &Value| takes(&with(&options, "destination", given.clone()));
+    let input = Input::new(names::<payment::Destination>(), shown, &takes_shown);
+    file.list("shownDestinations", "ShownDestination", input.samples());
+
+    let outcomes = outcomes().into_iter();
+    let outcomes = outcomes.map(|(outcome, ..)| PaymentOutcomeView::from(outcome));
+    file.list("paymentOutcomes", "KnownPaymentOutcome", outcomes.collect());
+
+    let endpoint = json!({"identifier": BOLT11, "payload": PAYLOAD});
+    let destinations = [
+        json!({"kind": "Endpoints", "endpoints": [endpoint]}),
+        json!({"kind": "RequiredApp", "appId": app_id}),
+        json!({"kind": "Any"}),
+    ];
+    let conversion = json!({"kind": "Fixed", "rates": [{"asset": "usdt", "value": "9000"}]});
+    let draft = json!({
+        "amount": amount, "destination": destinations[0], "paymentReference": "order-1",
+        "proposalExpiresAtMs": 1_767_225_600_000_u64, "paymentDeadlineMs": 1_767_229_200_000_u64,
+        "acceptedEndpointIdentifiers": [BOLT11, ONCHAIN], "conversion": conversion,
+        "metadataJson": r#"{"order":"1"}"#, "inviteCode": "invite-1",
+    });
+    let takes = |given: &Value| request_draft(&given.to_string()).is_ok();
+    let takes_in = |member: &str, given: &Value| takes(&with(&draft, member, given.clone()));
+    let to_others = destinations[1..].iter();
+    let to_others: Vec<_> = to_others
+        .map(|to| with(&draft, "destination", to.clone()))
+        .collect();
+    assert!(to_others.iter().all(takes));
+    let input = Input::new(names::<payee::Draft>(), draft.clone(), &takes);
+    let drafts = [input.samples(), to_others].concat();
+    file.list("requestDrafts", "RequestDraft", drafts);
+
+    let takes_amount = |given: &Value| takes_in("amount", given);
+    let input = Input::new(names::<AmountView>(), amount, &takes_amount);
+    file.list("amounts", "Amount", input.samples());
+
+    let takes_conversion = |given: &Value| takes_in("conversion", given);
+    let input = Input::new(names::<payee::FixedRates>(), conversion, &takes_conversion);
+    file.list("fixedConversions", "FixedConversion", input.samples());
+
+    // Each kind has members of its own. Together they have all there are.
+    let members = destinations.iter().flat_map(|to| to.as_object().unwrap());
+    let members: BTreeSet<_> = members.map(|(member, _)| member.clone()).collect();
+    assert_eq!(members, names::<payee::Destination>().into_iter().collect());
+    file.list(
+        "requestDestinations",
+        "RequestDestination",
+        destinations.into(),
+    );
+
+    let mut of_request = names::<payee::Endpoint>();
+    of_request.retain(|member| member != "singleUse");
+    let takes_endpoint = |given: &Value| {
+        let to = json!({"kind": "Endpoints", "endpoints": [given]});
+        takes_in("destination", &to)
+    };
+    let input = Input::new(of_request, endpoint.clone(), &takes_endpoint);
+    file.list("requestEndpoints", "RequestEndpoint", input.samples());
+
+    let endpoint = with(&endpoint, "singleUse", json!(true));
+    let takes = |given: &Value| private_list(&json!([given]).to_string()).is_ok();
+    let input = Input::new(names::<payee::Endpoint>(), endpoint, &takes);
+    file.list(
+        "privateListEndpoints",
+        "PrivateListEndpoint",
+        input.samples(),
+    );
+
+    let options = json!({
+        "storeOnly": true, "metadataJson": r#"{"sale":"1"}"#, "paymentReference": "sale-1",
+        "unmarkedCreditConfirmed": true, "maybeCreditedConfirmed": true,
+    });
+    let takes = |given: &Value| receipt_options(&given.to_string()).is_ok();
+    let input = Input::new(names::<payee::ReceiptOptions>(), options, &takes);
+    file.list("receiptOptions", "ReceiptOptions", input.samples());
+
+    // The reference of a refusal is random.
+    let text = file.text().replace(&reference, &bytes_text(&[9; 16]));
+    assert_written("test/inputs.gen.ts", &text);
+}
+
+#[test]
+fn test_inputs_have_samples_of_every_object() {
+    let declared = declared_types("input");
+    let declared: Vec<_> = declared
+        .iter()
+        .map(|(module, name)| format!("{module}::{name}"))
+        .collect();
+    assert!(declared.contains(&"payee::Draft".to_owned()));
+    for object in declared {
+        // What a page gets, and what makes the samples here.
+        if !["input::WholeNumber", "samples::Input"].contains(&object.as_str()) {
+            let sampled = include_str!("samples.rs").contains(&format!("names::<{object}>()"));
+            assert!(sampled, "{object}");
+        }
+    }
+}

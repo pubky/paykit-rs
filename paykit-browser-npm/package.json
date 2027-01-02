@@ -1,0 +1,47 @@
+{
+  "name": "@synonymdev/paykit-browser",
+  "version": "0.2.0-rc25",
+  "private": true,
+  "description": "The Paykit SDK for JavaScript in a browser",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "typecheck": "tsc && tsc -p tsconfig.build.json --noEmit",
+    "lint": "eslint --max-warnings 0 .",
+    "test": "rm -rf test-out && tsc --noEmit false --outDir test-out && node --test \"test-out/test/**/*.test.js\""
+  },
+  "keywords": [
+    "paykit",
+    "pubky",
+    "browser",
+    "payments"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pubky/paykit-rs.git",
+    "directory": "paykit-browser-npm"
+  },
+  "author": "Synonym <info@synonym.to> (https://synonym.to)",
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/pubky/paykit-rs/issues"
+  },
+  "homepage": "https://github.com/pubky/paykit-rs/tree/master/paykit-browser-npm#readme",
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "24.19.5",
+    "eslint": "10.15.0",
+    "typescript": "5.8.3",
+    "typescript-eslint": "8.74.0"
+  }
+}

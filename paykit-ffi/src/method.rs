@@ -341,9 +341,12 @@ pub struct MethodProof {
     /// request or the period details gave, or the one this app offered the payer at the
     /// Private Payment List version the proof names, kept until 30 days after that list's
     /// expiry. Absent where this app knows none, as for some proofs of a request to a required
-    /// app or to any destination, or of a payment without a request: the method then checks
-    /// that the payment went to one of the payee's own endpoints for `endpoint`, earlier ones
-    /// included.
+    /// app or to any destination, or of a payment without a request: the method's own record of
+    /// what this app offered then decides. Where the proof itself doesn't show who paid, as for
+    /// Bitcoin, the record must show that this app gave `payer` that endpoint in a Private
+    /// Payment List, and a public one never counts (`specs/bitcoin-payment-proofs.md`). Where
+    /// the proof shows it, as for USDT, any endpoint this app offered for `endpoint` counts,
+    /// public and earlier ones included (`specs/usdt-payment-proofs.md`).
     pub payload: Option<String>,
     /// The amount the payee expects: the request's, or the proof's own for a payment without a
     /// request.
