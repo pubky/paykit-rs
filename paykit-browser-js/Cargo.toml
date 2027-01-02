@@ -51,9 +51,9 @@ paykit-sdk = { path = "../paykit-sdk", features = ["test-support"] }
 pubky-dispatch-client = { workspace = true, features = ["test-support"] }
 wasm-bindgen-test = "0.3.80"
 
-# The tests under `tests/` run natively only. They compare this crate's errors with those of the
-# Swift and Kotlin bindings (`paykit-ffi`), which do not build for wasm32, and join a wallet at
-# the Dispatch client's scripted Dispatch with the SDK's fake payment method.
+# The tests under `tests/` run natively only. They compare this crate's errors and events with those
+# of the Swift and Kotlin bindings (`paykit-ffi`), which do not build for wasm32, and join a
+# wallet at the Dispatch client's scripted Dispatch with the SDK's fake payment method.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 paykit-ffi = { path = "../paykit-ffi" }
 paykit-sdk = { path = "../paykit-sdk", features = ["test-support"] }

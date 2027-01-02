@@ -7,6 +7,8 @@
 //! - [`error`]: what a failed call means for the host, by the same cases and codes as the Swift
 //!   and Kotlin bindings (`paykit-ffi`);
 //! - [`input`]: how IDs, amounts and whole numbers are written in JavaScript;
+//! - [`views`]: the shapes of what a page gets, such as an event, a notice or an error;
+//! - [`refusals`]: the refusals a page was shown, kept for the user to confirm;
 //! - [`enrollment`]: an app's request, its approval and its join, kept in the host's store;
 //! - [`driver`]: the one owner of a wallet, which runs the page's calls in their order, and its
 //!   requests to other people's servers in tasks beside them;
@@ -48,9 +50,11 @@ pub mod input;
 pub mod method;
 pub mod payment;
 mod peer_work;
+pub mod refusals;
 pub mod runtime;
 pub mod store;
 #[cfg(test)]
 mod test_world;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod testing;
+pub mod views;
