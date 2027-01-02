@@ -8,7 +8,7 @@ use crate::common::{
 use crate::crash::{every_commit, load};
 use crate::list_delivery::share;
 use crate::list_renewals::{break_counter, contact, follow, moved, receive_while_called};
-use crate::many_contacts::send_kept;
+use crate::many_contacts::{renew_shop, send_kept};
 use crate::publishing::{
     ask_shop, contacts_shop, give_up_withdrawal, lists_signed_to, offered, published, request_list,
     target, unknown_list, unknown_shown, version,
@@ -82,6 +82,25 @@ async fn queue(shop: &mut Paykit, to: &[[u8; 32]], calls: Vec<ListCall>) -> Vec<
     let named: Vec<_> = answers.iter().map(|answer| answer.recipient).collect();
     assert_eq!(named, to);
     answers
+}
+
+/// A call that keeps anything of the certificate its first turn had, and so fails or leaves
+/// lists unanswered once the app takes a renewal, is caught here.
+#[tokio::test]
+async fn test_many_lists_go_on_after_a_certificate_renewal() {
+    let w = World::new();
+    let mut shop = contacts_shop(&w, store()).await;
+    let to = payers(&w, 12);
+    let mut call = ListsCall::new(share_all(&to));
+    let mut answers = shop.lists_turn(&mut call).await.unwrap();
+    assert_eq!(answers.len(), 8);
+    renew_shop(&w, &mut shop).await;
+    while !call.is_done() {
+        answers.extend(shop.lists_turn(&mut call).await.unwrap());
+    }
+    let named: Vec<_> = answers.iter().map(|answer| answer.recipient).collect();
+    assert_eq!(named, to);
+    assert!(errors(answers).is_empty());
 }
 
 /// The message each answer names: every call was made, and had something to send.

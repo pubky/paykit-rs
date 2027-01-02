@@ -2465,8 +2465,22 @@ async fn test_periods_credit_not_given_while_the_records_cant_be_listed_then_giv
             path: "/records".into(),
             after: 0,
         });
+    // A repeated confirmation answers with the receipt of a credit already given, so the
+    // payer tells whether the failed call gave one: no receipt reaches it. This catches a
+    // confirmation that sends the receipt and then reports the listing's failure.
     assert!(shop.confirm_payment(&record).await.is_err());
+    shop.flush().await.unwrap();
+    assert_eq!(receipts_taken(&mut wallet).await, 0);
     assert!(shop.confirm_payment(&record).await.unwrap().is_some());
+    shop.flush().await.unwrap();
+    assert_eq!(receipts_taken(&mut wallet).await, 1);
+}
+
+/// How many receipts the next `receive` of `wallet` takes in.
+async fn receipts_taken(wallet: &mut Paykit) -> usize {
+    let read = wallet.receive(None).await.unwrap();
+    let receipt = |event: &&AppEvent| matches!(event, AppEvent::MessageReceived { kind, .. } if kind == "paykit.payment_receipt");
+    read.report.events.iter().filter(receipt).count()
 }
 
 #[tokio::test]
