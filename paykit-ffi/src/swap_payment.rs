@@ -327,6 +327,9 @@ impl NativeWallet {
     /// every check of a payment anew and calls the payment method's `pay` with the attempt ID.
     /// `pay` then pays the hold invoice, or broadcasts exactly the lockup named here.
     ///
+    /// The deadline, and a submarine invoice's life, are judged once more after those checks,
+    /// right before `pay`.
+    ///
     /// Past the deadline, or with too little of a submarine invoice's life left, or when the
     /// payment was cancelled or can't be made any more, the record gets `unfunded` and the
     /// attempt ends: `Unfunded`. So it does, with nothing written, on a compacted record. An
@@ -403,6 +406,9 @@ impl NativeWallet {
                     return Err(own_failure(SWAP_NOT_FUNDABLE));
                 }
                 let quote = contract_quote(app, record)?;
+                // When the handoff is too late: the funding deadline, or a submarine invoice
+                // with too little life left from then on, if sooner (swap spec Section 5).
+                let mut fund_before_ms = deadline;
                 let mut mine = record.clone();
                 match (record.dir, lockup) {
                     (Dir::Reverse, None) => mine.funding_started = true,
@@ -420,9 +426,13 @@ impl NativeWallet {
                         let needed_s = INVOICE_BLOCK_S
                             .saturating_mul(needed_s)
                             .saturating_add(quote.fund_within_secs);
-                        if lockup.invoice_expires_at_s.saturating_mul(1000)
-                            < now_ms.saturating_add(needed_s.saturating_mul(1000))
-                        {
+                        let too_late_ms = lockup
+                            .invoice_expires_at_s
+                            .saturating_mul(1000)
+                            .saturating_sub(needed_s.saturating_mul(1000))
+                            .saturating_add(1);
+                        fund_before_ms = fund_before_ms.min(too_late_ms);
+                        if now_ms >= too_late_ms {
                             return stop(
                                 app,
                                 &attempt,
@@ -471,7 +481,12 @@ impl NativeWallet {
                         SwapWrite::AwaitsRecovery { .. } => return Err(later(AWAITS_RECOVERY)),
                     }
                 }
-                match app.fund_staged_attempt(attempt).await {
+                // The reads before the handoff take time too, so both are judged again after
+                // them, right before the payment method's call.
+                match app
+                    .fund_staged_attempt_before(attempt, fund_before_ms)
+                    .await
+                {
                     Ok(PayOutcome::Resolved { .. }) => {
                         let outcome = told(&payment(app, &attempt).await?, resolved(&attempt));
                         ended(app, &attempt, Some(&link), outcome).await
