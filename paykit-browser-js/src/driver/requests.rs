@@ -92,7 +92,9 @@ impl Driver<Paykit> {
     /// # Errors
     ///
     /// As [`Self::call`], and `held_after_restore` with the hold to show now, when it isn't `held`
-    /// any more. Nothing is confirmed then.
+    /// any more. Nothing is confirmed then. `not_found` for a recurring request, whose hold stays.
+    /// While the records aren't listed they are listed first ([`Paykit::request_to_answer`]), and
+    /// `records_not_listed` says that they couldn't be.
     pub fn confirm_possibly_cancelled(
         &self,
         request: RequestRef,
@@ -100,6 +102,7 @@ impl Driver<Paykit> {
     ) -> impl Future<Output = Result<(), WalletError>> + Send {
         self.call(move |wallet| {
             Box::pin(async move {
+                one_time(wallet.request_to_answer(&request).await?)?;
                 let confirmed = UserConfirmed::new();
                 let confirmed = wallet.confirm_possibly_cancelled(&request, &held, confirmed);
                 Ok(confirmed.await?)

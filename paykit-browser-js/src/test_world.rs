@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use paykit_lib::bodies::Conversion;
+use paykit_lib::periods::{AnchoredRule, Recurrence, Unit};
 use paykit_lib::scopes::{keyed_scopes, PAYKIT_SCOPE_NAMES};
 use paykit_lib::Rate;
 use paykit_sdk::rail::FakeRail;
@@ -354,6 +355,13 @@ pub(crate) fn draft(amount: PaymentAmount) -> RequestDraft {
         RequestDestination::Endpoints(BTreeMap::from([endpoint])),
     )
     .with_proposal_expires_at_ms(START_MS + DAY_MS)
+}
+
+/// A request for 0.001 btc a month.
+pub(crate) fn recurring_draft() -> RequestDraft {
+    let rule = AnchoredRule::new(START_MS, 1, Unit::Month).unwrap();
+    let schedule = Recurrence::new(rule, START_MS, None).unwrap();
+    draft(amount("btc", "0.001")).with_recurrence(schedule)
 }
 
 /// A request for 10 usd, to be paid in btc at the payee's rate.

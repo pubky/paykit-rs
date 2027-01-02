@@ -1,14 +1,15 @@
 //! The calls about requests and payments, which the driver makes on the SDK's own wallet.
 
-use paykit_lib::periods::{AnchoredRule, Recurrence, Unit};
-use paykit_sdk::{HeldRequest, PayOptions, ReceiptDetails, ReceiptsOf, RequestRef, RequestStatus};
-use pubky_dispatch_client::testing::{Fault, START_MS};
+use paykit_sdk::{
+    HeldRequest, PayOptions, ReceiptDetails, ReceiptsOf, RequestRef, RequestStatus, RequestView,
+};
+use pubky_dispatch_client::testing::Fault;
 use std::slice::from_ref;
 
 use super::payments::Payer;
 use super::removed_app::code;
 use super::*;
-use crate::test_world::{amount, draft, invite, kinds, received, send, REJECTION};
+use crate::test_world::{invite, kinds, received, recurring_draft, send, REJECTION};
 
 const CANCELLATION: &str = "paykit.payment_request_cancellation";
 
@@ -164,13 +165,18 @@ async fn test_driver_pays_only_the_destination_that_was_shown() {
 
 /// Have the payee of `p` ask for 0.001 btc a month, and the wallet receive that.
 async fn receive_a_recurring_request(p: &mut Payer) -> RequestRef {
-    let rule = AnchoredRule::new(START_MS, 1, Unit::Month).unwrap();
-    let schedule = Recurrence::new(rule, START_MS, None).unwrap();
     let payer = p.world.payer.identity().public();
-    let recurring = draft(amount("btc", "0.001")).with_recurrence(schedule);
-    let recurring = send(&mut p.world.shop, payer, recurring).await;
+    let recurring = send(&mut p.world.shop, payer, recurring_draft()).await;
     p.driver.receive().await.unwrap();
     recurring
+}
+
+/// `request` as the SDK shows it, also a recurring one, which the driver doesn't show.
+async fn sdk_view(p: &Payer, request: RequestRef) -> RequestView {
+    let shown = p
+        .driver
+        .read(move |wallet| Box::pin(async move { Ok(wallet.request(&request).await?) }));
+    shown.await.unwrap()
 }
 
 #[tokio::test]
@@ -333,6 +339,48 @@ async fn test_driver_held_payment_goes_on_once_the_hold_shown_now_is_confirmed()
         matches!(&outcomes[..], [PayOutcome::Paid { attempt_id, .. }] if *attempt_id == attempt),
         "{outcomes:?}"
     );
+}
+
+#[tokio::test]
+async fn test_driver_recurring_request_is_never_confirmed_and_stays_held() {
+    let mut p = Payer::new().await;
+    let recurring = receive_a_recurring_request(&mut p).await;
+    let other = miss_a_message(&p).await;
+    let before = sdk_view(&p, recurring).await;
+    assert!(before.recurring);
+    let own = before.held.clone().unwrap();
+    assert!(own != other);
+    for held in [own, other] {
+        let confirmed = p.driver.confirm_possibly_cancelled(recurring, held);
+        assert_eq!(code(confirmed.await), "not_found");
+        assert!(sdk_view(&p, recurring).await == before);
+    }
+}
+
+#[tokio::test]
+async fn test_driver_recurring_request_that_is_not_held_is_not_confirmed() {
+    let mut p = Payer::new().await;
+    let recurring = receive_a_recurring_request(&mut p).await;
+    // No message was missed here, so the hold is one of another wallet.
+    let held = miss_a_message(&Payer::new().await).await;
+    assert_eq!(sdk_view(&p, recurring).await.held, None);
+    let confirmed = p.driver.confirm_possibly_cancelled(recurring, held);
+    assert_eq!(code(confirmed.await), "not_found");
+}
+
+#[tokio::test]
+async fn test_driver_confirmation_lists_the_records_first() {
+    let p = Payer::new().await;
+    let (d, request) = (&p.driver, p.world.request);
+    leave_the_records_unlisted(&p).await;
+    // The list shows what the wallet has, also while the records aren't listed.
+    let held = d.requests().await.unwrap().entries.remove(0).held.unwrap();
+    lose_a_listing(&p, 0);
+    let unlisted = d.confirm_possibly_cancelled(request, held.clone()).await;
+    assert_eq!(code(unlisted), "records_not_listed");
+
+    d.confirm_possibly_cancelled(request, held).await.unwrap();
+    assert_eq!(d.request(request).await.unwrap().held, None);
 }
 
 #[tokio::test]

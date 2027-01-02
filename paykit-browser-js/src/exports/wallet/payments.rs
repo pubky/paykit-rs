@@ -94,6 +94,8 @@ impl JsWallet {
     /// It rejects with `held_after_restore` and another `ref` when more was missed since: nothing is
     /// confirmed then, and the user is asked again. It takes back no cancellation the wallet knows
     /// of.
+    ///
+    /// A recurring request is `not_found`, as for `request`, and stays held.
     #[wasm_bindgen(js_name = confirmPossiblyCancelled)]
     pub fn confirm_possibly_cancelled(&self, id: &JsValue, reference: &JsValue) -> Promise {
         let read = || {
