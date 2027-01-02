@@ -83,13 +83,14 @@ fn test_refusals_drop_the_one_shown_longest_ago_for_a_new_one() {
         .collect();
     // Shown again, the first isn't the one shown longest ago. Nothing is dropped for it.
     assert_eq!(refusals.keep(&refusal(0)).unwrap(), references[0]);
-    for reference in &references {
-        assert!(refusals.get(reference, "confirmed").is_ok());
+    for (n, reference) in references.iter().enumerate() {
+        assert_eq!(refusals.get(reference, "confirmed").unwrap(), &refusal(n));
     }
     let new = refusals.keep(&refusal(MAX_REFUSALS)).unwrap();
     assert_eq!(refused(&refusals, &references[1]), "invalid confirmed");
-    for reference in references.iter().skip(2).chain([&references[0], &new]) {
-        assert!(refusals.get(reference, "confirmed").is_ok());
+    let left = references.iter().chain([&new]).enumerate();
+    for (n, reference) in left.filter(|(n, _)| *n != 1) {
+        assert_eq!(refusals.get(reference, "confirmed").unwrap(), &refusal(n));
     }
     assert_eq!(refusals.kept.len(), MAX_REFUSALS);
     // Shown again after it was dropped, it gets another reference.

@@ -50,12 +50,12 @@ mod tests {
             let view = FeedReadView::new(read, &mut Refusals::default());
             serde_json::to_value(view).unwrap()
         };
+        let report = ReceiveReportView::new(ReceiveSummary::default(), &mut Refusals::default());
         let read = view(Ok(ReceiveSummary::default()));
-        assert_eq!(read["error"], json!(null));
-        assert_eq!(read["report"]["events"], json!([]));
+        assert_eq!(read, json!({"report": report, "error": null}));
+        let error = ErrorView::new(&WalletError::NotJoined, &mut Refusals::default());
         let failed = view(Err(WalletError::NotJoined));
-        assert_eq!(failed["report"], json!(null));
-        assert_eq!(failed["error"]["kind"], "NotJoined");
+        assert_eq!(failed, json!({"report": null, "error": error}));
     }
 
     #[test]

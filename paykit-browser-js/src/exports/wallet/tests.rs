@@ -1,23 +1,27 @@
 //! The calls of a wallet at the scripted Dispatch, made by JavaScript.
 
 use js_sys::Reflect;
-use paykit_sdk::{Timer, MAX_OPEN_REQUESTS_PER_SENDER};
+use paykit_sdk::{PaykitError, Refusal, Timer, MAX_OPEN_REQUESTS_PER_SENDER};
 use pubky_dispatch_client::testing::{Seeds, TestIdentity};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 use serde_json::{json, Value};
-use wasm_bindgen_futures::JsFuture;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 use super::*;
 use crate::exports::enrollment::{open, WalletHost};
-use crate::exports::tests::{refused, run};
-use crate::host::tests::{js, payer, rail};
+use crate::exports::tests::{in_time, refused, resolved, run};
+use crate::host::tests::{self, js, rail};
 use crate::host::WorkerRuntime;
 use crate::input::{bytes_text, pubky_id_text};
 use crate::runtime::in_callback;
 use crate::test_world::{give_up_a_message, received, reject, send_request, World, REJECTION};
 
-/// A wallet with a request to pay, for JavaScript.
+/// A wallet with a request to pay.
+async fn payer(members: &str) -> (World, Driver) {
+    in_time(tests::payer(members)).await
+}
+
+/// The same, for JavaScript.
 async fn wallet() -> (World, JsValue) {
     let (world, driver) = payer("{}").await;
     (world, JsWallet::new(driver).into())
@@ -57,6 +61,14 @@ fn calls() -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Each of [`calls`] by its name, with the entry for it in `told`.
+fn by_call(told: &Value) -> Vec<(&'static str, &Value)> {
+    let (told, calls) = (told.as_array().unwrap(), calls());
+    assert_eq!(told.len(), calls.len());
+    let names = calls.into_iter().map(|(name, _)| name);
+    names.zip(told).collect()
+}
+
 /// An array of what each of [`calls`] rejects with, `null` for one that is answered.
 fn all_told() -> String {
     let calls = calls().into_iter();
@@ -64,6 +76,22 @@ fn all_told() -> String {
         format!("await w.{name}({arguments}).then(() => null, (error) => error)")
     });
     format!("[{}]", calls.collect::<Vec<_>>().join(", "))
+}
+
+#[wasm_bindgen_test]
+async fn test_exports_wallet_has_exactly_the_calls_tested_here() {
+    let (_world, wallet) = wallet().await;
+    let told = run(
+        &wallet,
+        "const own = ['constructor', 'free', '__destroy_into_raw'];
+        const names = Object.getOwnPropertyNames(Object.getPrototypeOf(w));
+        return names.filter((name) => !own.includes(name)).sort();",
+    )
+    .await;
+    let mut expected: Vec<_> = calls().into_iter().map(|(name, _)| name).collect();
+    expected.push("close");
+    expected.sort_unstable();
+    assert_eq!(told, json!(expected));
 }
 
 #[wasm_bindgen_test]
@@ -80,7 +108,7 @@ async fn test_exports_calls_after_close_are_refused() {
     .await;
     let told = told.as_array().unwrap();
     assert_eq!((&told[0], &told[2]), (&json!(true), &json!(true)));
-    for (error, (name, _)) in told[1].as_array().unwrap().iter().zip(calls()) {
+    for (name, error) in by_call(&told[1]) {
         assert_eq!(error["kind"], "Closed", "{name}: {error}");
     }
 }
@@ -95,16 +123,20 @@ async fn test_exports_calls_from_inside_a_callback_are_refused() {
         let promise = in_callback(|| call.call1(&JsValue::UNDEFINED, &wallet)).unwrap();
         let error = refused(promise.unchecked_into()).await;
         assert_eq!(error["kind"], "Reentrant", "{name}: {error}");
+        // It did nothing.
+        let stand = format!(
+            "return [await w.blockedCounterparties(), await w.keptPeer({})];",
+            someone("one")
+        );
+        assert_eq!(run(&wallet, &stand).await, json!([[], "NotKept"]), "{name}");
     }
-    let open = run(&wallet, "return await w.blockedCounterparties();").await;
-    assert_eq!(open, json!([]));
 }
 
 #[wasm_bindgen_test]
 async fn test_exports_removed_app_still_reads_and_acknowledges() {
     let (world, driver) = payer("{}").await;
     let app = driver.read(|wallet| Box::pin(async { Ok(wallet.app_id()) }));
-    world.remove(app.await.unwrap());
+    world.remove(in_time(app).await.unwrap());
     let wallet = JsWallet::new(driver).into();
     // The first call finds it out.
     let told = format!(
@@ -113,20 +145,23 @@ async fn test_exports_removed_app_still_reads_and_acknowledges() {
         all_told()
     );
     let told = run(&wallet, &told).await;
-    for (error, (name, _)) in told.as_array().unwrap().iter().zip(calls()) {
+    for (name, error) in by_call(&told) {
         let code = match name {
             "keptPeer"
             | "blockedCounterparties"
             | "unacknowledgedEvents"
             | "notices"
             | "messageDelivery"
-            | "messageDeliveryAfterTry" => &Value::Null,
+            | "messageDeliveryAfterTry" => {
+                assert_eq!(error, &Value::Null, "{name}");
+                continue;
+            }
             // They run, and know no such event or notice.
-            "acknowledgeEvents" => &json!("client_usage"),
-            "acknowledgeNotice" => &json!("not_found"),
-            _ => &json!("app_removed"),
+            "acknowledgeEvents" => "client_usage",
+            "acknowledgeNotice" => "not_found",
+            _ => "app_removed",
         };
-        assert_eq!(&error["code"], code, "{name}: {error}");
+        assert_eq!(error["code"], code, "{name}: {error}");
     }
 }
 
@@ -189,7 +224,7 @@ async fn test_exports_calls_run_in_the_order_they_were_made() {
         ),
     )
     .await;
-    let void = Value::Null;
+    let void = "undefined";
     assert_eq!(told, json!(["NotKept", void, "Kept", void, "NotKept"]));
 }
 
@@ -203,8 +238,8 @@ async fn test_exports_several_contacts_have_an_answer_each() {
             "const kept = await w.keepPeers([{one}, 'nobody', {two}]);
             const stand = [await w.keptPeer({one}), await w.keptPeer({two})];
             const removed = await w.removePeers([{two}, 'nobody']);
-            return [kept.map(({{ peer, error }}) => [peer, error?.kind ?? null]), stand,
-                removed.map(({{ peer, error }}) => [peer, error?.field ?? null]),
+            return [kept.map(({{ peer, error }}) => [peer, error && error.kind]), stand,
+                removed.map(({{ peer, error }}) => [peer, error && error.field]),
                 await w.keptPeer({one}), await w.keptPeer({two})];"
         ),
     )
@@ -240,8 +275,7 @@ async fn test_exports_contact_and_its_grant_to_reply_go_apart() {
             const told = [await listed()];
             await w.keepPeer('{payee}');
             told.push(await listed());
-            await w.removeReply('{payee}');
-            told.push(await listed());
+            told.push(await w.removeReply('{payee}'), await listed());
             await w.removeKeptPeer('{payee}');
             told.push(await listed());
             return told;"
@@ -251,6 +285,7 @@ async fn test_exports_contact_and_its_grant_to_reply_go_apart() {
     let expected = json!([
         [false, true, 0],
         [true, true, 0],
+        "undefined",
         [true, false, 0],
         [false, false, 0]
     ]);
@@ -272,15 +307,14 @@ async fn test_exports_block_holds_until_it_is_taken_back() {
     let told = run(
         &wallet,
         &format!(
-            "await w.block({one});
-            const blocked = [await w.blockedCounterparties(), await w.keptPeer({one})];
-            await w.unblock({one});
-            return [...blocked, await w.blockedCounterparties(), await w.keptPeer({one})];"
+            "const stand = async () => [await w.blockedCounterparties(), await w.keptPeer({one})];
+            return [await w.block({one}), await stand(), await w.unblock({one}), await stand()];"
         ),
     )
     .await;
     let one = one.trim_matches('\'');
-    assert_eq!(told, json!([[one], "Blocked", [], "NotKept"]));
+    let (blocked, after) = (json!([[one], "Blocked"]), json!([[], "NotKept"]));
+    assert_eq!(told, json!(["undefined", blocked, "undefined", after]));
 }
 
 #[wasm_bindgen_test]
@@ -306,12 +340,12 @@ async fn test_exports_call_the_dispatch_does_not_answer_rejects() {
 async fn test_exports_event_comes_again_until_it_is_acknowledged() {
     let (mut world, driver) = payer("{}").await;
     let app = driver.read(|wallet| Box::pin(async { Ok((wallet.app_id(), wallet.identity())) }));
-    let (app, identity) = app.await.unwrap();
-    let another = send_request(&mut world.shop, identity).await;
-    driver.receive().await.unwrap();
+    let (app, identity) = in_time(app).await.unwrap();
+    let another = in_time(send_request(&mut world.shop, identity)).await;
+    in_time(driver.receive()).await.unwrap();
     // The end of each message is an event.
     for request in [world.request, another] {
-        give_up_a_message(&driver, request).await;
+        in_time(give_up_a_message(&driver, request)).await;
     }
     let wallet = JsWallet::new(driver).into();
     let told = run(
@@ -336,20 +370,19 @@ async fn test_exports_event_comes_again_until_it_is_acknowledged() {
     };
     let app = JsValue::from_str(&bytes_text(&app));
     let opened = open(Ok(Box::pin(async { Ok(host) })), &app);
-    let wallet = JsFuture::from(opened).await.unwrap();
+    let wallet = resolved(opened).await;
     let left = run(
         &wallet,
         "const ids = async () => (await w.unacknowledgedEvents()).map(({ id }) => id);
         const waiting = await ids();
         const told = [waiting];
-        await w.acknowledgeEvents(waiting[0]);
-        told.push(await ids());
+        told.push(await w.acknowledgeEvents(waiting[0]), await ids());
         await w.acknowledgeEvents(waiting[1]);
         told.push(await ids());
         return told;",
     )
     .await;
-    assert_eq!(left, json!([waiting, [waiting[1]], []]));
+    assert_eq!(left, json!([waiting, "undefined", [waiting[1]], []]));
 }
 
 #[wasm_bindgen_test]
@@ -361,9 +394,9 @@ async fn test_exports_message_is_told_where_it_stands() {
             Ok(())
         })
     });
-    apart.await.unwrap();
+    in_time(apart).await.unwrap();
     world.router.remove(world.payee.origin());
-    let message = reject(&driver, world.request).await.unwrap();
+    let message = in_time(reject(&driver, world.request)).await.unwrap();
     let wallet: JsValue = JsWallet::new(driver).into();
     let told = run(
         &wallet,
@@ -388,7 +421,7 @@ async fn test_exports_message_is_told_where_it_stands() {
     )
     .await;
     assert_eq!(told, json!([true, "Accepted"]));
-    assert_eq!(received(&mut world.shop).await, [REJECTION]);
+    assert_eq!(in_time(received(&mut world.shop)).await, [REJECTION]);
 }
 
 /// How the loop ends for an `onRead`, and how many reads it was given. It takes no second read.
@@ -424,7 +457,7 @@ async fn test_exports_feed_goes_on_only_while_the_host_takes_each_read() {
 #[wasm_bindgen_test]
 async fn test_exports_feed_callback_may_call_the_wallet() {
     let (world, driver) = payer("{}").await;
-    give_up_a_message(&driver, world.request).await;
+    in_time(give_up_a_message(&driver, world.request)).await;
     world.hold_feed_waits();
     let wallet: JsValue = JsWallet::new(driver).into();
     let told = run(
@@ -484,7 +517,7 @@ async fn test_exports_feed_callback_may_make_every_call_before_it_returns() {
     )
     .await;
     assert_eq!(told[0], "NotTaken");
-    for (answer, (name, _)) in told[1].as_array().unwrap().iter().zip(calls()) {
+    for (name, answer) in by_call(&told[1]) {
         let expected = match name {
             "followFeed" => json!("AlreadyFollowed"),
             // They run, and know no such event or notice.
@@ -641,10 +674,10 @@ async fn test_exports_feed_stops_at_its_signal_alone() {
 async fn test_exports_notice_stays_until_it_is_acknowledged() {
     let (mut world, driver) = payer("{}").await;
     let identity = driver.read(|wallet| Box::pin(async { Ok(wallet.identity()) }));
-    let identity = identity.await.unwrap();
+    let identity = in_time(identity).await.unwrap();
     // One more than the requests the wallet records of a sender.
     for _ in 0..MAX_OPEN_REQUESTS_PER_SENDER {
-        send_request(&mut world.shop, identity).await;
+        in_time(send_request(&mut world.shop, identity)).await;
     }
     let wallet = JsWallet::new(driver).into();
     let told = run(
@@ -660,4 +693,21 @@ async fn test_exports_notice_stays_until_it_is_acknowledged() {
     .await;
     let expected = json!([["RequestsNotRecorded"], 1, true, [], "not_found"]);
     assert_eq!(told, expected);
+}
+
+#[wasm_bindgen_test]
+async fn test_exports_refusal_a_user_may_confirm_is_kept_by_its_wallet() {
+    let (_world, driver) = payer("{}").await;
+    let wallet = JsWallet::new(driver);
+    let refusal = Refusal::MayBePaid {
+        reason: "outside text".into(),
+        doubt: Some(Box::default()),
+    };
+    let error = WalletError::from(PaykitError::from(refusal.clone()));
+    let call = std::future::ready(Err(error));
+    let told = refused(wallet.promise(Ok(call), nothing)).await;
+    let reference = told["refusal"]["ref"].as_str().unwrap();
+    with(&wallet.refusals, |refusals| {
+        assert_eq!(refusals.get(reference, "confirmed").unwrap(), &refusal);
+    });
 }

@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 use super::delivery::MessageDeliveryView;
 use super::enrollment::{EnrollmentInfoView, EnrollmentRequestView};
 use super::error::ErrorView;
+use super::feed::FeedReadView;
 use super::notice::NoticeView;
 use super::peer::{kept_peer, pubky_ids, AllowListView, PeerAnswerView};
 use super::receive::ReceiveReportView;
@@ -306,14 +307,11 @@ fn test_views_refusal_of_a_failed_attempt_is_confirmed_by_its_cause() {
         &failed(Refusal::AlreadyPaid),
         &mut refusals,
     ));
-    assert_eq!(
-        (&view["code"], &view["attemptFailed"]),
-        (&json!("already_paid"), &json!(true))
-    );
-    assert_eq!(
-        (&view["ref"], &view["evidence"]),
-        (&Value::Null, &Value::Null)
-    );
+    let expected = json!({
+        "ref": null, "code": "already_paid", "attemptFailed": true, "evidence": null,
+        "reason": PaymentRefusal::from(Refusal::AlreadyPaid).reason(),
+    });
+    assert_eq!(view, expected);
 }
 
 #[test]
@@ -426,10 +424,21 @@ fn test_views_error_has_every_detail_of_its_failure() {
 fn test_views_error_keeps_the_refusal_a_user_may_confirm() {
     let refusal = may_be_paid(PaymentDoubt::default());
     let error = WalletError::from(paykit_sdk::PaykitError::from(refusal.clone()));
-    let mut refusals = Refusals::default();
-    let view = ErrorView::new(&error, &mut refusals);
-    let reference = view.refusal.unwrap().reference.unwrap();
-    assert_eq!(refusals.get(&reference, "confirmed").unwrap(), &refusal);
+    let outcome = PeerOutcome {
+        peer: "as named".into(),
+        error: Some(error.clone()),
+    };
+    for view in [
+        |error, _, refusals: &mut _| ErrorView::new(&error, refusals),
+        |_, outcome, refusals: &mut _| PeerAnswerView::new(outcome, refusals).error.unwrap(),
+        |error, _, refusals: &mut _| FeedReadView::new(Err(error), refusals).error.unwrap(),
+    ] as [fn(WalletError, PeerOutcome, &mut Refusals) -> ErrorView; 3]
+    {
+        let mut refusals = Refusals::default();
+        let view = view(error.clone(), outcome.clone(), &mut refusals);
+        let reference = view.refusal.unwrap().reference.unwrap();
+        assert_eq!(refusals.get(&reference, "confirmed").unwrap(), &refusal);
+    }
 }
 
 #[test]
@@ -472,9 +481,8 @@ fn test_views_peers_have_a_name_for_each_state_and_an_answer_each() {
             error: error.clone(),
         };
         let view = json_of(PeerAnswerView::new(outcome, &mut Refusals::default()));
-        assert_eq!(view["peer"], "as named");
-        let kind = view["error"].get("kind").and_then(Value::as_str);
-        assert_eq!(kind, error.as_ref().map(WalletError::case));
+        let error = error.map_or(Value::Null, error_json);
+        assert_eq!(view, json!({"peer": "as named", "error": error}));
     }
 }
 
@@ -688,10 +696,15 @@ fn test_views_receive_report_keeps_the_refusal_a_user_may_confirm() {
     let refusal = may_be_paid(PaymentDoubt::default());
     let (mut summary, _) = full_summary();
     summary.resend_refused = Some(refusal.clone());
-    let mut refusals = Refusals::default();
-    let view = ReceiveReportView::new(summary, &mut refusals);
-    let reference = view.resend_refused.unwrap().reference.unwrap();
-    assert_eq!(refusals.get(&reference, "confirmed").unwrap(), &refusal);
+    for view in [ReceiveReportView::new, |summary, refusals: &mut _| {
+        FeedReadView::new(Ok(summary), refusals).report.unwrap()
+    }] as [fn(ReceiveSummary, &mut Refusals) -> ReceiveReportView; 2]
+    {
+        let mut refusals = Refusals::default();
+        let view = view(summary.clone(), &mut refusals);
+        let reference = view.resend_refused.unwrap().reference.unwrap();
+        assert_eq!(refusals.get(&reference, "confirmed").unwrap(), &refusal);
+    }
 }
 
 #[tokio::test]

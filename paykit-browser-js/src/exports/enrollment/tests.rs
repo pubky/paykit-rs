@@ -2,15 +2,16 @@
 //! durable store: the exported functions are called up to its opening, and what they do with an
 //! open store on one in memory.
 
+use js_sys::{Array, Function, Reflect};
 use paykit_sdk::RequestedScopes;
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::TestSigner;
 use serde_json::{json, Value};
-use wasm_bindgen_futures::JsFuture;
+use wasm_bindgen::JsCast;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 use super::*;
-use crate::exports::tests::{refused, run, told};
+use crate::exports::tests::{refused, resolved, run, told};
 use crate::host::tests::{js, method, rail};
 use crate::input::{bytes_text, pubky_id_text};
 use crate::runtime::in_callback;
@@ -94,13 +95,13 @@ async fn test_exports_enrollment_ends_in_a_wallet_that_opens_again() {
     let page = Page::new();
     let (app_id, claim) = page.approved().await;
     let accepted = accept(page.store(), &reference(), &page.identity(), &claim);
-    assert!(JsFuture::from(accepted).await.unwrap().is_undefined());
+    assert!(resolved(accepted).await.is_undefined());
 
     let completed = complete(page.host(), &reference());
     let receive = "const report = await w.receive(); await w.close(); return report.stopped;";
-    let wallet = JsFuture::from(completed).await.unwrap();
+    let wallet = resolved(completed).await;
     assert_eq!(run(&wallet, receive).await, json!(false));
-    let wallet = JsFuture::from(open(page.host(), &app_id)).await.unwrap();
+    let wallet = resolved(open(page.host(), &app_id)).await;
     assert_eq!(run(&wallet, receive).await, json!(false));
 }
 
@@ -213,23 +214,73 @@ fn host(members: &str) -> JsValue {
         "{{ storeName: 'wallet', wrappingKey: 'origin', homeserver: {{ get: () => null }},
             ...{members} }}"
     ));
-    if !js_sys::Reflect::has(&host, &"paymentMethod".into()).unwrap() {
-        js_sys::Reflect::set(&host, &"paymentMethod".into(), &method("{}")).unwrap();
+    if !Reflect::has(&host, &"paymentMethod".into()).unwrap() {
+        Reflect::set(&host, &"paymentMethod".into(), &method("{}")).unwrap();
     }
     host
 }
 
-/// Each exported function on `host`, with good arguments else. Those that open a wallet are last.
-fn exported(host: &JsValue) -> [Promise; 5] {
-    let (reference, scopes) = (reference(), js(SCOPES));
+/// Call the function that JavaScript finds under `name`.
+fn call(name: &str, arguments: &[JsValue]) -> Promise {
+    let function = Reflect::get(&wasm_bindgen::exports(), &name.into()).unwrap();
+    let function: Function = function
+        .dyn_into()
+        .unwrap_or_else(|_| panic!("no function is exported as {name}"));
+    let promise = function.apply(&JsValue::UNDEFINED, &Array::from_iter(arguments));
+    promise.unwrap().dyn_into().unwrap()
+}
+
+/// The JavaScript name of each exported function, and good arguments for it after its `host`, each
+/// with the field that another value there is refused for. Those that open a wallet are last.
+fn functions() -> [(&'static str, Vec<(JsValue, &'static str)>); 5] {
+    let reference = || (reference(), "reference");
+    let scopes = || (js(SCOPES), "scopes");
     let identity = text(&pubky_id_text(&newcomer().identity().public()));
+    let auth = sign_in("/pub/a/:rw", "{}");
+    let app_id = text(&bytes_text(&[9; 16]));
     [
-        begin_enrollment(host, &reference, &scopes),
-        prepare_enrollment(host, &reference, &sign_in("/pub/a/:rw", "{}"), &scopes),
-        accept_approval(host, &reference, &identity, &text("AA")),
-        complete_enrollment(host, &reference),
-        open_wallet(host, &text(&bytes_text(&[9; 16]))),
+        ("beginEnrollment", vec![reference(), scopes()]),
+        (
+            "prepareEnrollment",
+            vec![reference(), (auth, "secret"), scopes()],
+        ),
+        (
+            "acceptApproval",
+            vec![reference(), (identity, "identity"), (text("AA"), "claim")],
+        ),
+        ("completeEnrollment", vec![reference()]),
+        ("openWallet", vec![(app_id, "appId")]),
     ]
+}
+
+/// The promise of each of [`functions`] on `host`.
+fn exported(host: &JsValue) -> [Promise; 5] {
+    functions().map(|(name, arguments)| {
+        let arguments = arguments.into_iter().map(|(argument, _)| argument);
+        let arguments: Vec<_> = [host.clone()].into_iter().chain(arguments).collect();
+        call(name, &arguments)
+    })
+}
+
+#[wasm_bindgen_test]
+async fn test_exports_enrollment_functions_have_their_names_and_arguments() {
+    for (name, arguments) in functions() {
+        for (at, (_, refused_field)) in arguments.iter().enumerate() {
+            let mut given: Vec<_> = arguments.iter().map(|(good, _)| good.clone()).collect();
+            given[at] = js("7");
+            given.insert(0, host("{}"));
+            let error = refused(call(name, &given)).await;
+            assert_eq!(field(error), *refused_field, "{name}");
+        }
+    }
+}
+
+#[wasm_bindgen_test]
+fn test_exports_enrollment_reads_the_whole_sign_in() {
+    let auth = auth_request_of(&sign_in("/pub/a/:rw", "{}")).unwrap();
+    assert_eq!(auth.client_id, "wallet.example");
+    assert_eq!((auth.client_key, auth.secret), ([7; 32], [8; 32]));
+    assert_eq!(auth.caps, "/pub/a/:rw");
 }
 
 #[wasm_bindgen_test]

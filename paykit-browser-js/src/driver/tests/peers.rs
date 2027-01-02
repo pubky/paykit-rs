@@ -48,7 +48,9 @@ async fn test_driver_contacts_have_an_outcome_each_in_their_order() {
         outcomes[1].error,
         Some(WalletError::InvalidInput { field: "peers" })
     ));
-    assert_eq!(kept(&p.driver, one).await, KeptPeer::Kept);
+    for peer in [one, two] {
+        assert_eq!(kept(&p.driver, peer).await, KeptPeer::Kept);
+    }
 
     // One that isn't there is removed as well.
     let removed = p.driver.remove_peers(named(&people(3))).await.unwrap();
@@ -102,10 +104,9 @@ async fn test_driver_contacts_a_closed_wallet_did_not_get_to_have_its_error() {
     });
     let (outcomes, closed) = tokio::join!(keep, close);
     closed.unwrap();
-    let cases = cases(&outcomes.unwrap());
-    let (done, left) = cases.split_at(FIRST_TURN);
-    assert!(done.iter().all(Option::is_none), "{cases:?}");
-    assert!(left.iter().all(|case| *case == Some("Closed")), "{cases:?}");
+    let mut expected = vec![None; FIRST_TURN];
+    expected.resize(SEVERAL_TURNS, Some("Closed"));
+    assert_eq!(cases(&outcomes.unwrap()), expected);
 }
 
 #[tokio::test]
@@ -171,7 +172,7 @@ async fn test_driver_contact_without_an_answer_may_have_been_added_only_if_it_is
     assert_eq!(cases(&added), [Some("OutcomeUnknown")]);
     // None can be written while the first one waits.
     let others = p.driver.keep_peers(all[1..].to_vec()).await.unwrap();
-    assert!(cases(&others).iter().all(|case| *case == Some("NotSent")));
+    assert_eq!(cases(&others), vec![Some("NotSent"); SEVERAL_TURNS - 1]);
 }
 
 #[tokio::test]

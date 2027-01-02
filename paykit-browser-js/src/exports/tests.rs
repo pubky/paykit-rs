@@ -1,16 +1,28 @@
 //! What the tests of the exports share. They call them with plain JavaScript values, under Node.
 
+use std::future::Future;
+
 use serde_json::Value;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
 use super::*;
 use crate::host::tests::js;
+use crate::host::WorkerRuntime;
+use crate::runtime::within;
 
-/// What the JavaScript `body`, an async function's, returns. `w` is `given` there, `refused(call)`
-/// the error a call rejects with, and `until(done)` waits until `done` answers true. Whatever
-/// comes from the package is cloned on the way, as for a message to another thread. It fails after
-/// half a minute: Node ends without an error once nothing but an unanswered promise is left.
+/// What `call` gives. It fails after half a minute: Node ends without an error once nothing but an
+/// unanswered promise is left.
+pub(super) async fn in_time<T>(call: impl Future<Output = T>) -> T {
+    // Boxed: some are too large for the stack of a debug build.
+    let told = within(&WorkerRuntime, 30_000, Box::pin(call)).await;
+    told.expect("it never ends")
+}
+
+/// What the JavaScript `body`, an async function's, returns, [`in_time`]. `w` is `given` there,
+/// `refused(call)` the error a call rejects with, and `until(done)` waits until `done` answers
+/// true. Whatever comes from the package is cloned on the way, as for a message to another thread.
+/// `undefined` comes as the text `"undefined"`, to tell it from `null`.
 pub(super) async fn run(given: &JsValue, body: &str) -> Value {
     let run: js_sys::Function = js(&format!(
         "async (w) => {{
@@ -25,20 +37,20 @@ pub(super) async fn run(given: &JsValue, body: &str) -> Value {
                 }}
                 throw new Error('it never is');
             }};
-            let limit;
-            const over = new Promise((_, reject) => {{
-                limit = setTimeout(() => reject(new Error('it never ends')), 30_000);
-            }});
-            const told = await Promise.race([(async () => {{ {body} }})(), over]);
-            clearTimeout(limit);
-            return JSON.stringify(structuredClone(told)) ?? 'null';
+            const told = structuredClone(await (async () => {{ {body} }})());
+            return JSON.stringify(told, (_, v) => v === undefined ? 'undefined' : v);
         }}"
     ))
     .unchecked_into();
     let told = run.call1(&JsValue::UNDEFINED, given).unwrap();
-    let told = JsFuture::from(Promise::from(told)).await;
-    let told = told.unwrap_or_else(|thrown| panic!("{thrown:?}"));
+    let told = resolved(told.unchecked_into()).await;
     serde_json::from_str(&told.as_string().unwrap()).unwrap()
+}
+
+/// The value itself that `promise` resolves with, such as a wallet.
+pub(super) async fn resolved(promise: Promise) -> JsValue {
+    let told = in_time(JsFuture::from(promise)).await;
+    told.unwrap_or_else(|thrown| panic!("{thrown:?}"))
 }
 
 /// What `promise` resolves with.
