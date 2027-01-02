@@ -134,8 +134,8 @@ identity secret.
 ### Messages and look-ups
 
 A call only queues its messages. Tasks beside the calls send them with no further call, one task
-for each contact, so a contact that can't be reached holds up nobody else. Only a Private Payment List
-waits for the next `flush`. The same tasks look up the senders that received messages wait for.
+for each contact, so a contact that can't be reached holds up nobody else. The same tasks look up the
+senders that received messages wait for.
 
 - `flush` has every queued message tried once, also those whose contact couldn't be reached
   before, and waits for that. Call it before the page goes away.
@@ -231,8 +231,6 @@ may have is in [`src/input/payee.rs`](src/input/payee.rs).
 `true` for an address or an invoice made for one payment of this contact. Take a new one for each
 list that changes, and never give one to two contacts. `endpoint_reused` refuses one that is in a list
 shared now. `withdrawListFrom(recipient)` ends the sharing.
-
-Both only queue the list. Call `flush` after the last one to send them.
 
 ### Previews and payments in the driver
 

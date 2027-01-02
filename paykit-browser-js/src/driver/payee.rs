@@ -6,8 +6,8 @@ use std::future::Future;
 
 use paykit_lib::bodies::ListEndpoint;
 use paykit_sdk::{
-    ActivityList, ListCall, PayeeActivity, Paykit, PaykitError, PaymentEndpointIdentifier,
-    ReceiptDetails, Refusal, RequestDraft, RetainedPayeeReceipt, SentRequest,
+    ActivityList, PayeeActivity, Paykit, PaykitError, PaymentEndpointIdentifier, ReceiptDetails,
+    Refusal, RequestDraft, RetainedPayeeReceipt, SentRequest,
 };
 
 use super::Driver;
@@ -111,7 +111,8 @@ impl Driver<Paykit> {
     }
 
     /// Share the Private Payment List `endpoints` with `recipient`, in place of an earlier one
-    /// ([`Paykit::publish_list_to`]). It is queued, and the next [`Self::flush`] sends it.
+    /// ([`Paykit::publish_list_to`]). It goes as a request does, and this doesn't wait for the
+    /// recipient.
     ///
     /// # Errors
     ///
@@ -121,14 +122,13 @@ impl Driver<Paykit> {
         recipient: [u8; 32],
         endpoints: BTreeMap<PaymentEndpointIdentifier, ListEndpoint>,
     ) -> impl Future<Output = Result<(), WalletError>> + Send {
-        self.queue_list(ListCall::Publish {
-            recipient,
-            endpoints,
+        self.call(move |wallet| {
+            Box::pin(async move { Ok(wallet.publish_list_to(recipient, endpoints).await?) })
         })
     }
 
     /// Share no Private Payment List with `recipient` any more ([`Paykit::withdraw_list_from`]). It
-    /// is queued, and the next [`Self::flush`] sends it.
+    /// goes as a list does, unless the wallet can tell that no list ever left it for them.
     ///
     /// # Errors
     ///
@@ -137,10 +137,8 @@ impl Driver<Paykit> {
         &self,
         recipient: [u8; 32],
     ) -> impl Future<Output = Result<(), WalletError>> + Send {
-        self.queue_list(ListCall::Withdraw { recipient })
-    }
-
-    fn queue_list(&self, call: ListCall) -> impl Future<Output = Result<(), WalletError>> + Send {
-        self.call(move |wallet| Box::pin(async move { Ok(wallet.queue_list(call).await?) }))
+        self.call(move |wallet| {
+            Box::pin(async move { Ok(wallet.withdraw_list_from(recipient).await?) })
+        })
     }
 }

@@ -174,8 +174,9 @@ impl JsWallet {
 
     /// Share a Private Payment List with `recipient`, a Pubky ID, in place of an earlier one.
     /// `endpoints` is the whole list, an array of `{ identifier, payload, singleUse }` with at least
-    /// one. Resolves with `undefined` once it is queued: call `flush` to send it, once after the last
-    /// list. The same list again sends nothing.
+    /// one. Resolves with `undefined` once it is queued, and it is sent right after that. If the
+    /// contact can't be reached then, `flush` tries it once more. The same list again sends nothing
+    /// once the contact has it.
     ///
     /// `singleUse` is `true` for a payload made for one payment of this contact, such as an address or
     /// an invoice, and `false` for one that can be paid again. Each list that changes needs a new
@@ -201,8 +202,8 @@ impl JsWallet {
     }
 
     /// Share no Private Payment List with `recipient` any more. Resolves with `undefined` once that is
-    /// queued: call `flush` to send it. If no list ever left the wallet for them, nothing is sent. Its
-    /// errors are those of `publishListTo`.
+    /// queued, and it is sent as a list is. Nothing is sent if the wallet can tell that no list ever
+    /// left it for them. Its errors are those of `publishListTo`.
     ///
     /// The contact can have seen the list before, and can pay it until they read this. So go on
     /// watching its endpoints, and use none of them for anyone else.

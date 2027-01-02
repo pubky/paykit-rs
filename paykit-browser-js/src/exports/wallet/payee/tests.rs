@@ -386,7 +386,7 @@ async fn test_exports_private_list_is_shared_and_withdrawn() {
             .filter(({ messageKind }) => messageKind === 'paykit.private_payment_list').length;
         const offer = (payload, singleUse) =>
             [{ identifier: 'btc-lightning-bolt11', payload, singleUse }];
-        const told = [await shop.publishListTo(to, offer('lnbc1one', true)), await lists()];
+        const told = [await shop.publishListTo(to, offer('lnbc1one', true))];
         await shop.flush();
         told.push(await lists());
         // The same again sends nothing.
@@ -401,7 +401,7 @@ async fn test_exports_private_list_is_shared_and_withdrawn() {
         await shop.flush();
         told.push(await lists());
 
-        told.push(await shop.withdrawListFrom(to), await lists());
+        told.push(await shop.withdrawListFrom(to));
         await shop.flush();
         told.push(await lists());
         told.push((await refused(payer.publishListTo(payee, offer('lnbc1three', true)))).code);
@@ -412,6 +412,6 @@ async fn test_exports_private_list_is_shared_and_withdrawn() {
     let reused = json!(["endpoint_reused", { "kind": "EndpointReused", "identifier": BOLT11 }]);
     assert_eq!(
         told,
-        json!([void, 0, 1, 0, reused, 0, void, 0, 1, "scope_missing"])
+        json!([void, 1, 0, reused, 0, void, 1, "scope_missing"])
     );
 }

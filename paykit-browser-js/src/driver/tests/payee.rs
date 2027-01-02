@@ -23,6 +23,7 @@ const CANCELLATION: &str = "paykit.payment_request_cancellation";
 /// The payee of a [`World`], whose wallet has the driver, and the wallet of its payer.
 struct Payee {
     signer: TestSigner,
+    payer_signer: TestSigner,
     router: Arc<Router>,
     runtime: TestRuntime,
     payer: Paykit,
@@ -39,6 +40,7 @@ impl Payee {
         let (world, payer) = World::new(Arc::clone(&rail) as Arc<_>, timer).await;
         let World {
             payee: signer,
+            payer: payer_signer,
             router,
             mut shop,
             ..
@@ -46,6 +48,7 @@ impl Payee {
         shop.send_apart(true);
         Self {
             signer,
+            payer_signer,
             router,
             runtime,
             payer,
@@ -173,30 +176,58 @@ async fn test_driver_recurring_request_is_not_cancelled() {
 }
 
 #[tokio::test]
-async fn test_driver_list_goes_with_the_next_flush() {
+async fn test_driver_list_goes_with_no_further_call() {
     let mut p = Payee::new().await;
     let payer = p.payer.identity();
     let published = p.driver.publish_list_to(payer, list("lnbc1one"));
     published.await.unwrap();
-    assert!(p.payer_receives().await.is_empty());
-    p.driver.flush().await.unwrap();
     assert_eq!(p.payer_receives().await, [LIST]);
-
     p.driver.withdraw_list_from(payer).await.unwrap();
-    assert!(p.payer_receives().await.is_empty());
-    p.driver.flush().await.unwrap();
     assert_eq!(p.payer_receives().await, [LIST]);
+    p.driver.flush().await.unwrap();
+    assert!(p.payer_receives().await.is_empty());
+}
+
+#[tokio::test]
+async fn test_driver_list_calls_wait_for_no_contact() {
+    let mut p = Payee::new().await;
+    let payer = p.payer.identity();
+    let slow = SlowDispatch::before(&p.payer_signer, &p.router);
+    slow.held.store(true, Ordering::SeqCst);
+    let published = p.driver.publish_list_to(payer, list("lnbc1one"));
+    published.await.unwrap();
+    p.runtime.settled().await;
+    assert_eq!(slow.under_way.load(Ordering::SeqCst), 1);
+    p.driver.withdraw_list_from(payer).await.unwrap();
+    slow.held.store(false, Ordering::SeqCst);
+    let told = p.payer_receives().await;
+    assert_eq!(told.last().map(String::as_str), Some(LIST));
 }
 
 #[tokio::test]
 async fn test_driver_list_that_never_left_is_withdrawn_with_nothing_sent() {
-    let mut p = Payee::new().await;
-    let payer = p.payer.identity();
-    let published = p.driver.publish_list_to(payer, list("lnbc1one"));
-    published.await.unwrap();
-    p.driver.withdraw_list_from(payer).await.unwrap();
-    p.driver.flush().await.unwrap();
-    assert!(p.payer_receives().await.is_empty());
+    for withdrawn in [true, false] {
+        let mut p = Payee::new().await;
+        let payer = p.payer.identity();
+        let slow = SlowDispatch::before(&p.payer_signer, &p.router);
+        slow.held.store(true, Ordering::SeqCst);
+        // The list waits behind a request that the payer's Dispatch doesn't answer.
+        p.send().await.unwrap();
+        let published = p.driver.publish_list_to(payer, list("lnbc1one"));
+        published.await.unwrap();
+        p.runtime.settled().await;
+        if withdrawn {
+            p.driver.withdraw_list_from(payer).await.unwrap();
+        }
+        slow.held.store(false, Ordering::SeqCst);
+        p.driver.flush().await.unwrap();
+        let sent: &[&str] = if withdrawn {
+            &[REQUEST]
+        } else {
+            &[REQUEST, LIST]
+        };
+        assert_eq!(p.payer_receives().await, sent);
+    }
 }
 
 #[tokio::test]
