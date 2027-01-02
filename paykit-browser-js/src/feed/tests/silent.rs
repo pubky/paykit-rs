@@ -651,6 +651,59 @@ async fn test_feed_stop_and_close_end_the_question_at_once() {
     }
 }
 
+/// After the question, a slow Homeserver holds up only the loop or the `receive` that asked.
+#[tokio::test]
+async fn test_feed_look_at_a_slow_homeserver_holds_no_call_and_ends_at_once() {
+    for (follows, closes) in [(true, false), (true, true), (false, true)] {
+        let case = format!("follows: {follows}, closes: {closes}");
+        let mut s = Silent::new().await;
+        let (slow, env) = SlowHomeserver::before(s.p.world.env(), s.p.id);
+        s.p.driver.close().await.unwrap();
+        s.p.driver = s.p.host.load(env, s.p.app).await;
+        let own_dispatch = &s.p.driver.shared.own_dispatch;
+        own_dispatch.set_unanswered(TransportError::Timeout);
+        s.feed_reads();
+        s.silence(true);
+        let (stop, ended) = if follows {
+            let Follower { stop, ended, .. } = s.p.start();
+            (Some(stop), ended)
+        } else {
+            let read = s.p.driver.receive();
+            let ended = async move { read.await.map(|_| FeedEnd::NotTaken) };
+            (None, tokio::spawn(ended))
+        };
+        s.p.host.runtime.settled().await;
+        assert_eq!((s.feed_reads(), slow.asked()), (vec![ASK], 0), "{case}");
+        s.pass(LIMIT_MS).await;
+        assert_eq!((s.under_way(), slow.asked()), (0, 1), "{case}");
+
+        // No time passes for them.
+        let calls = async {
+            let call = s.p.driver.call(|_| Box::pin(async { Ok(()) }));
+            call.await.unwrap();
+            s.p.status().await
+        };
+        let runtime = s.p.host.runtime.clone();
+        let mut settled: BoxFuture<'_, ()> = Box::pin(async move { runtime.settled().await });
+        let status = before(&mut settled, calls).await;
+        assert_eq!(status, Some(RequestStatus::Open), "{case}");
+        assert!(!ended.is_finished(), "{case}");
+
+        if closes {
+            s.p.driver.close().await.unwrap();
+        } else {
+            stop.unwrap().send(()).unwrap();
+        }
+        s.p.host.runtime.settled().await;
+        assert!(ended.is_finished(), "{case}");
+        match ended.await.unwrap() {
+            Err(WalletError::Closed) => assert!(closes, "{case}"),
+            end => assert!(!closes && end.unwrap() == FeedEnd::Stopped, "{case}"),
+        }
+        assert_eq!((s.feed_reads(), slow.asked()), (vec![], 1), "{case}");
+    }
+}
+
 #[tokio::test]
 async fn test_feed_stop_as_the_answer_comes_reads_nothing() {
     let (mut s, follower) = Silent::asked().await;
