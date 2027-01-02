@@ -1656,7 +1656,10 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     func accountLoss() async throws  -> AccountLoss?
     
     /**
-     * Acknowledge the already handled Paykit prefix through the last duty in a successful report.
+     * Acknowledge the duty `through` and every one before it, all of them handled already. Once a
+     * `receive` has succeeded, go up to the last duty among those listed before that `receive` and
+     * those in its report, also when that report has none, and no further: the listed ones come
+     * back at every start until they are acknowledged.
      * A wallet that runs `swap` acknowledges that protocol's duties through the same event,
      * in one commit: its receive reports and `unacknowledged_events` list them beside
      * Paykit's, and an unacknowledged duty stays kept in the store and its backups.
@@ -3530,7 +3533,10 @@ open func accountLoss()async throws  -> AccountLoss?  {
 }
     
     /**
-     * Acknowledge the already handled Paykit prefix through the last duty in a successful report.
+     * Acknowledge the duty `through` and every one before it, all of them handled already. Once a
+     * `receive` has succeeded, go up to the last duty among those listed before that `receive` and
+     * those in its report, also when that report has none, and no further: the listed ones come
+     * back at every start until they are acknowledged.
      * A wallet that runs `swap` acknowledges that protocol's duties through the same event,
      * in one commit: its receive reports and `unacknowledged_events` list them beside
      * Paykit's, and an unacknowledged duty stays kept in the store and its backups.
