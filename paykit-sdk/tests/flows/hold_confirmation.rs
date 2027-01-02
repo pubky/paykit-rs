@@ -74,6 +74,41 @@ async fn test_hold_confirmation_payment_rejects_a_second_missed_item_at_the_same
 }
 
 #[tokio::test]
+async fn test_hold_confirmation_of_two_refusals_only_the_later_one_counts() {
+    let w = World::new();
+    let (mut wallet, _shop, request) = received_request(&w, "1").await;
+    missed(&w, &mut wallet).await;
+    let earlier = shown(&wallet, &request).await;
+    missed(&w, &mut wallet).await;
+    let current = shown(&wallet, &request).await;
+    let confirming = |holds: [&paykit_sdk::HeldRequest; 2]| {
+        let mut options = PayOptions::default();
+        for held in holds {
+            assert!(options.confirm_refusal(&Refusal::HeldAfterRestore {
+                held: Box::new(held.clone()),
+            }));
+        }
+        options
+    };
+    let refused = wallet
+        .pay_request(&request, confirming([&current, &earlier]))
+        .await
+        .outcome
+        .unwrap_err();
+    let asked = Refusal::HeldAfterRestore {
+        held: Box::new(current.clone()),
+    };
+    assert_eq!(refused.refusal(), Some(&asked));
+    assert!(w.rail.all_executions().is_empty());
+    let paid = wallet
+        .pay_request(&request, confirming([&earlier, &current]))
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+}
+
+#[tokio::test]
 async fn test_hold_confirmation_explicit_rejects_a_second_missed_item_at_the_same_time() {
     let w = World::new();
     let (mut wallet, _shop, request) = received_request(&w, "1").await;

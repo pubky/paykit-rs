@@ -141,9 +141,10 @@ pub use notices::{Notice, NoticeKind, SettlementSubject, StopSubject};
 pub use open_requests::{RequestCount, MAX_OPEN_REQUESTS, MAX_OPEN_REQUESTS_PER_SENDER};
 pub use own_record::MAX_OWN_PUBLIC_ENDPOINTS;
 pub use pay::{
-    BlockedPayment, CommitOutcome, ExecutionMode, ExecutorContext, ExecutorDecision,
+    payload_hash, BlockedPayment, CommitOutcome, ExecutionMode, ExecutorContext, ExecutorDecision,
     ExecutorPayOptions, PayOptions, PayOutcome, PayResult, PaymentDoubt, PaymentMode,
-    ShownDestination, StagedAttempt, TransferQuote, UnrequestedPayment, UNREQUESTED_DEADLINE_MS,
+    ShownDestination, StagedAttempt, TransferQuote, UnrequestedPayment, WasPaid,
+    UNREQUESTED_DEADLINE_MS,
 };
 pub use payees::{DispatchLookUp, PayeeAsk, PayeeLookUp, PayeeTurn};
 pub use paykit::{

@@ -3,7 +3,7 @@
 
 use super::payments::Payer;
 use super::*;
-use crate::test_world::{acknowledge, give_up_a_message, invite, reject, unacknowledged};
+use crate::test_world::{acknowledge, give_up_a_message, invite, unacknowledged};
 use paykit_sdk::{MessageDelivery, RequestStatus};
 use pubky_dispatch_client::app::{AppError, AppEvent, Refusal as AppRefusal};
 
@@ -161,7 +161,8 @@ async fn test_driver_removed_app_acknowledges_its_events() {
 #[tokio::test]
 async fn test_driver_removed_app_tells_where_its_message_stands() {
     let p = Payer::new().await;
-    let msg_id = reject(&p.driver, p.world.request).await.unwrap();
+    let rejected = p.driver.reject_request(p.world.request, None);
+    let msg_id = rejected.await.unwrap();
     p.world.remove(p.app);
     assert_eq!(code(invite(&p.driver).await), "app_removed");
     let told = p.driver.message_delivery_after_try(msg_id).await.unwrap();

@@ -19,6 +19,7 @@ use super::{
 use crate::error::WalletError;
 use crate::input::{self, bytes_text, pubky_id_text};
 use crate::method::{EndpointSupport, HostRail, PaymentMethod};
+use crate::views::json_text;
 
 /// The rail of one wallet on the host's payment method `method`, an object whose `declaration`
 /// and `endpoints` are read here, once:
@@ -240,7 +241,7 @@ impl PaymentMethod for JsMethod {
         endpoint: &PaymentEndpointIdentifier,
         proof: &Map<String, Value>,
     ) -> Result<Option<Vec<u8>>, RailError> {
-        let arguments = [endpoint.as_str().into(), proof_json(proof)];
+        let arguments = [endpoint.as_str().into(), json_text(proof.clone()).into()];
         self.settlement_id.call(&arguments, |given| {
             nullable(given, |given| {
                 input::bytes(&given.as_string()?, "settlementId").ok()
@@ -342,14 +343,8 @@ fn proof(check: ProofCheck) -> JsValue {
         ("amount", amount(&check.amount)),
         ("paidFor", paid_for(check.paid_for)),
         ("attemptId", check.attempt_id.to_text().into()),
-        ("proofJson", proof_json(&check.proof)),
+        ("proofJson", json_text(check.proof).into()),
     ])
-}
-
-/// A proof as JSON text, and not as an object: JavaScript would round its integers above 2^53.
-fn proof_json(proof: &Map<String, Value>) -> JsValue {
-    // A JSON object always has a text.
-    serde_json::to_string(proof).unwrap_or_default().into()
 }
 
 fn amount(amount: &PaymentAmount) -> JsValue {

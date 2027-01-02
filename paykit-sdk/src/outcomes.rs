@@ -402,7 +402,9 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// Returns a store error if local state cannot be read or committed.
+    /// [`Refusal::Usage`], with nothing written, for an `outcome` to keep that no call returns: a
+    /// [`PayOutcome::Failed`] with an empty reason. A store error if local state cannot be read or
+    /// committed.
     pub async fn acknowledge_payment_outcome(&mut self, outcome: &PayOutcome) -> Result<()> {
         let attempt_id = outcome.attempt_id();
         let outcome_key = key::payment_outcome(&attempt_id);
@@ -430,6 +432,11 @@ impl Paykit {
             .await?
             .is_some()
         {
+            // The caller's own outcome may be the one kept now. Every list of outcomes would fail
+            // on one that doesn't read, so it is refused here, as the caller's input.
+            kept.outcome.check().map_err(|_| {
+                Refusal::Usage("Paykit spec 7.2: a failed outcome needs its reason".into())
+            })?;
             kept.acknowledged = true;
             tx.put(&outcome_key, &kept)?;
         } else {
@@ -595,6 +602,28 @@ mod tests {
 
     fn attempt() -> AttemptId {
         AttemptId::from_bytes([7; 16])
+    }
+
+    #[test]
+    fn test_outcome_says_whether_the_payment_was_made() {
+        use crate::WasPaid::{Maybe, No, Yes};
+        let id = attempt();
+        for (outcome, was_paid) in [
+            (PayOutcome::paid(id, None), Yes),
+            (PayOutcome::paid_unreported(id), Yes),
+            (PayOutcome::paid_outcome_unwritten(id), Yes),
+            (PayOutcome::record_held(id), Yes),
+            (PayOutcome::record_divergent(id, [1; 32]), Yes),
+            (PayOutcome::pending(id), Maybe),
+            (PayOutcome::uncertain(id), Maybe),
+            (PayOutcome::resolved(id), Maybe),
+            (PayOutcome::failed(id, "no route".into()), No),
+        ] {
+            assert_eq!(outcome.was_paid(), was_paid, "{outcome:?}");
+            // A payment made replaces every other outcome, and none replaces it.
+            let rank = StoredOutcome::of(&outcome).rank();
+            assert_eq!(rank >= 30, was_paid == Yes, "{outcome:?}");
+        }
     }
 
     #[test]

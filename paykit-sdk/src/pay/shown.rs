@@ -23,8 +23,7 @@ pub struct ShownDestination {
     pub endpoint_id: PaymentEndpointIdentifier,
     /// The Payment Endpoint Payload, which only the payment method interprets.
     pub payload: PaymentEndpointPayload,
-    /// The hash of `payload`, which names it without showing it, as
-    /// [`crate::app_records::PublicEndpoint::payload_hash`] computes it.
+    /// The hash of `payload`, which names it without showing it ([`payload_hash`]).
     pub payload_hash: [u8; 32],
     /// The amount the payment moves to this endpoint, excluding the method's fee (Paykit spec
     /// 7.2 step 1): the amount asked, or under the request's conversion terms the amount its
@@ -68,7 +67,11 @@ impl ShownDestination {
     }
 }
 
-fn payload_hash(payload: &PaymentEndpointPayload) -> [u8; 32] {
+/// The hash of `payload`, which names it without showing it: what
+/// [`PayOptions::expected_payload_hash`] holds a payment to (Paykit spec 8.4). A host that got a
+/// payload and a hash back from its page checks with it that they belong together.
+#[must_use]
+pub fn payload_hash(payload: &PaymentEndpointPayload) -> [u8; 32] {
     pubky_dispatch_core::enc::hash(payload.as_str().as_bytes())
 }
 
@@ -332,18 +335,10 @@ impl NotOffered {
     }
 }
 
-/// Refused when a preview's `options` name a destination or confirm something of one: it lists
-/// every destination the payment can be made to, each with what it needs confirmed (Paykit spec
-/// 8.1, "Showing the destination").
+/// Refused when a preview's `options` decide a destination
+/// ([`PayOptions::decides_destination`]).
 fn refuse_decided_preview(options: &PayOptions) -> Result<()> {
-    if options.endpoint.is_some()
-        || options.list_app.is_some()
-        || options.expected_payload_hash.is_some()
-        || options.expected_amount.is_some()
-        || options.rate_authorized.is_some()
-        || options.transfer_confirmed.is_some()
-        || options.blocked_confirmed.is_some()
-    {
+    if options.decides_destination() {
         return Err(Refusal::Usage(
             "Paykit spec 8.1: a preview lists every destination, with what each needs confirmed"
                 .into(),

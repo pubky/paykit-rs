@@ -1,7 +1,10 @@
 //! The calls of a wallet at the scripted Dispatch, made by JavaScript.
 
 use js_sys::Reflect;
-use paykit_sdk::{AppScopes, PaykitError, Refusal, Timer, MAX_OPEN_REQUESTS_PER_SENDER};
+use paykit_sdk::{
+    payload_hash, AppScopes, PaykitConfig, PaykitError, PaymentDoubt, PaymentEndpointPayload,
+    Timer, MAX_OPEN_REQUESTS_PER_SENDER,
+};
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::{Seeds, TestIdentity};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
@@ -16,11 +19,12 @@ use crate::host::WorkerRuntime;
 use crate::input::{bytes_text, pubky_id_text};
 use crate::runtime::in_callback;
 use crate::test_world::{
-    give_up_a_message, join, newcomer, received, reject, send_request, World, REJECTION,
+    give_up_a_message, join, may_be_paid, newcomer, received, send_request, World, BOLT11, PAYLOAD,
+    REJECTION,
 };
 
 /// A wallet with a request to pay.
-async fn payer(members: &str) -> (World, Driver) {
+pub(super) async fn payer(members: &str) -> (World, Driver) {
     in_time(tests::payer(members)).await
 }
 
@@ -36,11 +40,26 @@ fn someone(name: &str) -> String {
     format!("'{}'", pubky_id_text(&id))
 }
 
-/// Every call of a wallet but `close`, with good arguments.
+/// A destination as a preview writes one, which no payee offers.
+pub(super) fn a_destination() -> Value {
+    let payload = PaymentEndpointPayload::new(PAYLOAD).unwrap();
+    json!({
+        "appId": bytes_text(&[0; 16]), "identifier": BOLT11, "payload": PAYLOAD,
+        "payloadHash": bytes_text(&payload_hash(&payload)),
+        "amount": { "asset": "btc", "value": "1" }, "publicEndpoints": false, "confirmations": [],
+    })
+}
+
+/// Every call of a wallet but `close`, with good arguments. But no wallet here has given the `ref`
+/// of `confirmPossiblyCancelled`, so that one is refused before its turn.
 fn calls() -> Vec<(&'static str, String)> {
     let one = someone("one");
     let of = |arguments: &str| arguments.to_owned();
     let event = format!("'{}'", "A".repeat(32));
+    // A request and a payment that the wallet doesn't know.
+    let request = format!("{{ payee: {one}, requestHash: '{}' }}", "A".repeat(43));
+    let attempt = format!("'{}'", "A".repeat(22));
+    let pay = format!("{request}, {{ destination: {} }}", a_destination());
     vec![
         ("allowList", of("")),
         ("keptPeer", one.clone()),
@@ -61,6 +80,23 @@ fn calls() -> Vec<(&'static str, String)> {
         ("flush", of("")),
         ("messageDelivery", of("'none'")),
         ("messageDeliveryAfterTry", of("'none'")),
+        ("requests", of("")),
+        ("request", request.clone()),
+        ("rejectRequest", request.clone()),
+        ("cancelRequest", request.clone()),
+        ("requestDestinationPreview", format!("{request}, {{}}")),
+        ("payRequest", pay),
+        ("confirmPossiblyCancelled", format!("{request}, {attempt}")),
+        ("payments", of("")),
+        ("payment", attempt.clone()),
+        ("resumePayments", of("")),
+        ("paymentOutcomes", of("")),
+        (
+            "acknowledgePaymentOutcome",
+            format!("{{ kind: 'Pending', attemptId: {attempt}, paid: 'Maybe' }}"),
+        ),
+        ("receipts", of("")),
+        ("requestReceipts", request),
     ]
 }
 
@@ -112,7 +148,14 @@ async fn test_exports_calls_after_close_are_refused() {
     let told = told.as_array().unwrap();
     assert_eq!((&told[0], &told[2]), (&json!(true), &json!(true)));
     for (name, error) in by_call(&told[1]) {
-        assert_eq!(error["kind"], "Closed", "{name}: {error}");
+        let kind = match name {
+            "confirmPossiblyCancelled" => "InvalidInput",
+            _ => "Closed",
+        };
+        assert_eq!(error["kind"], kind, "{name}: {error}");
+        // Every error of a payment says which apps of the payee failed.
+        let failures = (name == "payRequest").then(|| json!([]));
+        assert_eq!(error.get("publicFailures"), failures.as_ref(), "{name}");
     }
 }
 
@@ -126,6 +169,8 @@ async fn test_exports_calls_from_inside_a_callback_are_refused() {
         let promise = in_callback(|| call.call1(&JsValue::UNDEFINED, &wallet)).unwrap();
         let error = refused(promise.unchecked_into()).await;
         assert_eq!(error["kind"], "Reentrant", "{name}: {error}");
+        let failures = (name == "payRequest").then(|| json!([]));
+        assert_eq!(error.get("publicFailures"), failures.as_ref(), "{name}");
         // It did nothing.
         let stand = format!(
             "return [await w.blockedCounterparties(), await w.keptPeer({})];",
@@ -155,13 +200,24 @@ async fn test_exports_removed_app_still_reads_and_acknowledges() {
             | "unacknowledgedEvents"
             | "notices"
             | "messageDelivery"
-            | "messageDeliveryAfterTry" => {
+            | "messageDeliveryAfterTry"
+            | "requests"
+            | "payments"
+            | "payment"
+            | "paymentOutcomes"
+            | "acknowledgePaymentOutcome"
+            | "receipts"
+            | "requestReceipts" => {
                 assert_eq!(error, &Value::Null, "{name}");
                 continue;
             }
-            // They run, and know no such event or notice.
+            // They run, and know no such event, notice or request.
             "acknowledgeEvents" => "client_usage",
-            "acknowledgeNotice" => "not_found",
+            "acknowledgeNotice" | "request" => "not_found",
+            "confirmPossiblyCancelled" => {
+                assert_eq!(error["field"], "ref", "{error}");
+                continue;
+            }
             _ => "app_removed",
         };
         assert_eq!(error["code"], code, "{name}: {error}");
@@ -206,6 +262,49 @@ async fn test_exports_argument_of_another_form_is_named() {
     }
     for value in ["7", "{ aborted: true }", "new AbortController()"] {
         wrong.push((format!("followFeed(() => true, {value})"), "signal"));
+    }
+    let one = someone("one");
+    let request = format!("{{ payee: {one}, requestHash: '{}' }}", "A".repeat(43));
+    for (name, options) in [
+        ("request", ""),
+        ("rejectRequest", ""),
+        ("cancelRequest", ""),
+        ("requestReceipts", ""),
+        ("requestDestinationPreview", ", {}"),
+        ("payRequest", ", {}"),
+        ("confirmPossiblyCancelled", ", 'none'"),
+    ] {
+        for value in ["undefined", "null", "'hidden'", "{}", "[]", "() => 1", "1n"] {
+            wrong.push((format!("{name}({value}{options})"), "id"));
+        }
+        let peer = format!("{{ payee: 'hidden', requestHash: '{}' }}", "A".repeat(43));
+        wrong.push((format!("{name}({peer}{options})"), "payee"));
+        let hash = format!("{{ payee: {one}, requestHash: 'hidden' }}");
+        wrong.push((format!("{name}({hash}{options})"), "requestHash"));
+    }
+    for name in ["rejectRequest", "cancelRequest"] {
+        for value in ["7", "{}", "false"] {
+            wrong.push((format!("{name}({request}, {value})"), "reason"));
+        }
+    }
+    for name in ["requestDestinationPreview", "payRequest"] {
+        for value in ["undefined", "null", "'hidden'", "{ hidden: 1 }"] {
+            wrong.push((format!("{name}({request}, {value})"), "options"));
+        }
+    }
+    // A payment names what the user saw.
+    wrong.push((format!("payRequest({request}, {{}})"), "destination"));
+    for value in ["undefined", "7", "'hidden'"] {
+        wrong.push((
+            format!("confirmPossiblyCancelled({request}, {value})"),
+            "ref",
+        ));
+    }
+    for value in ["undefined", "7", "'hidden'"] {
+        wrong.push((format!("payment({value})"), "attemptId"));
+    }
+    for value in ["undefined", "'hidden'", "{}"] {
+        wrong.push((format!("acknowledgePaymentOutcome({value})"), "outcome"));
     }
     for (call, argument) in wrong {
         let error = run(&wallet, &format!("return await refused(w.{call});")).await;
@@ -327,7 +426,14 @@ async fn test_exports_contact_changes_need_the_scope_to_manage_contacts() {
     let rail = Arc::new(rail("{}"));
     let pay_only = AppScopes::new().pay();
     let timer = Arc::new(WorkerRuntime);
-    let joined = join(&user, env, pay_only, Arc::clone(&rail) as Arc<_>, timer);
+    let joined = join(
+        &user,
+        env,
+        PaykitConfig::default(),
+        pay_only,
+        Arc::clone(&rail) as Arc<_>,
+        timer,
+    );
     let driver = Driver::start(in_time(joined).await, rail);
     let wallet = JsWallet::new(driver).into();
     let one = someone("one");
@@ -380,8 +486,9 @@ async fn test_exports_call_the_dispatch_does_not_answer_rejects() {
 #[wasm_bindgen_test]
 async fn test_exports_event_comes_again_until_it_is_acknowledged() {
     let (mut world, driver) = payer("{}").await;
-    let app = driver.read(|wallet| Box::pin(async { Ok((wallet.app_id(), wallet.identity())) }));
-    let (app, identity) = in_time(app).await.unwrap();
+    let app = driver.read(|wallet| Box::pin(async { Ok(wallet.app_id()) }));
+    let app = in_time(app).await.unwrap();
+    let identity = world.payer.identity().public();
     let another = in_time(send_request(&mut world.shop, identity)).await;
     in_time(driver.receive()).await.unwrap();
     // The end of each message is an event.
@@ -437,7 +544,8 @@ async fn test_exports_message_is_told_where_it_stands() {
     });
     in_time(apart).await.unwrap();
     world.router.remove(world.payee.origin());
-    let message = in_time(reject(&driver, world.request)).await.unwrap();
+    let rejected = driver.reject_request(world.request, None);
+    let message = in_time(rejected).await.unwrap();
     let wallet: JsValue = JsWallet::new(driver).into();
     let told = run(
         &wallet,
@@ -561,9 +669,15 @@ async fn test_exports_feed_callback_may_make_every_call_before_it_returns() {
     for (name, answer) in by_call(&told[1]) {
         let expected = match name {
             "followFeed" => json!("AlreadyFollowed"),
-            // They run, and know no such event or notice.
+            // They run, and know no such event, notice or request.
             "acknowledgeEvents" => json!("NotSent"),
-            "acknowledgeNotice" => json!("Permanent"),
+            "acknowledgeNotice"
+            | "request"
+            | "rejectRequest"
+            | "cancelRequest"
+            | "requestDestinationPreview"
+            | "payRequest" => json!("Permanent"),
+            "confirmPossiblyCancelled" => json!("InvalidInput"),
             _ => Value::Null,
         };
         assert_eq!(answer, &expected, "{name}");
@@ -714,8 +828,7 @@ async fn test_exports_feed_stops_at_its_signal_alone() {
 #[wasm_bindgen_test]
 async fn test_exports_notice_stays_until_it_is_acknowledged() {
     let (mut world, driver) = payer("{}").await;
-    let identity = driver.read(|wallet| Box::pin(async { Ok(wallet.identity()) }));
-    let identity = in_time(identity).await.unwrap();
+    let identity = world.payer.identity().public();
     // One more than the requests the wallet records of a sender.
     for _ in 0..MAX_OPEN_REQUESTS_PER_SENDER {
         in_time(send_request(&mut world.shop, identity)).await;
@@ -740,10 +853,7 @@ async fn test_exports_notice_stays_until_it_is_acknowledged() {
 async fn test_exports_refusal_a_user_may_confirm_is_kept_by_its_wallet() {
     let (_world, driver) = payer("{}").await;
     let wallet = JsWallet::new(driver);
-    let refusal = Refusal::MayBePaid {
-        reason: "outside text".into(),
-        doubt: Some(Box::default()),
-    };
+    let refusal = may_be_paid(PaymentDoubt::default());
     let error = WalletError::from(PaykitError::from(refusal.clone()));
     let call = std::future::ready(Err(error));
     let told = refused(wallet.promise(Ok(call), nothing)).await;

@@ -4139,6 +4139,37 @@ impl Paykit {
             .ok_or_else(|| Refusal::NotFound.into())
     }
 
+    /// The request as the user is about to answer it, for a host that judges it before it calls
+    /// [`Paykit::reject_request`], [`Paykit::cancel_request`] or
+    /// [`Paykit::confirm_possibly_cancelled`], such as one that answers no recurring request.
+    /// [`Paykit::request`] only reads, and waits while the records aren't listed. This call begins
+    /// as the rejection and the cancellation do: it makes the first read a restore owes, lists
+    /// the records if they aren't listed, and reads a request the app doesn't hold from the
+    /// Dispatch. So it refuses no request for a reason that those two would overcome. The
+    /// confirmation by itself does none of this, so before one, this call may add a wait for the
+    /// listing. It records no answer and sends the payee none.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Paykit::reject_request`] before it judges whether the request can still be
+    /// answered: [`Refusal::NotNow`] while the records can't be listed, or while the request's
+    /// record waits for its key; [`Refusal::ScopeMissing`] without `paykit_pay`;
+    /// [`Refusal::HeldForUser`] for a record that doesn't read; [`Refusal::NotFound`]; the
+    /// client's errors.
+    pub async fn request_to_answer(&mut self, request: &RequestRef) -> Result<RequestView> {
+        // A delivery operation for the whole call (Paykit spec 8.1).
+        let _delivery = self.delivery_operation();
+        self.refresh_own()?;
+        on_heap(|| self.first_read_before_writing()).await?;
+        self.refresh_own()?;
+        self.records_known().await?;
+        self.require_pay()?;
+        // The refusal for a request the app doesn't hold open is the answer's own: the view
+        // would say that there is none, also while its record waits for a key.
+        on_heap(|| self.read_payer_request(request)).await?;
+        on_heap(|| self.request_inner(request)).await
+    }
+
     /// The view of the request in `record`, held at `record_key` as `held`, with the values
     /// a list read shares across its records taken from `reads`.
     async fn request_view(

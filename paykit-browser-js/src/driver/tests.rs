@@ -1,5 +1,5 @@
 //! The driver with a stand-in wallet: the order of its calls, its closing, and when a late
-//! answer is let go. `payments`, `payee_turns`, `peers` and `removed_app` have the SDK's own wallet.
+//! answer is let go. Its modules have the SDK's own wallet.
 
 use super::*;
 use crate::runtime::PAY_LIMIT_MS;
@@ -14,6 +14,7 @@ mod payee_turns;
 mod payments;
 mod peers;
 mod removed_app;
+mod requests;
 
 const APP: AppId = [1; 16];
 const ATTEMPT: [u8; 16] = [7; 16];

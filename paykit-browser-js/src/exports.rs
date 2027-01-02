@@ -14,7 +14,7 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
-use js_sys::Promise;
+use js_sys::{Promise, JSON};
 use serde::Serialize;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::future_to_promise;
@@ -41,6 +41,18 @@ fn promise<T: 'static>(
     refusals: SharedRefusals,
     view: impl FnOnce(T, &mut Refusals) -> Result<JsValue, JsValue> + 'static,
 ) -> Promise {
+    answer(call, refusals, |told, refusals| match told {
+        Ok(told) => view(told, refusals),
+        Err(error) => Err(js_value(&ErrorView::new(&error, refusals))?),
+    })
+}
+
+/// As [`promise`], where `view` writes the error too.
+fn answer<T: 'static>(
+    call: Result<impl Future<Output = Result<T, WalletError>> + 'static, WalletError>,
+    refusals: SharedRefusals,
+    view: impl FnOnce(Result<T, WalletError>, &mut Refusals) -> Result<JsValue, JsValue> + 'static,
+) -> Promise {
     // Now: the promise's own code runs only after a callback has returned.
     let call = refuse_reentry().and(call);
     future_to_promise(async move {
@@ -48,10 +60,7 @@ fn promise<T: 'static>(
             Ok(call) => call.await,
             Err(error) => Err(error),
         };
-        with(&refusals, |refusals| match told {
-            Ok(told) => view(told, refusals),
-            Err(error) => Err(js_value(&ErrorView::new(&error, refusals))?),
-        })
+        with(&refusals, |refusals| view(told, refusals))
     })
 }
 
@@ -75,6 +84,14 @@ fn nothing((): (), _: &mut Refusals) -> Result<JsValue, JsValue> {
 /// The text of the argument `field`.
 fn argument(value: &JsValue, field: &'static str) -> Result<String, WalletError> {
     value.as_string().ok_or(WalletError::InvalidInput { field })
+}
+
+/// The JSON text of an argument, empty for what has none. A parser of [`input`](crate::input) then
+/// names what is wrong.
+fn json(value: &JsValue) -> String {
+    // It throws for some values, and gives `undefined` for others.
+    let json = JSON::stringify(value).ok();
+    json.and_then(|json| json.as_string()).unwrap_or_default()
 }
 
 /// The text of the member `field` of an argument.

@@ -7,8 +7,8 @@ use crate::{
 };
 use paykit_lib::AttemptId;
 use paykit_sdk::{
-    AppEnv, HistoryWork, PayeeLookUp, PayeeTurn, Paykit, PaykitError, PaykitProtocol, PaymentView,
-    Stage, WaitingCall, WaitingCalls,
+    AppEnv, HistoryWork, PayOutcome, PayeeLookUp, PayeeTurn, Paykit, PaykitError, PaykitProtocol,
+    PaymentView, Stage, WaitingCall, WaitingCalls, WasPaid,
 };
 use pubky_dispatch_client::app::{
     AppError, HistoryHomeserver, LeaveMode, LeaveReport, Protocol, ProtocolSet, Refusal,
@@ -640,15 +640,16 @@ impl NativeWallet {
         // It waits behind the settle that records the answer and whatever else is queued, each of
         // which may wait for the Dispatch.
         let recorded = tokio::select! {
-            recorded = recorded => recorded.ok().flatten().map(PaymentOutcome::from),
+            recorded = recorded => recorded.ok().flatten(),
             () = told(stop.as_mut()) => None,
         };
         // The wallet may have closed, or not have recorded the answer yet. Neither takes back
         // that the method paid.
-        if paid && !recorded.as_ref().is_some_and(PaymentOutcome::is_paid) {
+        let told_paid = |told: &PayOutcome| told.was_paid() == WasPaid::Yes;
+        if paid && !recorded.as_ref().is_some_and(told_paid) {
             return Some(PaymentOutcome::PaidUnreported { attempt_id });
         }
-        recorded
+        recorded.map(PaymentOutcome::from)
     }
 
     /// [`Self::with_wallet`] for a call that only reads or tidies what the wallet holds, and

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use paykit_browser::store::WrappingKey;
 use paykit_sdk::{
-    AttemptId, CandidateId, EndpointSource, PaidFor, PayOutcome, PaymentAmount,
+    AttemptId, CandidateId, EndpointSource, PaidFor, PayOptions, PayOutcome, PaymentAmount,
     PaymentEndpointCandidate, PaymentEndpointIdentifier, PaymentEndpointPayload, Rail, RailError,
     RailOutcome, RequestStatus, SettlementAnswer,
 };
@@ -474,7 +474,9 @@ pub(crate) async fn payer(members: &str) -> (World, Driver) {
 }
 
 async fn pay(world: &World, driver: &Driver) -> PayOutcome {
-    let paid = test_world::pay(driver, world.request).await;
+    let paid = driver
+        .pay_request(world.request, PayOptions::default())
+        .await;
     paid.unwrap().outcome.unwrap()
 }
 
@@ -492,18 +494,16 @@ async fn test_host_method_pays_a_request_of_the_sdk() {
         panic!("{outcome:?}");
     };
     let request = world.request;
-    let status = driver.read(move |wallet| {
-        Box::pin(async move { Ok((wallet.identity(), wallet.request(&request).await?.status)) })
-    });
-    let (payer, status) = status.await.unwrap();
-    assert_eq!(status, RequestStatus::Paid);
+    let status = driver
+        .read(move |wallet| Box::pin(async move { Ok(wallet.request(&request).await?.status) }));
+    assert_eq!(status.await.unwrap(), RequestStatus::Paid);
 
     let given = js("JSON.stringify(globalThis.givenPayment)");
     let given: Value = serde_json::from_str(&given.as_string().unwrap()).unwrap();
     assert_eq!(
         given,
         json!({
-            "payer": pubky_id_text(&payer),
+            "payer": pubky_id_text(&world.payer.identity().public()),
             "payee": pubky_id_text(&request.payee),
             "identifier": BOLT11,
             "payload": PAYLOAD,
@@ -531,7 +531,8 @@ async fn test_host_worker_sends_a_message_with_no_further_call() {
         World::new(Arc::clone(&rail) as Arc<_>, Arc::new(WorkerRuntime)).await;
     wallet.send_apart(true);
     let driver = Driver::start(wallet, rail);
-    test_world::reject(&driver, world.request).await.unwrap();
+    let rejected = driver.reject_request(world.request, None);
+    rejected.await.unwrap();
     for _ in 0..100 {
         WorkerRuntime.sleep(1).await;
         if received(&mut world.shop).await == [test_world::REJECTION] {

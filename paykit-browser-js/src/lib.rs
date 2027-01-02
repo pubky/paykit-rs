@@ -6,8 +6,9 @@
 //!
 //! - [`error`]: what a failed call means for the host, by the same cases and codes as the Swift
 //!   and Kotlin bindings (`paykit-ffi`);
-//! - [`input`]: how IDs, amounts and whole numbers are written in JavaScript;
-//! - [`views`]: the shapes of what a page gets, such as an event, a notice or an error;
+//! - [`input`]: how IDs, amounts and whole numbers are written in JavaScript, and the options of a
+//!   payment and of its preview;
+//! - [`views`]: the shapes of what a page gets, such as a request, a payment or an error;
 //! - [`refusals`]: the refusals a page was shown, kept for the user to confirm;
 //! - [`enrollment`]: an app's request, its approval and its join, kept in the host's store;
 //! - [`driver`]: the one owner of a wallet, which runs the page's calls in their order, and its
@@ -24,9 +25,10 @@
 //! events of each read, and acknowledges them when the docs there say: the loop never does.
 //!
 //! Two parts are for `wasm32-unknown-unknown` only. `exports` is what JavaScript calls: enrollment,
-//! and the calls of an open wallet. It can't pay or request yet. `host` joins the rest to what the
-//! host gives in JavaScript: its Homeserver reader, its payment method, its choice of wrapping key and
-//! the callback that takes what the feed loop reads.
+//! and the calls of an open wallet. What it lacks is under "What is missing" in the crate's
+//! README. `host` joins the rest to what the host gives in JavaScript: its Homeserver reader,
+//! its payment method, its choice of wrapping key and the callback that takes what the feed loop
+//! reads.
 //!
 //! The browser host pieces, such as the durable store and the `fetch` transport, are in
 //! `paykit-browser`. The identity's signer stays outside the page: no identity secret enters

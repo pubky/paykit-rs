@@ -1,25 +1,20 @@
 //! The JSON of each shape. `tests/events.rs` has that of the events.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::BTreeSet;
 
 use paykit_lib::bodies::Conversion;
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::records::SettlementMark;
 use paykit_lib::Rate;
-use paykit_sdk::rail::FakeRail;
 use paykit_sdk::{
     Asset, AttemptId, Decimal, HeldMessages, KeptPeer, MessageDelivery, Notice, NoticeKind,
-    PayOptions, Paykit, PaymentDoubt, PaymentEndpointPayload, PaymentReference, RateSource,
-    ReceiveSummary, Refusal, RequestCount, RequestDestination, RequestDraft, SettlementSubject,
-    StopSubject, KEPT_MESSAGE_MS,
+    PayOptions, Paykit, PaymentDoubt, RateSource, ReceiveSummary, Refusal, RequestCount,
+    SettlementSubject, StopSubject, KEPT_MESSAGE_MS,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, Delivery, HeldCursor, RecordTarget};
 use pubky_dispatch_client::client::answers::{AllowList, Flagged, InviteCodeStatus};
-use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::TransportError;
-use pubky_dispatch_client::testing::START_MS;
 use pubky_dispatch_core::admission::{PeerEntry, ReplyGrant, ReplyOrigin};
 use pubky_dispatch_core::ops::Position;
 use pubky_dispatch_core::shared::ApplicationRef;
@@ -39,8 +34,11 @@ use crate::enrollment::{EnrollmentInfo, EnrollmentRequest};
 use crate::error::{PaymentRefusal, SettlementWarningOutcome, StorageError, WalletError};
 use crate::input::{amount, MAX_SAFE_INTEGER};
 use crate::refusals::Refusals;
-use crate::test_world::{send_request, World, BOLT11, PAYLOAD};
-use crate::testing::NoWait;
+use crate::test_world::{
+    may_be_paid, priced_draft, send, send_request, world, World, BOLT11, PAYLOAD,
+};
+
+mod payments;
 
 /// A flag of a `T`, and the member that shows it.
 type Flag<T> = (fn(&mut T) -> &mut bool, &'static str);
@@ -54,12 +52,6 @@ fn text<const N: usize>(byte: u8) -> String {
     bytes_text(&[byte; N])
 }
 
-async fn world() -> (World, Paykit, Arc<FakeRail>) {
-    let rail = Arc::new(FakeRail::new());
-    let (world, wallet) = World::new(Arc::clone(&rail) as Arc<_>, Arc::new(NoWait)).await;
-    (world, wallet, rail)
-}
-
 /// The refusal of a payment of `request`.
 async fn pay_refused(wallet: &mut Paykit, request: RequestRef) -> Refusal {
     let paid = Box::pin(wallet.pay_request(&request, PayOptions::default())).await;
@@ -68,6 +60,7 @@ async fn pay_refused(wallet: &mut Paykit, request: RequestRef) -> Refusal {
 
 /// The view of `refusal`, which must be one a user may confirm, without its reference.
 fn confirmable(refusal: &Refusal) -> Value {
+    assert!(PayOptions::default().confirm_refusal(refusal));
     let mut refusals = Refusals::default();
     let view = RefusalView::new(&refusal.clone().into(), &mut refusals);
     let reference = view.reference.clone().unwrap();
@@ -91,8 +84,7 @@ const NEEDS_USER: &str = "the user must see this and decide";
 #[tokio::test]
 async fn test_views_refusal_of_a_held_request_names_its_record() {
     let (world, mut wallet, _) = world().await;
-    let now = world.clock().now_ms();
-    world.own_dispatch().push_missed(1, now - 1_000, now);
+    world.miss_a_message();
     Box::pin(wallet.receive(None)).await.unwrap();
     let refusal = pay_refused(&mut wallet, world.request).await;
     let Refusal::HeldAfterRestore { held } = &refusal else {
@@ -168,23 +160,7 @@ fn payload_hash(refusal: &Refusal) -> String {
 #[tokio::test]
 async fn test_views_refusal_of_a_priced_payment_shows_the_rate_and_its_source() {
     let (mut world, mut wallet, _) = world().await;
-    let endpoint = (
-        PaymentEndpointIdentifier::new(BOLT11).unwrap(),
-        PaymentEndpointPayload::new(PAYLOAD).unwrap(),
-    );
-    let rate = Rate::new(
-        Asset::new("btc").unwrap(),
-        Decimal::new("0.0000123456").unwrap(),
-    );
-    let draft = RequestDraft::new(
-        amount("usd", "10", "amount").unwrap(),
-        PaymentReference::new("order-usd").unwrap(),
-        RequestDestination::Endpoints(BTreeMap::from([endpoint])),
-    )
-    .with_proposal_expires_at_ms(START_MS + 86_400_000)
-    .with_conversion(Conversion::Fixed(vec![rate.unwrap()]));
-    let sent = Box::pin(world.shop.send_request(wallet.identity(), draft)).await;
-    let request = sent.unwrap().request.unwrap();
+    let request = send(&mut world.shop, wallet.identity(), priced_draft()).await;
     Box::pin(wallet.receive(None)).await.unwrap();
 
     let mut refusal = pay_refused(&mut wallet, request).await;
@@ -221,13 +197,6 @@ async fn test_views_refusal_of_a_priced_payment_shows_the_rate_and_its_source() 
     evidence["period"] = json!({"startsAt": 1, "endsAt": 2});
     evidence["detailMessageId"] = json!("details-1");
     assert_eq!(confirmable(&refusal), expected(&evidence));
-}
-
-fn may_be_paid(doubt: PaymentDoubt) -> Refusal {
-    Refusal::MayBePaid {
-        reason: "outside text".into(),
-        doubt: Some(Box::new(doubt)),
-    }
 }
 
 #[test]
@@ -324,7 +293,7 @@ fn test_views_refusal_that_cannot_be_confirmed_has_no_reference() {
         in_doubt,
         Refusal::AlreadyPaid,
         Refusal::PeriodNotStarted,
-        Refusal::Divergent { records: vec![] },
+        Refusal::IdentityUnconfirmed,
         Refusal::Usage("outside text".into()),
         Refusal::DispatchUnavailable("outside text".into()),
     ] {
@@ -336,6 +305,23 @@ fn test_views_refusal_that_cannot_be_confirmed_has_no_reference() {
         });
         assert_eq!(view, expected);
         assert!(!view.to_string().contains("outside text"), "{view}");
+    }
+    for (refusal, code, evidence) in [
+        (
+            Refusal::Divergent { records: vec![] },
+            "divergent",
+            json!({"kind": "Divergent", "records": []}),
+        ),
+        (
+            Refusal::ScopeMissing("paykit_pay".into()),
+            "scope_missing",
+            json!({"kind": "ScopeMissing", "scope": "paykit_pay"}),
+        ),
+    ] {
+        let view = json_of(RefusalView::new(&refusal.into(), &mut Refusals::default()));
+        assert_eq!(view["ref"], Value::Null);
+        assert_eq!(view["code"], code);
+        assert_eq!(view["evidence"], evidence);
     }
 }
 
@@ -730,6 +716,11 @@ async fn test_views_receive_report_shows_a_divergent_record() {
         "mayHoldCredit": false, "writesWaiting": false,
     });
     assert_eq!(report(summary.clone())["divergent"], json!([shown]));
+    let records = summary.divergent.clone();
+    let refusal = Refusal::Divergent { records }.into();
+    let refusal = json_of(RefusalView::new(&refusal, &mut Refusals::default()));
+    let evidence = json!({"kind": "Divergent", "records": [shown]});
+    assert_eq!(refusal["evidence"], evidence);
 
     let record = &mut summary.divergent[0];
     (record.paused, record.divergent) = (false, false);

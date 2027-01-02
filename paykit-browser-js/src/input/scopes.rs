@@ -3,24 +3,24 @@
 use paykit_lib::{scopes::ExtensionPrefix, Label};
 use paykit_sdk::AppScopes;
 use serde::Deserialize;
-use serde_json::{Map, Value};
 
+use super::object::object;
 use crate::error::WalletError;
 
 /// The scopes by the names of the Swift and Kotlin bindings (`paykit-ffi`), in lowerCamelCase. One
-/// left out isn't asked for.
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+/// left out, or `null`, isn't asked for.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WalletScopes {
-    pay: bool,
-    request: bool,
-    request_labels: Vec<String>,
-    allowance: bool,
-    allowance_execute: bool,
-    contacts: bool,
-    manage_contacts: bool,
-    recovery: bool,
-    extensions: Vec<String>,
+    pay: Option<bool>,
+    request: Option<bool>,
+    request_labels: Option<Vec<String>>,
+    allowance: Option<bool>,
+    allowance_execute: Option<bool>,
+    contacts: Option<bool>,
+    manage_contacts: Option<bool>,
+    recovery: Option<bool>,
+    extensions: Option<Vec<String>>,
 }
 
 /// The scopes an object names, given as its JSON text, each with the scopes it requires:
@@ -29,7 +29,8 @@ struct WalletScopes {
 ///   `recovery`, true or false;
 /// - `requestLabels` and `extensions`, lists of labels and of extension prefixes.
 ///
-/// A name it doesn't know is refused, so that no misspelled scope is left out of a request.
+/// `null` is as good as left out. A name it doesn't know is refused, so that no misspelled scope is
+/// left out of a request.
 ///
 /// # Errors
 ///
@@ -37,10 +38,7 @@ struct WalletScopes {
 /// refuses, and `scopes` for anything else of another form.
 pub fn scopes(json: &str) -> Result<AppScopes, WalletError> {
     let invalid = |field| WalletError::InvalidInput { field };
-    // As a map first: the struct alone would take a list of its values too.
-    let given: WalletScopes = serde_json::from_str::<Map<String, Value>>(json)
-        .and_then(|given| serde_json::from_value(given.into()))
-        .map_err(|_| invalid("scopes"))?;
+    let given: WalletScopes = object(json).ok_or(invalid("scopes"))?;
     let mut scopes = AppScopes::new();
     for (asked, with) in [
         (given.pay, AppScopes::pay as fn(AppScopes) -> AppScopes),
@@ -51,15 +49,15 @@ pub fn scopes(json: &str) -> Result<AppScopes, WalletError> {
         (given.manage_contacts, AppScopes::manage_contacts),
         (given.recovery, AppScopes::recovery),
     ] {
-        if asked {
+        if asked == Some(true) {
             scopes = with(scopes);
         }
     }
-    for label in &given.request_labels {
+    for label in given.request_labels.iter().flatten() {
         let label = Label::new(label).map_err(|_| invalid("requestLabels"))?;
         scopes = scopes.request_label(&label);
     }
-    for prefix in &given.extensions {
+    for prefix in given.extensions.iter().flatten() {
         let prefix = ExtensionPrefix::new(prefix).map_err(|_| invalid("extensions"))?;
         scopes = scopes.extension(&prefix);
     }
@@ -100,6 +98,24 @@ mod tests {
             assert_eq!(asked(json), expected.build().unwrap().scopes, "{json}");
         }
         assert_eq!(scopes("{}").unwrap(), sdk());
+        for name in [
+            "pay",
+            "request",
+            "requestLabels",
+            "allowance",
+            "allowanceExecute",
+            "contacts",
+            "manageContacts",
+            "recovery",
+            "extensions",
+        ] {
+            let json = format!(r#"{{"{name}":null}}"#);
+            assert_eq!(scopes(&json).unwrap(), sdk(), "{json}");
+            let json = format!(r#"{{"{name}":false}}"#);
+            if !matches!(name, "requestLabels" | "extensions") {
+                assert_eq!(scopes(&json).unwrap(), sdk(), "{json}");
+            }
+        }
     }
 
     #[test]
@@ -109,7 +125,8 @@ mod tests {
             (r#"{"pay":true,"swap":true}"#, "scopes"),
             (r#"{"manage_contacts":true}"#, "scopes"),
             (r#"{"pay":1}"#, "scopes"),
-            (r#"{"pay":null}"#, "scopes"),
+            (r#"{"pays":null}"#, "scopes"),
+            (r#"{"requestLabels":[null]}"#, "scopes"),
             (r#"{"requestLabels":"shop1"}"#, "scopes"),
             ("[true]", "scopes"),
             (r#""pay""#, "scopes"),

@@ -6,11 +6,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use paykit_browser_js::error::{SettlementWarningOutcome, WalletError};
+use paykit_browser_js::error::{PaymentRefusal, SettlementWarningOutcome, WalletError};
+use paykit_browser_js::refusals::Refusals;
+use paykit_browser_js::views::refusal::RefusalView;
 use paykit_lib::PaymentEndpointIdentifier;
 use paykit_sdk::{
-    HeldForUserReason as Held, ListingRetry, NotNowReason as Wait, PaykitError, RailError,
-    RecoveryReason, Refusal,
+    HeldForUserReason as Held, ListingRetry, NotNowReason as Wait, PayOptions, PaykitError,
+    RailError, RecoveryReason, Refusal,
 };
 use pubky_dispatch_client::app::{
     Alarm, AppError, PushRelayError, Refusal as AppRefusal, StoreFailure, WontDeliver,
@@ -424,6 +426,25 @@ fn ffi_codes_refusing_the_app() -> BTreeSet<&'static str> {
     let (body, _) = method.split_once("\n    }\n").expect("the method ends");
     // What is between two quotes is every second part.
     body.split('"').skip(1).step_by(2).collect()
+}
+
+/// The tests of the views have the other refusals a user may confirm, which only a wallet makes.
+#[test]
+fn test_errors_give_a_reference_to_each_refusal_a_payment_can_confirm() {
+    let mut refusals = Refusals::default();
+    let mut confirmable = 0;
+    for refusal in self::refusals("outside text") {
+        // Of a failed attempt, the user confirms the cause.
+        let mut asked = &refusal;
+        while let Refusal::AttemptFailed(cause) = asked {
+            asked = cause;
+        }
+        let confirmed = PayOptions::default().confirm_refusal(asked);
+        confirmable += usize::from(confirmed);
+        let view = RefusalView::new(&PaymentRefusal::from(refusal.clone()), &mut refusals);
+        assert_eq!(view.reference.is_some(), confirmed, "{refusal:?}");
+    }
+    assert_eq!(confirmable, 1);
 }
 
 #[test]

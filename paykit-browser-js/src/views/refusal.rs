@@ -1,21 +1,24 @@
 //! A payment refusal, with what the user is shown before they confirm it.
 
-use paykit_sdk::{PaymentDoubt, RateSource, Refusal};
+use paykit_sdk::{PayOptions, PaymentDoubt, RateSource, Refusal};
 use serde::Serialize;
 
+use super::receive::DivergenceView;
 use super::{AmountView, BillingPeriodView, RequestIdView};
 use crate::error::PaymentRefusal;
 use crate::input::{bytes_text, pubky_id_text, WholeNumber};
 use crate::refusals::Refusals;
 
 /// What was refused. Only a refusal whose `ref` isn't `null` can be confirmed, whatever its `code`
-/// or `evidence`.
+/// or `evidence`, with one exception: `identity_unconfirmed` always has the `ref` `null`, and the
+/// user confirms it by the option `unconfirmedIdentity` of a preview and of a payment.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefusalView {
     /// What the page passes back once the user confirmed exactly this refusal
-    /// ([`Refusals::get`]). `null` for every refusal that can't be confirmed. It may also be `null`
-    /// for one that usually has it: the user then can't confirm this one.
+    /// ([`Refusals::get`]). `null` for every refusal that can't be confirmed, and for
+    /// `identity_unconfirmed`. It may also be `null` for one that usually has it: the user then
+    /// can't confirm this one.
     #[serde(rename = "ref")]
     pub reference: Option<String>,
     /// What was refused, as a stable name.
@@ -33,34 +36,26 @@ pub struct RefusalView {
 impl RefusalView {
     /// The view of `refusal`, which `refusals` keeps if a user may confirm it.
     pub fn new(refusal: &PaymentRefusal, refusals: &mut Refusals) -> Self {
+        Self::kept_by(refusal, |refusal| refusals.keep(refusal))
+    }
+
+    /// As [`Self::new`], with what keeps the refusal and gives its reference.
+    pub(super) fn kept_by(
+        refusal: &PaymentRefusal,
+        keep: impl FnOnce(&Refusal) -> Option<String>,
+    ) -> Self {
         let cause = refusal.attempted_failure();
         let shown = cause.as_ref().unwrap_or(refusal);
+        let evidence = EvidenceView::of(shown.sdk());
+        // Of one without evidence, the user couldn't be shown what they confirm.
+        let confirmable = evidence.is_some() && PayOptions::default().confirm_refusal(shown.sdk());
         Self {
-            reference: confirmable(shown.sdk())
-                .then(|| refusals.keep(shown.sdk()))
-                .flatten(),
+            reference: confirmable.then(|| keep(shown.sdk())).flatten(),
             code: shown.code(),
             reason: shown.reason(),
             attempt_failed: cause.is_some(),
-            evidence: EvidenceView::of(shown.sdk()),
+            evidence,
         }
-    }
-}
-
-/// Whether a user may confirm `refusal`. Each such refusal has evidence, which the user must see
-/// first.
-fn confirmable(refusal: &Refusal) -> bool {
-    match refusal {
-        Refusal::HeldAfterRestore { .. }
-        | Refusal::Blocked { .. }
-        | Refusal::MayBePaid { doubt: Some(_), .. }
-        | Refusal::Transfer { .. } => true,
-        // Of any other source, the user can't be shown where the rate comes from.
-        Refusal::PricedByRate { payment } => matches!(
-            payment.source,
-            RateSource::Request | RateSource::PeriodDetails { .. }
-        ),
-        _ => false,
     }
 }
 
@@ -127,6 +122,16 @@ pub enum EvidenceView {
         /// The amount to be paid.
         amount: AmountView,
     },
+    /// The wallet has two versions of a record it needs.
+    Divergent {
+        /// The records.
+        records: Vec<DivergenceView>,
+    },
+    /// The signer didn't give the app a scope that the call needs.
+    ScopeMissing {
+        /// The scope.
+        scope: String,
+    },
 }
 
 impl EvidenceView {
@@ -169,11 +174,14 @@ impl EvidenceView {
                     // The user can't be shown where the rate comes from.
                     _ => return None,
                 },
-                rate: AmountView {
-                    asset: payment.rate.asset().as_str().to_owned(),
-                    value: payment.rate.value().as_str().to_owned(),
-                },
+                rate: (&payment.rate).into(),
                 amount: (&payment.amount).into(),
+            },
+            Refusal::Divergent { records } => Self::Divergent {
+                records: records.iter().cloned().map(Into::into).collect(),
+            },
+            Refusal::ScopeMissing(scope) => Self::ScopeMissing {
+                scope: scope.clone(),
             },
             _ => return None,
         })

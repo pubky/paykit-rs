@@ -2,7 +2,7 @@
 
 `paykit-browser-js` is the start of Paykit's browser package: the Rust binding crate between
 [`paykit-sdk`](../paykit-sdk) and JavaScript in a browser. It enrolls an app, opens its wallet,
-and receives with it. It isn't published, and [what is missing](#what-is-missing) is below.
+receives with it, and pays one-time Payment Requests. It isn't published, and [what is missing](#what-is-missing) is below.
 
 The crate docs in [`src/lib.rs`](src/lib.rs) list its modules. Only `exports`, which is what
 JavaScript calls, and `host`, which calls the host's JavaScript, are for `wasm32-unknown-unknown`
@@ -46,6 +46,15 @@ A `Wallet` has these calls:
 | `notices()`, `acknowledgeNotice(id)` | lists what the user should see, and ends one |
 | `flush()` | has every queued message tried once |
 | `messageDelivery(id)`, `messageDeliveryAfterTry(id)` | tells where a message stands, now or after its try |
+| `requests()`, `request(id)` | lists the one-time Payment Requests the user received, and reads one |
+| `requestDestinationPreview(id, options)` | shows where a request can be paid to, for the user to approve |
+| `payRequest(id, options)` | pays what the user approved ([Paying a request](#paying-a-request)) |
+| `confirmPossiblyCancelled(id, ref)` | lets a payment that was started go on, though the payee may have cancelled its request |
+| `rejectRequest(id, reason)`, `cancelRequest(id, reason)` | dismisses a request, or ends one that may be accepted already |
+| `resumePayments()` | brings every open payment up to date with the payment method |
+| `paymentOutcomes()`, `acknowledgePaymentOutcome(outcome)` | lists the outcomes the host still has to acknowledge, and acknowledges one |
+| `payments()`, `payment(attemptId)` | lists the payments in the wallet's journal, and reads one |
+| `receipts()`, `requestReceipts(id)` | lists the receipts of the payees, all or those for one request |
 
 - Each returns a promise. It rejects with an error's plain object ([Errors](#errors)), and none
   throws.
@@ -123,11 +132,42 @@ the senders that received messages wait for.
   before, and waits for that. Call it before the page goes away.
 - `messageDeliveryAfterTry` tells where one message stands after its try.
 
-### Previews and payments
+### Paying a request
 
-`Driver::with_payee` is for a call that may need something of a payee, such as a preview, and
-`Driver::pay` for one that pays. The other calls go on while the payee's servers are asked. The call
-runs anew after that, and only its last run writes.
+1. Show the user a destination of `requestDestinationPreview(id, {})`, with its `amount` and each
+   refusal in its `confirmations`.
+2. Once the user approved it, call `payRequest(id, { destination, confirmed })` with that destination,
+   unchanged, and the `ref` of each refusal the user confirmed. The `confirmations` inside the
+   destination confirm nothing. If what was shown changed since, nothing is paid. The call rejects
+   with `destination_changed`, or with `public_endpoint_changed` if the payee replaced a public
+   endpoint, and the page previews again.
+3. Look at the `outcome` of what it resolves with. **The page offers to pay again only when
+   `outcome.paid` is `"No"`, with a new preview.** With `"Yes"` it is paid, with `"Maybe"` it may be,
+   and `outcome.kind` says what to show.
+4. Store the outcome, then acknowledge it by passing it back exactly as it came.
+
+One refusal has no `ref`: the user confirms `identity_unconfirmed` by the option
+`unconfirmedIdentity: true` of the preview and of the payment.
+
+A promise that rejects says that this call paid nothing. An earlier attempt may still have paid,
+which the error's `code` says. The package never calls `payRequest` by itself, and the page calls it
+only when the user approved a payment.
+
+Call `resumePayments` each time the wallet was opened, once a read of the feed has no `more`. It
+settles the payments that a closed page left open. While the request of one is `held`, it doesn't give
+the method that payment again, because the payee may have cancelled the request unseen. Ask the user,
+and after their yes call `confirmPossiblyCancelled` with the `ref` in `held`, then `resumePayments`
+again. A payment that wasn't started yet takes the same `ref` in `confirmed`.
+
+The docs of `payRequest` in
+[`src/exports/wallet/payments.rs`](src/exports/wallet/payments.rs) list each outcome. What the page
+does when a call rejects is there, and in the docs of `requestDestinationPreview`.
+
+### Previews and payments in the driver
+
+`Driver::preview` is for a call that shows where a payment can be made to, and `Driver::pay` for one
+that pays. Both refuse a payment method that keeps no history. The other calls go on while the
+payee's servers are asked. The call runs anew after that, and only its last run writes.
 
 `Driver::pay` answers a `PaymentResult`. A refusal is in its `outcome`, also that of a removed app.
 When the method answered `Paid` and the wallet couldn't record it yet, the outcome is
@@ -150,9 +190,10 @@ other answer and every error of `onRead` end the loop. A failed read is handed o
 `true` it is tried again once a pause is over.
 
 After each read that succeeded, the host stores what the events say, and only then acknowledges up to
-the last event with an `id` in that read's report. After a read that failed or that it didn't take,
-and each time it opens the wallet, it stores what `unacknowledgedEvents` lists, and acknowledges
-nothing before the next read that succeeds. The docs of `Wallet` in
+the last event with an `id` among those in that read's report and those it had listed before the read.
+After a read that failed or that it didn't take, and each time it opens the wallet, it stores what
+`unacknowledgedEvents` lists, and acknowledges nothing before the next read that succeeds. That read
+covers the listed events, also when it brings none itself. The docs of `Wallet` in
 [`src/exports/wallet.rs`](src/exports/wallet.rs) have the whole rule.
 
 The promise of `followFeed` resolves with `"Stopped"`, `"NotTaken"` or `"AlreadyFollowed"`. It rejects
@@ -160,12 +201,20 @@ with `Closed` once the wallet closes, and with `app_removed` once the app was re
 
 ## What is missing
 
-- Paying, requesting and the lists of payments and requests aren't exported yet.
+- Requesting a payment, recurring requests, Allowances, payments without a request, and the user's
+  decision on a payment that stays uncertain aren't exported yet.
+- A recurring request isn't listed, and can't be previewed or paid. `rejectRequest` and
+  `cancelRequest` answer `not_found` for its ID and send nothing. So the user ends such a request in
+  an app that shows it. `confirmPossiblyCancelled` answers `not_found` too, and the request stays
+  held.
 - There is no npm package, and no test in a real browser. So opening the durable store through these
   functions isn't tested yet: Node has no Origin Private File System.
 - The browser can't read the payment records that moved to the user's Homeserver (Paykit spec 6.1),
   since the Homeserver reader has only `get`. Previews, payments and a payee's confirmation of a
-  payment are judged without them.
+  payment are judged without them. The lists count such payments in `notLoaded`. A request that one
+  of them may have paid is refused as `may_be_paid`, with `mayBeMoved` in the refusal's `doubt`, and
+  is paid only once the user confirms that. Don't confirm it in the user's place: it is what keeps a
+  request from being paid twice.
 - While the Dispatch doesn't answer, each read that `followFeed` tries again holds the
   wallet until that read's own time limit, and the other calls wait. After a request without an
   answer, `paykit-ffi` asks the Dispatch outside the wallet before it reads.

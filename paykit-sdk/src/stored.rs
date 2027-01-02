@@ -65,10 +65,11 @@
 //! wait for the host to acknowledge them, unless its sender has a mark or a mark already
 //! asked for can go: its event stays for a later receive, unless the host's own
 //! acknowledgement takes it first. So once [`Paykit::receive`] has returned,
-//! the host may acknowledge for Paykit up to the last event its report showed
-//! (`App::ack_events_for`), and app-wide (`App::ack_events`) only once every other protocol
-//! each event is for has handled it. The SDK also acknowledges for Paykit each event it has
-//! taken, one by one (`App::ack_event_with`), so they don't pile up for a host that
+//! the host may acknowledge for Paykit up to the last event its report showed or the host
+//! had listed before (`App::ack_events_for`), and app-wide (`App::ack_events`) only once
+//! every other protocol each event is for has handled it. The SDK also acknowledges for
+//! Paykit each event it has taken, one by one (`App::ack_event_with`), so they don't pile
+//! up for a host that
 //! acknowledges only its own: housekeeping, which decides nothing. An event it doesn't take,
 //! such as `AppEvent::ListsUnverified`, which the host shows the user, stays for the host,
 //! and never holds back the acknowledgement of a later one Paykit took. The mark

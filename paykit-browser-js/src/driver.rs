@@ -10,7 +10,7 @@
 //! before a read of the feed.
 //!
 //! A preview or a payment gives the wallet back while it asks its payee's servers
-//! ([`Driver::with_payee`], [`Driver::pay`]).
+//! ([`Driver::preview`], [`Driver::pay`]).
 //!
 //! [`Driver::follow_feed`] waits on the feed without the wallet, and reads it as it shows something
 //! ([`feed`](crate::feed)).
@@ -27,18 +27,20 @@ use std::task::{Poll, Waker};
 use futures_channel::oneshot;
 use paykit_sdk::{
     AttemptId, MessageDelivery, PayOutcome, PayeeLookUp, PayeeTurn, Paykit, Rail, RailOutcome,
-    ReceiveSummary, Stage, WaitingCall, WaitingCalls,
+    ReceiveSummary, Stage, WaitingCall, WaitingCalls, WasPaid,
 };
 use pubky_dispatch_client::transport::BoxFuture;
 
 use crate::error::WalletError;
 use crate::flights::{Answer, AppId, Flights, StillPaying, Wake};
 use crate::method::HostRail;
-use crate::payment::{is_paid, PaymentResult};
+use crate::payment::PaymentResult;
 use crate::peer_work::{Peers, Tasks};
 use crate::runtime::{before, refuse_reentry};
 
+mod payments;
 mod peers;
+mod requests;
 
 pub use peers::PeerOutcome;
 
@@ -463,7 +465,8 @@ impl<W: Wallet> Shared<W> {
         let recorded = read.await.ok().flatten();
         // The wallet may have closed, or not have recorded the answer yet. Neither takes back that
         // the method paid.
-        if paid && !recorded.as_ref().is_some_and(is_paid) {
+        let told_paid = |told: &PayOutcome| told.was_paid() == WasPaid::Yes;
+        if paid && !recorded.as_ref().is_some_and(told_paid) {
             return Some(PayOutcome::paid_unreported(attempt));
         }
         recorded
@@ -638,10 +641,11 @@ impl<W: Wallet> Driver<W> {
         )
     }
 
-    /// As [`Self::call`], for a call that may need something of a payee, such as a preview: the other
-    /// calls go on while the payee's servers are asked. `call` runs anew after each time they were,
-    /// in a turn of its own, and only its last turn writes ([`Paykit::payee_turn`]). So it must do
-    /// the same each time, and call the wallet once.
+    /// As [`Self::call`], for a call that may need something of a payee: the other calls go on while
+    /// the payee's servers are asked. `call` runs anew after each time they were, in a turn of its
+    /// own, and only its last turn writes ([`Paykit::payee_turn`]). So it must do the same each time,
+    /// and call the wallet once. A preview goes through [`Self::preview`], and a payment through
+    /// [`Self::pay`].
     ///
     /// A caller that drops the future while the payee is asked ends the call, with nothing written.
     ///
@@ -658,6 +662,26 @@ impl<W: Wallet> Driver<W> {
             + 'static,
     {
         self.shared.payee_turns(call)
+    }
+
+    /// As [`Self::with_payee`], for a call that shows the user where a payment can be made to.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::with_payee`], and [`WalletError::PaymentMethodWithoutLookup`] as [`Self::pay`],
+    /// so that the user approves no payment that is refused then.
+    pub fn preview<T, F>(&self, call: F) -> impl Future<Output = Result<T, WalletError>> + Send
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut W) -> BoxFuture<'a, Result<T, WalletError>>
+            + Clone
+            + Send
+            + 'static,
+    {
+        let shown = self
+            .refuse_without_history()
+            .map(|()| self.with_payee(call));
+        async move { shown?.await }
     }
 
     /// As [`Self::with_payee`], for a call that makes a payment: it is refused for a method with no
@@ -690,16 +714,14 @@ impl<W: Wallet> Driver<W> {
     {
         let shared = Arc::clone(&self.shared);
         let rail = Arc::clone(&shared.rail);
-        let told = if rail.declaration().history {
-            Ok(shared.payee_turns(|wallet| {
+        let told = self.refuse_without_history().map(|()| {
+            shared.payee_turns(|wallet| {
                 Box::pin(async move {
                     let told = call(wallet).await?;
                     Ok((told, rail.left_paying()))
                 })
-            }))
-        } else {
-            Err(WalletError::PaymentMethodWithoutLookup)
-        };
+            })
+        });
         async move {
             let (mut told, left) = match told?.await {
                 Err(error) if error.is_app_removed() => return Ok(PaymentResult::refused(error)),
@@ -711,6 +733,16 @@ impl<W: Wallet> Driver<W> {
                 }
             }
             Ok(told)
+        }
+    }
+
+    /// Refuse a payment method that has no history: whether it made a payment couldn't be found out
+    /// after a `pay` without an answer.
+    fn refuse_without_history(&self) -> Result<(), WalletError> {
+        if self.shared.rail.declaration().history {
+            Ok(())
+        } else {
+            Err(WalletError::PaymentMethodWithoutLookup)
         }
     }
 
