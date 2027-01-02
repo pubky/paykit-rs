@@ -26,7 +26,7 @@ async fn listed(wallet: &Paykit) -> RequestView {
 }
 
 fn request_json(request: RequestView) -> Value {
-    json_of(OneTimeRequestView::new(request, |_| None).unwrap())
+    json_of(OneTimeRequestView::new(request, |_| None))
 }
 
 fn object(value: Value) -> serde_json::Map<String, Value> {
@@ -179,7 +179,7 @@ async fn test_views_request_held_gives_the_refusal_to_confirm() {
     let held = Box::new(request.held.clone().unwrap());
     let mut refusals = Refusals::default();
     let keep = |refusal: &Refusal| refusals.keep(refusal);
-    let view = json_of(OneTimeRequestView::new(request, keep).unwrap());
+    let view = json_of(OneTimeRequestView::new(request, keep));
     assert_eq!(view["status"], "Held");
     assert_eq!(view["held"]["code"], "held_after_restore");
     let evidence = json!({"kind": "HeldAfterRestore", "record": view["record"]});
@@ -205,20 +205,16 @@ async fn test_views_request_list_keeps_its_holds_until_the_next_list() {
 }
 
 #[tokio::test]
-async fn test_views_request_list_leaves_recurring_requests_out() {
+async fn test_views_request_list_shows_its_counts() {
     let (_world, wallet, _) = world().await;
     let mut requests = wallet.requests().await.unwrap();
-    let mut recurring = requests.entries[0].clone();
-    recurring.recurring = true;
-    assert!(OneTimeRequestView::new(recurring.clone(), |_| None).is_none());
-    let one_time = request_json(requests.entries[0].clone());
-    requests.entries.insert(0, recurring);
+    let request = request_json(requests.entries[0].clone());
     (requests.left_out, requests.not_loaded) = (2, 3);
     for complete in [true, false] {
         requests.complete = complete;
         let view = ActivityListView::one_time(requests.clone(), &mut Refusals::default());
         let expected = json!({
-            "entries": [one_time], "leftOut": 2, "notLoaded": 3, "complete": complete,
+            "entries": [request], "leftOut": 2, "notLoaded": 3, "complete": complete,
         });
         assert_eq!(json_of(view), expected);
     }

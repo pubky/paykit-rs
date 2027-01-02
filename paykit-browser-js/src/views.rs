@@ -89,13 +89,13 @@ pub struct ActivityListView<T> {
 }
 
 impl<T> ActivityListView<T> {
-    /// The view of `list`, with the entries that `view` shows.
-    fn new<E>(list: ActivityList<E>, view: impl FnMut(E) -> Option<T>) -> Self {
+    /// The view of `list`, each entry as `view` shows it.
+    fn new<E>(list: ActivityList<E>, view: impl FnMut(E) -> T) -> Self {
         Self {
             left_out: list.left_out.into(),
             not_loaded: list.not_loaded.into(),
             complete: list.complete,
-            entries: list.entries.into_iter().filter_map(view).collect(),
+            entries: list.entries.into_iter().map(view).collect(),
         }
     }
 }
@@ -144,8 +144,9 @@ fn identifiers(endpoints: &[PaymentEndpointIdentifier]) -> Vec<String> {
     endpoints.iter().map(|id| id.as_str().to_owned()).collect()
 }
 
-/// The JSON text of an object that others wrote. Parsed for the page, its numbers could be rounded.
-fn json_text(object: Map<String, Value>) -> String {
+/// An object that others wrote, or a payment method's proof, as JSON text. Given as an object, its
+/// integers above 2^53 would be rounded in JavaScript.
+pub(crate) fn json_text(object: Map<String, Value>) -> String {
     Value::Object(object).to_string()
 }
 

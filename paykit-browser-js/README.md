@@ -164,9 +164,9 @@ page does for each rejection.
 
 ### Previews and payments in the driver
 
-`Driver::with_payee` is for a call that may need something of a payee, such as a preview, and
-`Driver::pay` for one that pays. The other calls go on while the payee's servers are asked. The call
-runs anew after that, and only its last run writes.
+`Driver::preview` is for a call that shows where a payment can be made to, and `Driver::pay` for one
+that pays. Both refuse a payment method that keeps no history. The other calls go on while the
+payee's servers are asked. The call runs anew after that, and only its last run writes.
 
 `Driver::pay` answers a `PaymentResult`. A refusal is in its `outcome`, also that of a removed app.
 When the method answered `Paid` and the wallet couldn't record it yet, the outcome is

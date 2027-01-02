@@ -494,18 +494,16 @@ async fn test_host_method_pays_a_request_of_the_sdk() {
         panic!("{outcome:?}");
     };
     let request = world.request;
-    let status = driver.read(move |wallet| {
-        Box::pin(async move { Ok((wallet.identity(), wallet.request(&request).await?.status)) })
-    });
-    let (payer, status) = status.await.unwrap();
-    assert_eq!(status, RequestStatus::Paid);
+    let status = driver
+        .read(move |wallet| Box::pin(async move { Ok(wallet.request(&request).await?.status) }));
+    assert_eq!(status.await.unwrap(), RequestStatus::Paid);
 
     let given = js("JSON.stringify(globalThis.givenPayment)");
     let given: Value = serde_json::from_str(&given.as_string().unwrap()).unwrap();
     assert_eq!(
         given,
         json!({
-            "payer": pubky_id_text(&payer),
+            "payer": pubky_id_text(&world.payer.identity().public()),
             "payee": pubky_id_text(&request.payee),
             "identifier": BOLT11,
             "payload": PAYLOAD,

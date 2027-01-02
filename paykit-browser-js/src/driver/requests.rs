@@ -12,7 +12,8 @@ use crate::error::WalletError;
 use crate::payment::PaymentResult;
 
 impl Driver<Paykit> {
-    /// The requests the user received, recurring ones included ([`Paykit::requests`]).
+    /// The one-time requests the user received, with the counts of the whole read
+    /// ([`Paykit::requests`]).
     ///
     /// # Errors
     ///
@@ -20,7 +21,13 @@ impl Driver<Paykit> {
     pub fn requests(
         &self,
     ) -> impl Future<Output = Result<ActivityList<RequestView>, WalletError>> + Send {
-        self.read(|wallet| Box::pin(async move { Ok(wallet.requests().await?) }))
+        self.read(|wallet| {
+            Box::pin(async move {
+                let mut requests = wallet.requests().await?;
+                requests.entries.retain(|request| !request.recurring);
+                Ok(requests)
+            })
+        })
     }
 
     /// One one-time request ([`Paykit::request`]).
@@ -102,22 +109,18 @@ impl Driver<Paykit> {
     ///
     /// # Errors
     ///
-    /// As [`Self::with_payee`], and [`WalletError::PaymentMethodWithoutLookup`] as [`Self::pay`],
-    /// so that the user approves no payment that is refused then.
+    /// As [`Self::preview`].
     pub fn request_destination_preview(
         &self,
         request: RequestRef,
         options: PayOptions,
     ) -> impl Future<Output = Result<Vec<ShownDestination>, WalletError>> + Send {
-        let shown = self.refuse_without_history().map(|()| {
-            self.with_payee(move |wallet| {
-                Box::pin(async move {
-                    let shown = wallet.request_destination_preview(&request, options);
-                    Ok(shown.await?)
-                })
+        self.preview(move |wallet| {
+            Box::pin(async move {
+                let shown = wallet.request_destination_preview(&request, options);
+                Ok(shown.await?)
             })
-        });
-        async move { shown?.await }
+        })
     }
 
     /// Pay `request` by hand ([`Paykit::pay_request`]).

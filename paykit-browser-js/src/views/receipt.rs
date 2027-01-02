@@ -49,6 +49,6 @@ impl From<ReceivedReceipt> for ReceiptView {
 
 impl From<ActivityList<ReceivedReceipt>> for ActivityListView<ReceiptView> {
     fn from(receipts: ActivityList<ReceivedReceipt>) -> Self {
-        Self::new(receipts, |receipt| Some(receipt.into()))
+        Self::new(receipts, Into::into)
     }
 }

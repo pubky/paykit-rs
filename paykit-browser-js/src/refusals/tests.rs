@@ -3,6 +3,7 @@ use std::ops::Range;
 
 use super::*;
 use crate::error::PaymentRefusal;
+use crate::test_world::may_be_paid;
 use crate::views::refusal::RefusalView;
 use paykit_sdk::PaymentDoubt;
 
@@ -10,10 +11,7 @@ use paykit_sdk::PaymentDoubt;
 fn refusal(obligation: usize) -> Refusal {
     let mut doubt = PaymentDoubt::default();
     doubt.obligation[..8].copy_from_slice(&obligation.to_be_bytes());
-    Refusal::MayBePaid {
-        reason: "outside text".into(),
-        doubt: Some(Box::new(doubt)),
-    }
+    may_be_paid(doubt)
 }
 
 fn refused(refusals: &Refusals, reference: &str) -> String {

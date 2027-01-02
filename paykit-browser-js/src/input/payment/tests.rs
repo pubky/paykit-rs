@@ -1,13 +1,9 @@
-use std::sync::Arc;
-
-use paykit_sdk::rail::FakeRail;
-use paykit_sdk::{BlockedPayment, Paykit, PaymentDoubt, Refusal};
+use paykit_sdk::{BlockedPayment, PaymentDoubt, Refusal};
 use serde_json::json;
 
 use super::*;
 use crate::input::{amount, bytes_text, pubky_id_text};
-use crate::test_world::{World, PAYLOAD};
-use crate::testing::NoWait;
+use crate::test_world::{may_be_paid, world, PAYLOAD};
 use crate::views::refusal::RefusalView;
 
 const ATTEMPT: [u8; 16] = [7; 16];
@@ -65,20 +61,9 @@ fn doubt(n: u8) -> PaymentDoubt {
     doubt
 }
 
-fn may_be_paid(doubt: PaymentDoubt) -> Refusal {
-    Refusal::MayBePaid {
-        reason: "outside text".into(),
-        doubt: Some(Box::new(doubt)),
-    }
-}
-
-async fn world() -> (World, Paykit) {
-    World::new(Arc::new(FakeRail::new()), Arc::new(NoWait)).await
-}
-
 /// A refusal to pay a blocked payee, and the payment that its confirmation names.
 async fn blocked() -> (Refusal, BlockedPayment) {
-    let (world, mut wallet) = world().await;
+    let (world, mut wallet, _) = world().await;
     wallet.block(&world.request.payee).await.unwrap();
     let paid = Box::pin(wallet.pay_request(&world.request, PayOptions::default())).await;
     let refusal = paid.outcome.unwrap_err().refusal().unwrap().clone();
@@ -361,7 +346,7 @@ async fn test_preview_options_confirm_only_what_holds_every_destination() {
 
 #[tokio::test]
 async fn test_hold_is_taken_by_the_reference_of_its_refusal_alone() {
-    let (world, mut wallet) = world().await;
+    let (world, mut wallet, _) = world().await;
     world.miss_a_message();
     Box::pin(wallet.receive(None)).await.unwrap();
     let held = wallet.request(&world.request).await.unwrap().held.unwrap();

@@ -120,7 +120,7 @@ async fn test_driver_pays_only_the_destination_that_was_shown() {
 }
 
 #[tokio::test]
-async fn test_driver_recurring_request_is_listed_but_is_no_one_time_request() {
+async fn test_driver_recurring_request_is_left_out_and_is_no_one_time_request() {
     let mut p = Payer::new().await;
     let rule = AnchoredRule::new(START_MS, 1, Unit::Month).unwrap();
     let schedule = Recurrence::new(rule, START_MS, None).unwrap();
@@ -130,10 +130,8 @@ async fn test_driver_recurring_request_is_listed_but_is_no_one_time_request() {
     p.driver.receive().await.unwrap();
 
     let listed = p.driver.requests().await.unwrap().entries;
-    let listed = listed.iter().map(|view| (view.request, view.recurring));
-    let listed: HashMap<RequestRef, bool> = listed.collect();
-    let both = HashMap::from([(p.world.request, false), (recurring, true)]);
-    assert_eq!(listed, both);
+    let listed: Vec<RequestRef> = listed.iter().map(|view| view.request).collect();
+    assert_eq!(listed, [p.world.request]);
     assert_eq!(code(p.driver.request(recurring).await), "not_found");
     let unknown = RequestRef {
         request_hash: [0; 32],

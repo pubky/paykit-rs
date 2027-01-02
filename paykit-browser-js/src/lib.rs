@@ -25,8 +25,8 @@
 //! events of each read, and acknowledges them when the docs there say: the loop never does.
 //!
 //! Two parts are for `wasm32-unknown-unknown` only. `exports` is what JavaScript calls: enrollment,
-//! and the calls of an open wallet. It pays and answers one-time Payment Requests, and can't request
-//! a payment yet. `host` joins the rest to what the host gives in JavaScript: its Homeserver reader,
+//! and the calls of an open wallet. What it lacks is under "What is missing" in the crate's
+//! README. `host` joins the rest to what the host gives in JavaScript: its Homeserver reader,
 //! its payment method, its choice of wrapping key and the callback that takes what the feed loop
 //! reads.
 //!

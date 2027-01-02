@@ -1,14 +1,12 @@
 //! The JSON of each shape. `tests/events.rs` has that of the events.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use paykit_lib::bodies::Conversion;
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::records::SettlementMark;
 use paykit_lib::Rate;
-use paykit_sdk::rail::FakeRail;
 use paykit_sdk::{
     Asset, AttemptId, Decimal, HeldMessages, KeptPeer, MessageDelivery, Notice, NoticeKind,
     PayOptions, Paykit, PaymentDoubt, RateSource, ReceiveSummary, Refusal, RequestCount,
@@ -36,8 +34,9 @@ use crate::enrollment::{EnrollmentInfo, EnrollmentRequest};
 use crate::error::{PaymentRefusal, SettlementWarningOutcome, StorageError, WalletError};
 use crate::input::{amount, MAX_SAFE_INTEGER};
 use crate::refusals::Refusals;
-use crate::test_world::{priced_draft, send, send_request, World, BOLT11, PAYLOAD};
-use crate::testing::NoWait;
+use crate::test_world::{
+    may_be_paid, priced_draft, send, send_request, world, World, BOLT11, PAYLOAD,
+};
 
 mod payments;
 
@@ -51,12 +50,6 @@ fn json_of(view: impl Serialize) -> Value {
 /// The base64url of `N` times `byte`.
 fn text<const N: usize>(byte: u8) -> String {
     bytes_text(&[byte; N])
-}
-
-async fn world() -> (World, Paykit, Arc<FakeRail>) {
-    let rail = Arc::new(FakeRail::new());
-    let (world, wallet) = World::new(Arc::clone(&rail) as Arc<_>, Arc::new(NoWait)).await;
-    (world, wallet, rail)
 }
 
 /// The refusal of a payment of `request`.
@@ -204,13 +197,6 @@ async fn test_views_refusal_of_a_priced_payment_shows_the_rate_and_its_source() 
     evidence["period"] = json!({"startsAt": 1, "endsAt": 2});
     evidence["detailMessageId"] = json!("details-1");
     assert_eq!(confirmable(&refusal), expected(&evidence));
-}
-
-fn may_be_paid(doubt: PaymentDoubt) -> Refusal {
-    Refusal::MayBePaid {
-        reason: "outside text".into(),
-        doubt: Some(Box::new(doubt)),
-    }
 }
 
 #[test]

@@ -65,16 +65,10 @@ pub struct OneTimeRequestView {
 }
 
 impl OneTimeRequestView {
-    /// The view of `request`, whose hold `keep` keeps for the user to confirm, and gives its
-    /// reference. `None` for a recurring request, which is paid by its Billing Periods.
-    pub fn new(
-        request: RequestView,
-        keep: impl FnOnce(&Refusal) -> Option<String>,
-    ) -> Option<Self> {
-        if request.recurring {
-            return None;
-        }
-        Some(Self {
+    /// The view of `request`, a one-time one, whose hold `keep` keeps for the user to confirm, and
+    /// gives its reference.
+    pub fn new(request: RequestView, keep: impl FnOnce(&Refusal) -> Option<String>) -> Self {
+        Self {
             id: request.request.into(),
             record: bytes_text(&request.record),
             amount: (&request.amount).into(),
@@ -124,13 +118,13 @@ impl OneTimeRequestView {
             receipt: request.receipt.map(Into::into),
             allowance: request.allowance.map(|record| bytes_text(&record)),
             proof_json: request.proof.map(|proof| json_text(proof.into_members())),
-        })
+        }
     }
 }
 
 impl ActivityListView<OneTimeRequestView> {
-    /// The one-time requests among `requests`, with the counts of the whole read. `refusals` keeps
-    /// the holds for the user to confirm, in place of those of the list before.
+    /// The view of `requests`, all one-time ones. `refusals` keeps the holds for the user to confirm,
+    /// in place of those of the list before.
     pub fn one_time(requests: ActivityList<RequestView>, refusals: &mut Refusals) -> Self {
         refusals.list(|keep| {
             Self::new(requests, |request| {

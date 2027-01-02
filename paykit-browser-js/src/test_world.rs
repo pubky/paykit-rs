@@ -14,9 +14,9 @@ use paykit_sdk::rail::FakeRail;
 #[cfg(target_arch = "wasm32")]
 use paykit_sdk::Resolution;
 use paykit_sdk::{
-    AppEnv, AppScopes, AttemptId, Paykit, PaykitConfig, PaymentAmount, PaymentEndpointIdentifier,
-    PaymentEndpointPayload, PaymentReference, Rail, ReceiptDetails, RequestDestination,
-    RequestDraft, RequestRef, RequestedScopes, Timer,
+    AppEnv, AppScopes, AttemptId, Paykit, PaykitConfig, PaymentAmount, PaymentDoubt,
+    PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Rail, ReceiptDetails,
+    Refusal, RequestDestination, RequestDraft, RequestRef, RequestedScopes, Timer,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use paykit_sdk::{PayOptions, PayResult, PaymentMode, RequestStatus, UnrequestedPayment};
@@ -41,7 +41,7 @@ use crate::driver::Driver;
 use crate::error::WalletError;
 use crate::input;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::testing::TestRuntime;
+use crate::testing::{NoWait, TestRuntime};
 
 const DAY_MS: u64 = 86_400_000;
 
@@ -193,6 +193,14 @@ impl World {
     }
 }
 
+/// A [`World`], the payer's wallet, and its payment method.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn world() -> (World, Paykit, Arc<FakeRail>) {
+    let rail = Arc::new(FakeRail::new());
+    let (world, wallet) = World::new(Arc::clone(&rail) as Arc<_>, Arc::new(NoWait)).await;
+    (world, wallet, rail)
+}
+
 /// The signer of `name`, whose account has a Dispatch of its own.
 fn signer(
     name: &str,
@@ -311,6 +319,14 @@ pub(crate) fn priced_draft() -> RequestDraft {
 
 pub(crate) fn amount(asset: &str, value: &str) -> PaymentAmount {
     input::amount(asset, value, "amount").unwrap()
+}
+
+/// The refusal of a payment in `doubt`, which a user may confirm.
+pub(crate) fn may_be_paid(doubt: PaymentDoubt) -> Refusal {
+    Refusal::MayBePaid {
+        reason: "outside text".into(),
+        doubt: Some(Box::new(doubt)),
+    }
 }
 
 /// The kinds of the messages `app` receives now, in their order.

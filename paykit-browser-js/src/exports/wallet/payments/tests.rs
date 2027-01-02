@@ -2,7 +2,6 @@
 
 use paykit_sdk::{
     payload_hash, AttemptId, PaykitError, PaymentDoubt, PaymentEndpointPayload, ReceiptDetails,
-    Refusal,
 };
 use pubky_dispatch_client::testing::START_MS;
 use serde_json::{json, Value};
@@ -15,7 +14,9 @@ use crate::driver::Driver;
 use crate::exports::tests::{in_time, run};
 use crate::host::tests::js;
 use crate::input::{bytes_text, pubky_id_text};
-use crate::test_world::{priced_draft, received, say_it_failed, send, World, BOLT11, PAYLOAD};
+use crate::test_world::{
+    may_be_paid, priced_draft, received, say_it_failed, send, World, BOLT11, PAYLOAD,
+};
 
 /// What the payment method answers once it paid.
 const PAID: &str =
@@ -431,10 +432,7 @@ async fn test_exports_reference_the_wallet_did_not_give_confirms_nothing() {
 async fn test_exports_feed_read_keeps_a_refusal_for_its_own_wallet() {
     let (world, driver) = paying(&format!("() => ({PAID})"), "{}").await;
     let wallet = JsWallet::new(driver);
-    let refusal = Refusal::MayBePaid {
-        reason: String::new(),
-        doubt: Some(Box::<PaymentDoubt>::default()),
-    };
+    let refusal = may_be_paid(PaymentDoubt::default());
     js("globalThis.reads = []");
     let on_read = js("(read) => { reads.push(read); return true; }").unchecked_into();
     let mut hand = wallet.hand_reads(on_read);

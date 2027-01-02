@@ -2,7 +2,7 @@
 
 use js_sys::Reflect;
 use paykit_sdk::{
-    payload_hash, AppScopes, PaykitError, PaymentEndpointPayload, Refusal, Timer,
+    payload_hash, AppScopes, PaykitError, PaymentDoubt, PaymentEndpointPayload, Timer,
     MAX_OPEN_REQUESTS_PER_SENDER,
 };
 use pubky_dispatch_client::store::MemoryStore;
@@ -19,7 +19,8 @@ use crate::host::WorkerRuntime;
 use crate::input::{bytes_text, pubky_id_text};
 use crate::runtime::in_callback;
 use crate::test_world::{
-    give_up_a_message, join, newcomer, received, send_request, World, BOLT11, PAYLOAD, REJECTION,
+    give_up_a_message, join, may_be_paid, newcomer, received, send_request, World, BOLT11, PAYLOAD,
+    REJECTION,
 };
 
 /// A wallet with a request to pay.
@@ -478,8 +479,9 @@ async fn test_exports_call_the_dispatch_does_not_answer_rejects() {
 #[wasm_bindgen_test]
 async fn test_exports_event_comes_again_until_it_is_acknowledged() {
     let (mut world, driver) = payer("{}").await;
-    let app = driver.read(|wallet| Box::pin(async { Ok((wallet.app_id(), wallet.identity())) }));
-    let (app, identity) = in_time(app).await.unwrap();
+    let app = driver.read(|wallet| Box::pin(async { Ok(wallet.app_id()) }));
+    let app = in_time(app).await.unwrap();
+    let identity = world.payer.identity().public();
     let another = in_time(send_request(&mut world.shop, identity)).await;
     in_time(driver.receive()).await.unwrap();
     // The end of each message is an event.
@@ -819,8 +821,7 @@ async fn test_exports_feed_stops_at_its_signal_alone() {
 #[wasm_bindgen_test]
 async fn test_exports_notice_stays_until_it_is_acknowledged() {
     let (mut world, driver) = payer("{}").await;
-    let identity = driver.read(|wallet| Box::pin(async { Ok(wallet.identity()) }));
-    let identity = in_time(identity).await.unwrap();
+    let identity = world.payer.identity().public();
     // One more than the requests the wallet records of a sender.
     for _ in 0..MAX_OPEN_REQUESTS_PER_SENDER {
         in_time(send_request(&mut world.shop, identity)).await;
@@ -845,10 +846,7 @@ async fn test_exports_notice_stays_until_it_is_acknowledged() {
 async fn test_exports_refusal_a_user_may_confirm_is_kept_by_its_wallet() {
     let (_world, driver) = payer("{}").await;
     let wallet = JsWallet::new(driver);
-    let refusal = Refusal::MayBePaid {
-        reason: "outside text".into(),
-        doubt: Some(Box::default()),
-    };
+    let refusal = may_be_paid(PaymentDoubt::default());
     let error = WalletError::from(PaykitError::from(refusal.clone()));
     let call = std::future::ready(Err(error));
     let told = refused(wallet.promise(Ok(call), nothing)).await;
