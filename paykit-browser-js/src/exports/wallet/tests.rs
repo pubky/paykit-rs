@@ -1,7 +1,8 @@
 //! The calls of a wallet at the scripted Dispatch, made by JavaScript.
 
 use js_sys::Reflect;
-use paykit_sdk::{PaykitError, Refusal, Timer, MAX_OPEN_REQUESTS_PER_SENDER};
+use paykit_sdk::{AppScopes, PaykitError, Refusal, Timer, MAX_OPEN_REQUESTS_PER_SENDER};
+use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::{Seeds, TestIdentity};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 use serde_json::{json, Value};
@@ -14,7 +15,9 @@ use crate::host::tests::{self, js, rail};
 use crate::host::WorkerRuntime;
 use crate::input::{bytes_text, pubky_id_text};
 use crate::runtime::in_callback;
-use crate::test_world::{give_up_a_message, received, reject, send_request, World, REJECTION};
+use crate::test_world::{
+    give_up_a_message, join, newcomer, received, reject, send_request, World, REJECTION,
+};
 
 /// A wallet with a request to pay.
 async fn payer(members: &str) -> (World, Driver) {
@@ -315,6 +318,44 @@ async fn test_exports_block_holds_until_it_is_taken_back() {
     let one = one.trim_matches('\'');
     let (blocked, after) = (json!([[one], "Blocked"]), json!([[], "NotKept"]));
     assert_eq!(told, json!(["undefined", blocked, "undefined", after]));
+}
+
+#[wasm_bindgen_test]
+async fn test_exports_contact_changes_need_the_scope_to_manage_contacts() {
+    let user = newcomer();
+    let env = user.env(Arc::new(MemoryStore::new()));
+    let rail = Arc::new(rail("{}"));
+    let pay_only = AppScopes::new().pay();
+    let timer = Arc::new(WorkerRuntime);
+    let joined = join(&user, env, pay_only, Arc::clone(&rail) as Arc<_>, timer);
+    let driver = Driver::start(in_time(joined).await, rail);
+    let wallet = JsWallet::new(driver).into();
+    let one = someone("one");
+    for change in [
+        format!("keepPeer({one})"),
+        // Also with an entry that is refused by itself.
+        format!("keepPeers(['nobody', {one}])"),
+        format!("removePeers([{one}])"),
+        format!("removeKeptPeer({one})"),
+        format!("removeReply({one})"),
+        format!("block({one})"),
+        format!("unblock({one})"),
+    ] {
+        let error = run(&wallet, &format!("return await refused(w.{change});")).await;
+        let told = (&error["kind"], &error["code"]);
+        let expected = (&json!("NeedsUser"), &json!("scope_missing"));
+        assert_eq!(told, expected, "{change}: {error}");
+    }
+    // The wallet still reads, and nothing was changed.
+    let told = run(
+        &wallet,
+        &format!(
+            "const {{ peers, deny }} = await w.allowList();
+            return [peers, deny, await w.keptPeer({one}), await w.blockedCounterparties()];"
+        ),
+    )
+    .await;
+    assert_eq!(told, json!([[], [], "NotKept", []]));
 }
 
 #[wasm_bindgen_test]

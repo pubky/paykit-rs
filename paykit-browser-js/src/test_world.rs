@@ -356,7 +356,7 @@ pub(crate) async fn acknowledge(driver: &Driver, last: EventId) {
 }
 
 /// An app of `signer` with `scopes`, joined on `env`.
-async fn join(
+pub(crate) async fn join(
     signer: &TestSigner,
     env: AppEnv,
     scopes: AppScopes,
