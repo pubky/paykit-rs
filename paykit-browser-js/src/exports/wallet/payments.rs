@@ -60,8 +60,16 @@ impl JsWallet {
     /// A recurring request is `not_found`, as for `request`, and nothing is sent. The user ends it in
     /// an app that shows it.
     ///
-    /// When the Dispatch gives no answer, the error names the batch in `keptBatch`. The wallet sends it
-    /// again by itself, so don't make the call again.
+    /// # When it rejects
+    ///
+    /// - If the error names a batch in `keptBatch`, as when the Dispatch gives no answer, the wallet
+    ///   kept the answer and sends it by itself: don't make the call again;
+    /// - with the `serviceCode` `quota_exceeded`, the Dispatch has no room for it. The wallet records
+    ///   and sends it with a later `receive` or `resumePayments`, once there is room. Show it as not
+    ///   recorded yet;
+    /// - with the `kind` `Storage`, it may have been recorded. Look at the `status` of the request
+    ///   after a `receive`;
+    /// - after any other error this call recorded nothing.
     #[wasm_bindgen(js_name = rejectRequest)]
     pub fn reject_request(&self, id: &JsValue, reason: &JsValue) -> Promise {
         let call = answer_of(id, reason)
@@ -69,7 +77,8 @@ impl JsWallet {
         self.promise(call, plain(|message: String| message))
     }
 
-    /// Cancel the request `id`, also one that is accepted already. Resolves as `rejectRequest` does.
+    /// Cancel the request `id`, also one that is accepted already. Resolves as `rejectRequest` does, and
+    /// what an error leaves is the same: the docs of `rejectRequest` say when not to call again.
     /// It takes back no payment: while one is being made or may have been, it rejects with
     /// `payment_in_progress` or `may_be_paid_reconcile`.
     ///
@@ -212,8 +221,8 @@ impl JsWallet {
     /// - `already_paid` says that it is paid, and `payment_in_progress`,
     ///   `being_handled_by_other_wallet`, `may_be_paid` and `may_be_paid_reconcile` that an earlier
     ///   attempt is paying it or may have paid it;
-    /// - with the `kind` `OutcomeUnknown` or `Storage`, an attempt may be recorded and still open. Call
-    ///   `resumePayments`, and look at the request's `status`, before the user decides again;
+    /// - with the `kind` `OutcomeUnknown`, `Storage` or `Recovery`, an attempt may be recorded and still
+    ///   open. Call `resumePayments`, and look at the request's `status`, before the user decides again;
     /// - `destination_changed`, and for a public endpoint also `public_endpoint_changed` and
     ///   `no_destination`, say that the user approved something that isn't so any more. Preview again;
     /// - `attempt_failed` says that the payment ended just before the payment method was given it. The

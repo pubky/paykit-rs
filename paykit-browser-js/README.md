@@ -217,7 +217,10 @@ may have is in [`src/input/payee.rs`](src/input/payee.rs).
 `{ identifier, payload, singleUse }`, in place of an earlier one. `singleUse` is always there, and
 `true` for an address or an invoice made for one payment of this contact. Take a new one for each
 list that changes, and never give one to two contacts. `endpoint_reused` refuses one that is in a list
-shared now. `withdrawListFrom(recipient)` ends the sharing.
+shared now. `withdrawListFrom(recipient)` ends the sharing. After most errors of either call the wallet
+can have kept the list or the withdrawal, and a later `receive` and `flush` still send it: never tell
+the user that nothing will be shared, treat the endpoints as given out, and call again with what the
+user wants last.
 
 ### Previews and payments in the driver
 

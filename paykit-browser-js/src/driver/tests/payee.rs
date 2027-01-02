@@ -220,6 +220,45 @@ async fn test_driver_list_goes_with_no_further_call() {
     assert!(p.payer_receives().await.is_empty());
 }
 
+/// What the docs of `publishListTo` and `withdrawListFrom` say of a call that failed.
+#[tokio::test]
+async fn test_driver_list_call_that_failed_still_goes_after_a_later_receive() {
+    let mut p = Payee::new().await;
+    let payer = p.payer.identity();
+    for shares in [true, false] {
+        p.router.remove(p.signer.origin());
+        let failed = if shares {
+            p.driver.publish_list_to(payer, list("lnbc1one")).await
+        } else {
+            p.driver.withdraw_list_from(payer).await
+        };
+        assert_eq!(code(failed), "held_unresolved", "shares: {shares}");
+        p.router
+            .add_dispatch(p.signer.origin(), p.signer.dispatch());
+        assert!(p.payer_receives().await.is_empty(), "shares: {shares}");
+        p.driver.receive().await.unwrap();
+        p.driver.flush().await.unwrap();
+        assert_eq!(p.payer_receives().await, [LIST], "shares: {shares}");
+    }
+}
+
+#[tokio::test]
+async fn test_driver_list_refused_for_a_reused_endpoint_never_goes() {
+    let mut p = Payee::new().await;
+    let mut reused = list("lnbc1one");
+    let mut once = reused.values().next().unwrap().clone();
+    once.single_use = true;
+    reused.insert(
+        PaymentEndpointIdentifier::new("btc-bitcoin-p2wpkh").unwrap(),
+        once,
+    );
+    let refused = p.driver.publish_list_to(p.payer.identity(), reused);
+    assert_eq!(code(refused.await), "endpoint_reused");
+    p.driver.receive().await.unwrap();
+    p.driver.flush().await.unwrap();
+    assert!(p.payer_receives().await.is_empty());
+}
+
 #[tokio::test]
 async fn test_driver_list_calls_wait_for_no_contact() {
     let mut p = Payee::new().await;

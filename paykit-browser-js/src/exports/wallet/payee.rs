@@ -63,6 +63,10 @@ impl JsWallet {
     /// It rejects with `cancelled` for a request cancelled already, by either side. A recurring
     /// request is `not_found`, and nothing is sent: cancelling it would end the whole subscription,
     /// which this package can't show. The user ends it in the app that shows it.
+    ///
+    /// If an error names a batch in `keptBatch`, the wallet kept the cancellation and sends it by
+    /// itself: don't make the call again. After one of the `kind` `Storage` it may have been made, and
+    /// calling again tells. After any other error this call cancelled nothing.
     #[wasm_bindgen(js_name = cancelSentRequest)]
     pub fn cancel_sent_request(&self, record: &JsValue, reason: &JsValue) -> Promise {
         let read = || Ok((record_of(record)?, reason_of(reason)?));
@@ -134,8 +138,10 @@ impl JsWallet {
     ///
     /// # When it rejects
     ///
-    /// Nothing was credited, except where the `kind` is `OutcomeUnknown` or `Storage`: then it may
-    /// have been, and calling again tells. With these codes the page does more than show the error:
+    /// Nothing was credited, except where the `kind` is `OutcomeUnknown`, `Storage` or `Recovery`:
+    /// then it may have been, or the wallet may still credit it by itself. Calling again tells, so don't
+    /// settle it with the payer in another way before that. With these codes the page does more than
+    /// show the error:
     ///
     /// - `maybe_credited`: the wallet can't tell whether this payment is credited already. It may be
     ///   in a record at the user's Homeserver, which this package can't read, or the payment method
@@ -187,9 +193,14 @@ impl JsWallet {
     /// a list shared now, and the `evidence` of the error's `refusal` has its `identifier`. The wallet
     /// can't know the payloads of earlier lists.
     ///
-    /// After an error of the `kind` `OutcomeUnknown`, `Storage` or `Recovery` the list may be queued
-    /// all the same. Call again with the list the user wants last, which is safe: an earlier one would
-    /// replace it.
+    /// # When it rejects
+    ///
+    /// With the `kind` `InvalidInput` or the code `endpoint_reused`, the wallet kept nothing of the
+    /// call. **After any other error it can have kept the list. Then a later `receive` queues it, and
+    /// the next `flush` sends it, with no further call of this.** So never tell the user that nothing
+    /// will be shared, and treat the endpoints as given out: use none of them for anyone else. Then call
+    /// again with the list the user wants last, which is safe and is needed if nothing was kept, or call
+    /// `withdrawListFrom` if they don't want to share any more.
     #[wasm_bindgen(js_name = publishListTo)]
     pub fn publish_list_to(&self, recipient: &JsValue, endpoints: &JsValue) -> Promise {
         let read = || {
@@ -205,7 +216,12 @@ impl JsWallet {
 
     /// Share no Private Payment List with `recipient` any more. Resolves with `undefined` once that is
     /// queued, and it is sent as a list is. Nothing is sent if the wallet can tell that no list ever
-    /// left it for them. Its errors are those of `publishListTo`.
+    /// left it for them.
+    ///
+    /// After any error but one of the `kind` `InvalidInput`, the wallet can have kept the withdrawal.
+    /// Then a later `receive` queues it, and the next `flush` sends it. It can also have kept nothing,
+    /// and the contact still has the list. So don't show the sharing as ended, and call again, which is
+    /// safe.
     ///
     /// The contact can have seen the list before, and can pay it until they read this. So go on
     /// watching its endpoints, and use none of them for anyone else.
