@@ -20,6 +20,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `handoff_cases` lists what the rail must answer about a handoff in each situation, and `payment`
   makes the `RailPayment` to call its `pay` with. It needs the feature `test-support`.
 
+### The wallet
+
+- While the Dispatch holds a newer entry of an Allowance that the wallet can't take yet, the
+  Allowance is no longer shown as agreed to. Nothing was paid under it then before either. Once the
+  wallet has taken the entry, that entry decides what is shown.
+
 ### Messages and events
 
 - In Rust, `Paykit::acknowledge_events` acknowledges the duty events up to one for Paykit. Before, a
@@ -54,12 +60,15 @@ Twenty-fifth published build of Paykit v0.2, for integration work. It is not the
 
 - Dispatch is pinned to `1ef2e97be878133c892bf40727bcf1e5d2213a56` on its `main` branch, and
   `pubky-swap` moves with it. The stores keep their versions. A wallet that ran this build doesn't
-  go back to rc24, which doesn't know the form in which such an entry is held back. In Rust it is
-  `Unopened::Unconfirmed`, with `not_taken` set and nobody flagged.
+  go back to rc24, which doesn't know the form in which such an entry is held back. In Rust, check
+  `not_taken` on a record: an update that waits for its writer to be looked up keeps the older
+  value readable with `not_taken` set, and `Unopened::Unconfirmed` stands only for a first write
+  that waits. Nobody is flagged.
 - A Dispatch address with an unusual IPv4 form, or whose host's last part starts with a digit, is
   refused when it is set.
 - The service reads and checks less for many requests of an app. While an account is frozen for a
-  move, it refuses an app's request for a full key bundle with `410 moved`.
+  move, it refuses an app's request for a full key bundle with `410 moved`. That applies only once
+  a service serves freezing of an account.
 
 ## [0.2.0-rc24] - 2027-01-01
 

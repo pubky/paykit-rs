@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use paykit_lib::Kind;
-use paykit_sdk::{PayOptions, PayOutcome, ResendSelection};
+use paykit_sdk::{AllowanceRole, PayOptions, PayOutcome, ResendSelection};
 use pubky_dispatch_client::app::AppEvent;
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::error::TransportError;
@@ -15,7 +15,7 @@ use pubky_dispatch_core::envelope::parse_header;
 use pubky_dispatch_core::http::ErrorCode;
 use serde_json::Value;
 
-use crate::allowance_executor::first_grant;
+use crate::allowance_executor::{first_grant, terms};
 use crate::common::{draft, request_from, store, World, ALICE_ORIGIN, BOB_ORIGIN};
 use crate::extensions::{body, handling, offer, sender, shop_on};
 
@@ -115,6 +115,16 @@ async fn test_pushes_are_asked_for_by_the_kind_and_never_by_a_resend() {
     sent.await.unwrap();
     assert_eq!(to_bob.pushes(), [true]);
 
+    // A cancellation ends what the payer was asked for.
+    let second = draft("1", w.clock.now_ms());
+    let second = request_from(&mut shop, w.alice_id(), second).await;
+    assert_eq!(to_alice.pushes(), [true]);
+    let mut sent = shop.payee_activity().await.unwrap().into_iter();
+    let second = sent.find(|request| request.request_hash == Some(second.request_hash));
+    let record = second.unwrap().record;
+    shop.cancel_sent_request(&record, None).await.unwrap();
+    assert_eq!(to_alice.pushes(), [true]);
+
     // A phone that joined since asks for the request, which was pushed when it was new.
     let mut phone = w.wallet("phone").await;
     w.clock.advance_ms(11 * MINUTE_MS);
@@ -158,4 +168,11 @@ async fn test_pushes_leave_room_for_twenty_automatic_payments_in_a_minute() {
     assert_eq!(to_bob.pushes().len(), 2 * requests.len());
     let arrived = [Kind::PaymentRequestAcceptance, Kind::PaymentProof].map(arrived);
     assert_eq!(arrived, [requests.len(); 2]);
+
+    // A new Allowance offer asks the user for something. A minute on, there is room for it.
+    w.clock.advance_ms(MINUTE_MS);
+    to_alice.pushes();
+    let offer = shop.propose_allowance(wallet.identity(), AllowanceRole::Allowee, terms());
+    Box::pin(offer).await.unwrap();
+    assert_eq!(to_alice.pushes(), [true]);
 }

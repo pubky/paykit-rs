@@ -3560,9 +3560,9 @@ impl Paykit {
     /// kept, stops payment before the record shows it. Nor is one whose record isn't held
     /// now as a value that reads and binds and shows no end, rejection or conflict, read
     /// here, so a record that changed outside a receive counts at once: one held as deleted
-    /// pays nothing, and neither does one whose current write the app ignores (Dispatch spec
-    /// 8.2; Paykit spec 8.3, "Executor", "Ending"): the user's confirmation of such a write
-    /// comes with the executor, so until then it pays nothing.
+    /// pays nothing, and neither does one whose current write the app ignores or couldn't take
+    /// (Dispatch spec 8.2; Paykit spec 8.3, "Executor", "Ending"): the user's confirmation of
+    /// such a write comes with the executor, so until then it pays nothing.
     pub(crate) async fn consents(&self, record: &[u8; 32]) -> Result<bool> {
         Ok(Box::pin(self.consent_state(record)).await? == ConsentState::Held)
     }
@@ -3609,8 +3609,10 @@ impl Paykit {
                 crate::NotNowReason::ReadAgain(WAITS_FOR_RECORD),
             )));
         };
-        // Flagged: it lasts until a write the app takes replaces it, so it is shown.
-        if shared.flagged {
+        // A newer write this app refused, or couldn't take, such as one whose writer it couldn't
+        // look up: the value held is an older one, and execution refuses the record. It can last
+        // until a write the app takes replaces it (Dispatch spec 8.2), so it is shown.
+        if shared.flagged || shared.not_taken {
             return Ok(ConsentState::Waiting(Refusal::HeldForUser(
                 crate::HeldForUserReason::AllowanceExecutionHeld(WAITS_FOR_RECORD),
             )));

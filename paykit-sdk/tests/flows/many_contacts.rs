@@ -1,6 +1,7 @@
 //! Many contacts added or removed in one call (Dispatch spec 7; Dispatch wire 6.4): in few
 //! requests, with an answer for each, and with the rules of a call for one.
 
+use crate::certificate::{list_for, renew_for};
 use crate::common::{asked as windows, draft, store, World, BOB_ORIGIN};
 use crate::publishing::contacts_shop;
 use crate::sends::{asked, nobody};
@@ -105,6 +106,35 @@ async fn test_many_contacts_added_go_eight_in_a_request() {
     // Nothing is asked for no contact at all.
     assert!(keep(&mut shop, &[]).await.is_empty());
     assert_eq!(w.router.log().len(), from + 3);
+}
+
+/// Bob's signer renews the certificate of his `shop`, which takes it between two turns.
+pub(crate) async fn renew_shop(w: &World, shop: &mut Paykit) {
+    let me = shop.app_id();
+    let old = shop.app().cert().clone();
+    let scopes = AppScopes::new().request().manage_contacts().build();
+    let renewed = renew_for(w, &w.bob, "shop", me, &scopes.unwrap(), 1_000);
+    list_for(&w.bob, me, &old, &renewed);
+    for _ in 0..2 {
+        shop.receive(None).await.unwrap();
+    }
+    assert_eq!(shop.app().cert().hash(), renewed.hash());
+}
+
+/// A call that keeps anything of the certificate its first turn had, and so fails or leaves
+/// contacts unanswered once the app takes a renewal, is caught here.
+#[tokio::test]
+async fn test_many_contacts_go_on_after_a_certificate_renewal() {
+    let w = World::new();
+    let mut shop = contacts_shop(&w, store()).await;
+    let contacts = contacts(&w, 40);
+    let mut call = PeersCall::keep(&contacts);
+    let mut added = shop.peers_turn(&mut call).await.unwrap();
+    assert_eq!(added.len(), 32);
+    renew_shop(&w, &mut shop).await;
+    added.extend(all_turns(&mut shop, call).await);
+    assert_eq!(refused(&contacts, &added), [0; 0]);
+    assert_eq!(admitted(&shop, &contacts).await, all(40));
 }
 
 /// No contact is left on the lists of the shop's Dispatch.
