@@ -171,8 +171,20 @@ export interface MethodProof {
   /** The Payment Endpoint Identifier that was paid. */
   readonly identifier: string;
   /**
-   * The payload the payment must have been made to. `null` if the wallet knows none: then check that it
-   * went to one of the user's own endpoints for `identifier`, earlier ones included.
+   * The payload the payment must have been made to. `null` if the wallet knows none: then your own
+   * record of what this app offered decides.
+   *
+   * - Where the proof itself doesn't show who paid, as for Bitcoin, it isn't enough that the payment
+   *   went to one of the user's own endpoints: anyone can name an address that someone else paid. Your
+   *   record must show that this app gave `payer` that address, that invoice, or the LNURL that the
+   *   invoice was issued for, in a Private Payment List. A public one never counts
+   *   ([on-chain](https://github.com/pubky/paykit-rs/blob/master/specs/bitcoin-payment-proofs.md#the-payees-checks-on-chain),
+   *   [Lightning](https://github.com/pubky/paykit-rs/blob/master/specs/bitcoin-payment-proofs.md#the-payees-checks-over-lightning)).
+   * - Where the proof shows it, as the signature of a USDT proof does, the payment must have gone to an
+   *   address that this app offered for `identifier`, a public or an earlier one included
+   *   ([document](https://github.com/pubky/paykit-rs/blob/master/specs/usdt-payment-proofs.md#the-payees-checks)).
+   *
+   * Answer `null` for any other payment, and throw if you can't read your record now.
    */
   readonly payload: string | null;
   /**
@@ -229,8 +241,9 @@ export interface PaymentMethod {
    */
   payment(attemptId: string): MethodOutcome | null | Promise<MethodOutcome | null>;
   /**
-   * Check `proof` against the payment itself. Answer when that was made, in Unix milliseconds, or
-   * `null` if it can't be verified. That time decides whether it is credited, so never make one up.
+   * Check `proof` against the payment itself, and that the payment went where `MethodProof.payload`
+   * says. Answer when it was made, in Unix milliseconds, or `null` if it can't be verified. That time
+   * decides whether it is credited, so never make one up.
    */
   verify(proof: MethodProof): number | null | Promise<number | null>;
   /**
