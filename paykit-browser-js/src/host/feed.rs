@@ -65,11 +65,9 @@ struct Listener {
 
 impl Listener {
     fn new(signal: AbortSignal, abort: oneshot::Sender<()>) -> Self {
-        let mut abort = Some(abort);
-        let on_abort = Closure::new(move || {
-            if let Some(abort) = abort.take() {
-                let _ = abort.send(());
-            }
+        // The signal is aborted at most once.
+        let on_abort = Closure::once(move || {
+            let _ = abort.send(());
         });
         // Adding and removing a listener fail only for arguments of the wrong type.
         let _ = signal

@@ -10,7 +10,7 @@ use paykit_sdk::rail::FakeRail;
 use paykit_sdk::{
     AppEnv, AppScopes, Asset, Decimal, PayOptions, Paykit, PaykitConfig, PaymentAmount,
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Rail, RequestDestination,
-    RequestDraft, RequestRef, Timer,
+    RequestDraft, RequestRef, RequestedScopes, Timer,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use paykit_sdk::{PayResult, PaymentMode, RequestStatus, UnrequestedPayment};
@@ -24,10 +24,8 @@ use pubky_dispatch_client::testing::ScriptedDispatch;
 use pubky_dispatch_client::testing::{
     AppSpec, ProtocolSpec, Router, Seeds, TestHomeserver, TestIdentity, TestSigner, START_MS,
 };
-use pubky_dispatch_core::records::RemovedApp;
-#[cfg(target_arch = "wasm32")]
 use pubky_dispatch_core::records::{
-    AppCert, AppCertBody, AppRequest, Approval, ApprovalClaim, AuthRequest, ListedApp,
+    AppCert, AppCertBody, AppRequest, Approval, ApprovalClaim, AuthRequest, ListedApp, RemovedApp,
     DEFAULT_CERT_LIFETIME_MS,
 };
 
@@ -186,22 +184,20 @@ pub(crate) fn newcomer() -> TestSigner {
 }
 
 /// The claim by which `signer` approves the app's signed request, made at the sign-in `auth`, for
-/// `scopes`.
-#[cfg(target_arch = "wasm32")]
+/// `scopes`. An app approved before gets another certificate.
 pub(crate) fn approve(
     signer: &TestSigner,
     auth: &AuthRequest,
     signed_request: &[u8],
-    scopes: AppScopes,
+    scopes: &RequestedScopes,
 ) -> Vec<u8> {
     let key = signer.identity().key();
     let request = AppRequest::verify(&serde_json::from_slice(signed_request).unwrap()).unwrap();
-    let scopes = scopes.build().unwrap();
     let body = AppCertBody::new(
         signer.identity().public(),
         request.body().signing_key,
         request.body().bundle_key,
-        scopes.scopes,
+        scopes.scopes.clone(),
         &scopes.permissions,
         START_MS,
         START_MS + DEFAULT_CERT_LIFETIME_MS,
@@ -211,7 +207,11 @@ pub(crate) fn approve(
         app_id: cert.app_id(),
         cert: cert.hash(),
     };
-    let doc = signer.next_doc(|doc| doc.apps.push(listed)).unwrap();
+    let doc = signer.next_doc(|doc| {
+        doc.apps.retain(|app| app.app_id != listed.app_id);
+        doc.apps.push(listed);
+    });
+    let doc = doc.unwrap();
     let has_keys = |scope: &str| signer.spec().has_keys(scope);
     let approval = Approval::issue(key, &request, cert, doc, &has_keys).unwrap();
     let claim = ApprovalClaim::sign(key, auth, &approval).unwrap();

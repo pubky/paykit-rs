@@ -8,7 +8,7 @@ use crate::input::{bytes_text, WholeNumber};
 use crate::refusals::Refusals;
 
 /// Why a call failed. A page branches on `kind` and `code`, and shows or logs the rest.
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ErrorView {
     /// The case, such as `NotSent` ([`WalletError::case`]).
@@ -74,13 +74,7 @@ impl ErrorView {
                 WalletError::InvalidInput { field } => Some(field),
                 _ => None,
             },
-            service_code: None,
-            retry_after_ms: None,
-            quota_limit: None,
-            settlement_bucket: None,
-            settlement_warning: None,
-            kept_batch: None,
-            refusal: None,
+            ..Self::default()
         }
     }
 }

@@ -15,7 +15,7 @@ use pubky_dispatch_client::transport::BoxFuture;
 
 use crate::driver::{Driver, Shared};
 use crate::error::WalletError;
-use crate::runtime::{before, is_over, Runtime};
+use crate::runtime::{before, is_over, refuse_reentry, Runtime};
 
 /// What one read of the feed gave.
 pub type FeedRead = Result<ReceiveSummary, WalletError>;
@@ -53,7 +53,8 @@ impl Driver<Paykit> {
     /// # Errors
     ///
     /// [`WalletError::Closed`] once the wallet closes, and `app_removed` once the identity's signer
-    /// removed the app. Neither is handed over.
+    /// removed the app. Neither is handed over. [`WalletError::Reentrant`] from inside a host
+    /// callback, for a loop that then reads nothing.
     pub fn follow_feed<S, H, T>(
         &self,
         stop: S,
@@ -64,7 +65,9 @@ impl Driver<Paykit> {
         H: FnMut(FeedRead) -> T + Send + 'static,
         T: Future<Output = bool> + Send + 'static,
     {
-        follow(Arc::clone(&self.shared), stop, hand_over)
+        let following =
+            refuse_reentry().map(|()| follow(Arc::clone(&self.shared), stop, hand_over));
+        async move { following?.await }
     }
 }
 

@@ -1,15 +1,16 @@
 //! The calls of a wallet at the scripted Dispatch, made by JavaScript.
 
-use paykit_sdk::{Paykit, MAX_OPEN_REQUESTS_PER_SENDER};
+use paykit_sdk::MAX_OPEN_REQUESTS_PER_SENDER;
 use pubky_dispatch_client::testing::{Seeds, TestIdentity};
 use serde_json::{json, Value};
+use wasm_bindgen_futures::JsFuture;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 use super::*;
+use crate::exports::enrollment::{open, WalletHost};
 use crate::exports::tests::{refused, run};
-use crate::host::tests::{js, method, payer};
-use crate::host::{config, host_rail, WorkerRuntime};
-use crate::input::pubky_id_text;
+use crate::host::tests::{js, payer, rail};
+use crate::input::{bytes_text, pubky_id_text};
 use crate::runtime::in_callback;
 use crate::test_world::{give_up_a_message, received, reject, send_request, World, REJECTION};
 
@@ -325,11 +326,14 @@ async fn test_exports_event_comes_again_until_it_is_acknowledged() {
     assert_eq!(told, json!([waiting, waiting, waiting]));
 
     // Not closing the wallet but an acknowledgement ends them, with all before.
-    let rail = Arc::new(host_rail(&method("{}")).unwrap());
-    let method = Arc::clone(&rail) as Arc<_>;
-    let loaded = Paykit::load(world.env(), config(), app, method, Arc::new(WorkerRuntime));
-    let driver = Driver::start(Box::pin(loaded).await.unwrap(), rail);
-    let wallet = JsWallet::new(driver).into();
+    let host = WalletHost {
+        store: Arc::clone(&world.store) as Arc<_>,
+        env: world.env(),
+        rail: Arc::new(rail("{}")),
+    };
+    let app = JsValue::from_str(&bytes_text(&app));
+    let opened = open(Ok(Box::pin(async { Ok(host) })), &app);
+    let wallet = JsFuture::from(opened).await.unwrap();
     let left = run(
         &wallet,
         "const ids = async () => (await w.unacknowledgedEvents()).map(({ id }) => id);

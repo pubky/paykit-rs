@@ -52,7 +52,8 @@ pub(crate) fn method(members: &str) -> JsValue {
     ))
 }
 
-fn rail(members: &str) -> HostRail {
+/// The rail of a payment method, with `members` in place of its own.
+pub(crate) fn rail(members: &str) -> HostRail {
     host_rail(&method(members)).unwrap()
 }
 

@@ -36,7 +36,7 @@ use super::*;
 use crate::driver::PeerOutcome;
 use crate::enrollment::{EnrollmentInfo, EnrollmentRequest};
 use crate::error::{PaymentRefusal, SettlementWarningOutcome, StorageError, WalletError};
-use crate::input::MAX_SAFE_INTEGER;
+use crate::input::{amount, MAX_SAFE_INTEGER};
 use crate::refusals::Refusals;
 use crate::test_world::{send_request, World, BOLT11, PAYLOAD};
 use crate::testing::NoWait;
@@ -51,13 +51,6 @@ fn json_of(view: impl Serialize) -> Value {
 /// The base64url of `N` times `byte`.
 fn text<const N: usize>(byte: u8) -> String {
     bytes_text(&[byte; N])
-}
-
-fn amount(value: &str, asset: &str) -> PaymentAmount {
-    PaymentAmount {
-        value: Decimal::new(value).unwrap(),
-        asset: Asset::new(asset).unwrap(),
-    }
 }
 
 async fn world() -> (World, Paykit, Arc<FakeRail>) {
@@ -141,7 +134,7 @@ async fn test_views_refusal_of_a_blocked_payee_shows_the_payment() {
 async fn test_views_refusal_of_a_transfer_shows_both_amounts() {
     for (would_transfer, shown) in [
         (
-            Some(amount("0.002", "btc")),
+            Some(amount("btc", "0.002", "amount").unwrap()),
             json!({"asset": "btc", "value": "0.002"}),
         ),
         (None, Value::Null),
@@ -183,7 +176,7 @@ async fn test_views_refusal_of_a_priced_payment_shows_the_rate_and_its_source() 
         Decimal::new("0.0000123456").unwrap(),
     );
     let draft = RequestDraft::new(
-        amount("10", "usd"),
+        amount("usd", "10", "amount").unwrap(),
         PaymentReference::new("order-usd").unwrap(),
         RequestDestination::Endpoints(BTreeMap::from([endpoint])),
     )

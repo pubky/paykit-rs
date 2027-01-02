@@ -2,6 +2,7 @@
 //! as a test says.
 
 use super::*;
+use crate::runtime::in_callback;
 use crate::test_world::{
     self, acknowledge, give_up_a_message, invite, kinds, received, reject, send_request,
     unacknowledged, World, REJECTION, REQUEST,
@@ -569,4 +570,15 @@ async fn test_feed_dropped_loop_ends_its_wait_and_another_can_follow() {
     assert_eq!(p.held(), 0);
     let again = p.follow().await;
     assert_eq!((again.failed(), p.held()), (vec![false], 1));
+}
+
+#[tokio::test]
+async fn test_feed_loop_from_inside_a_callback_is_refused() {
+    let p = Payer::new(true).await;
+    let refused = in_callback(|| p.start());
+    p.host.runtime.settled().await;
+    assert!(refused.ended.is_finished());
+    let ended = refused.ended.await.unwrap();
+    assert!(matches!(ended, Err(WalletError::Reentrant)), "{ended:?}");
+    assert!(refused.reads.lock().unwrap().is_empty());
 }

@@ -2,7 +2,7 @@
 
 `paykit-browser-js` is the start of Paykit's browser package: the Rust binding crate between
 [`paykit-sdk`](../paykit-sdk) and JavaScript in a browser. It enrolls an app, opens its wallet,
-and receives with it. It can't pay or request yet, and it isn't published.
+and receives with it. It isn't published, and [what is missing](#what-is-missing) is below.
 
 The crate docs in [`src/lib.rs`](src/lib.rs) list its modules. Only `exports`, which is what
 JavaScript calls, and `host`, which calls the host's JavaScript, are for `wasm32-unknown-unknown`
@@ -52,7 +52,9 @@ A `Wallet` has these calls:
 - Everything that crosses can be copied by `postMessage`, except the host's callbacks, its
   `AbortSignal` and the `Wallet`.
 - Hold on to a `Wallet` while it is in use. One that nothing refers to closes once JavaScript
-  collects it.
+  collects it. Don't count on that while `followFeed` runs: the loop holds `onRead`, and through it
+  mostly the wallet. Only `close`, the signal, an answer that isn't `true` or the app's removal ends
+  it then.
 
 ## Values
 
@@ -61,7 +63,7 @@ A `Wallet` has these calls:
 | A Pubky ID | its z-base-32 string |
 | Any other ID, hash, key or byte string | a base64url string without padding |
 | An amount | the SDK's decimal string, such as `"0.001"` |
-| A time in Unix milliseconds, a count or another whole number | a number, refused above 2^53 - 1 and never rounded |
+| A time in Unix milliseconds, a count or another whole number | a number, never rounded. Above 2^53 - 1, one from the page is refused, and one from the wallet comes as its decimal text |
 
 An input error names the argument or its member in `field`, and never repeats its contents.
 
@@ -124,7 +126,7 @@ the senders that received messages wait for.
 ### Previews and payments
 
 `Driver::with_payee` is for a call that may need something of a payee, such as a preview, and
-`Driver::pay` for one that pays. Neither is exported yet. The other calls go on while the payee's servers are asked. The call
+`Driver::pay` for one that pays. The other calls go on while the payee's servers are asked. The call
 runs anew after that, and only its last run writes.
 
 `Driver::pay` answers a `PaymentResult`. A refusal is in its `outcome`, also that of a removed app.
@@ -143,31 +145,18 @@ it as usual.
 `followFeed(onRead, signal)` reads the feed, and then again each time it shows something, until the
 host's `AbortSignal` or the wallet's closing ends it. It waits on the feed without the wallet, so the
 calls go on meanwhile. One such loop runs at a time, and a second one ends at once. It gives `onRead`
-each read as `{ report, error }`, one of them `null`. For each read that succeeded, the host:
+each read as `{ report, error }`, one of them `null`, and reads again once that answered `true`. Any
+other answer and every error of `onRead` end the loop. A failed read is handed over too, and after
+`true` it is tried again once a pause is over.
 
-1. stores what the events say;
-2. then acknowledges up to the last duty event that this read's report shows, and no further, with
-   `acknowledgeEvents(id)`. A duty event is one whose `id` isn't `null`. That covers every event up
-   to `id`, so acknowledge none before those ahead of it are stored;
-3. answers `true`, for the next read.
-
-Nothing else acknowledges an event, also not `close`. A host that couldn't take a read answers
-`false`, which ends the loop, as any other answer and every error of `onRead` do. A failed read is
-handed over too, and after `true` it is tried again once a pause is over.
+After each read that succeeded, the host stores what the events say, and only then acknowledges up to
+the last event with an `id` in that read's report. After a read that failed or that it didn't take,
+and each time it opens the wallet, it stores what `unacknowledgedEvents` lists, and acknowledges
+nothing before the next read that succeeds. The docs of `Wallet` in
+[`src/exports/wallet.rs`](src/exports/wallet.rs) have the whole rule.
 
 The promise of `followFeed` resolves with `"Stopped"`, `"NotTaken"` or `"AlreadyFollowed"`. It rejects
-with `Closed` once the wallet closes, and with `app_removed` once the app was removed. The rule is the
-same for the report of a single `receive()`.
-
-After a read that failed or that it didn't take, and each time it opens the wallet, the host:
-
-1. stores what the events of `unacknowledgedEvents` say;
-2. then waits for the next read that succeeds before it acknowledges, again only up to the last duty
-   event of that read's report. The SDK takes what it needs from the events during that read, and
-   only from those not acknowledged yet.
-
-A `StoredEntryDropped` event for `WaitingReason::Admission` may have to wait longer, as the
-[host guide](../docs/paykit-host-guide.md#notices-and-errors) says.
+with `Closed` once the wallet closes, and with `app_removed` once the app was removed.
 
 ## What is missing
 

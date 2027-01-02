@@ -42,13 +42,14 @@ use crate::refusals::Refusals;
 use crate::views::enrollment::{EnrollmentInfoView, EnrollmentRequestView};
 
 /// What a call runs on, read from `host` and ready once the store is open.
-type Opening<T> = Result<Pin<Box<dyn Future<Output = Result<T, WalletError>>>>, WalletError>;
+pub(super) type Opening<T> =
+    Result<Pin<Box<dyn Future<Output = Result<T, WalletError>>>>, WalletError>;
 
 /// What a wallet runs on.
-struct WalletHost {
-    store: Arc<dyn StateStore>,
-    env: AppEnv,
-    rail: Arc<HostRail>,
+pub(super) struct WalletHost {
+    pub(super) store: Arc<dyn StateStore>,
+    pub(super) env: AppEnv,
+    pub(super) rail: Arc<HostRail>,
 }
 
 /// Make the app's keys, or find those of an enrollment already begun. Resolves with
@@ -169,7 +170,7 @@ pub fn open_wallet(host: &JsValue, app_id: &JsValue) -> Promise {
     open(wallet_host_of(host), app_id)
 }
 
-fn open(host: Opening<WalletHost>, app_id: &JsValue) -> Promise {
+pub(super) fn open(host: Opening<WalletHost>, app_id: &JsValue) -> Promise {
     let read = || {
         let app_id = argument(app_id, "appId")?;
         Ok((host?, input::fixed_bytes(&app_id, "appId")?))

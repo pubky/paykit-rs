@@ -646,6 +646,18 @@ async fn test_peer_work_waits_end_with_the_messages_left_to_try() {
 }
 
 #[tokio::test]
+async fn test_peer_work_wait_for_tries_ends_with_its_caller() {
+    let (tasks, _) = tasks();
+    let left: BTreeSet<String> = ["message".to_owned()].into();
+    let tried = tasks.tried(left.clone());
+    assert!(tasks.end_waits(&left).is_empty());
+    assert!(tasks.has_waits());
+    drop(tried);
+    assert!(tasks.end_waits(&left).is_empty());
+    assert!(!tasks.has_waits());
+}
+
+#[tokio::test]
 async fn test_peer_work_closed_begins_no_task_and_no_wait() {
     let (tasks, runtime) = tasks();
     let _running = task(&tasks, TaskKind::Sends);

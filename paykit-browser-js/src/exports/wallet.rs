@@ -24,8 +24,12 @@ use crate::views::receive::ReceiveReportView;
 /// An open wallet, in the worker that opened it. `completeEnrollment` and `openWallet` make one.
 ///
 /// Its calls run one after the other, in the order they were made. After `close`, each rejects with
-/// `Closed`. Wait for `close` before the store is opened again. Hold on to the wallet while it is in
-/// use: one that nothing refers to closes once JavaScript collects it.
+/// `Closed`. Wait for `close` before the store is opened again.
+///
+/// Hold on to the wallet while it is in use: one that nothing refers to closes once JavaScript
+/// collects it. Don't count on that while `followFeed` runs: the loop holds `onRead`, and through it
+/// mostly the wallet. Only `close`, the signal, an answer that isn't `true` or the app's removal
+/// ends it then.
 ///
 /// Once the identity's signer removed the app, a call rejects with the code `app_removed`, except
 /// those that only read or acknowledge what the wallet holds: `keptPeer`,
@@ -42,7 +46,8 @@ use crate::views::receive::ReceiveReportView;
 ///   event with an `id` in that read's report, and no further;
 /// - after a read that failed or was missed, and each time the wallet is opened, it stores what
 ///   `unacknowledgedEvents` lists, and waits for the next read that succeeds before it acknowledges
-///   as above.
+///   as above. The wallet takes what it needs from the events during that read, and only from those
+///   not acknowledged yet.
 ///
 /// The `kind` of an event says what happened. The host takes a `kind` it doesn't know like `Other`:
 /// it stores the event's `id`, and acknowledges it as usual.

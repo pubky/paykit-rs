@@ -2,6 +2,7 @@
 //! durable store: the exported functions are called up to its opening, and what they do with an
 //! open store on one in memory.
 
+use paykit_sdk::RequestedScopes;
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::TestSigner;
 use serde_json::{json, Value};
@@ -10,15 +11,15 @@ use wasm_bindgen_test::wasm_bindgen_test;
 
 use super::*;
 use crate::exports::tests::{refused, run, told};
-use crate::host::tests::{js, method};
+use crate::host::tests::{js, method, rail};
 use crate::input::{bytes_text, pubky_id_text};
 use crate::runtime::in_callback;
 use crate::test_world::{approve, newcomer};
 
 const SCOPES: &str = "{ pay: true, manageContacts: true }";
 
-fn scopes() -> AppScopes {
-    AppScopes::new().pay().manage_contacts()
+fn scopes() -> RequestedScopes {
+    AppScopes::new().pay().manage_contacts().build().unwrap()
 }
 
 fn text(text: &str) -> JsValue {
@@ -62,7 +63,7 @@ impl Page {
         let host = WalletHost {
             store: Arc::clone(&self.store),
             env: self.user.env(Arc::clone(&self.store)),
-            rail: Arc::new(host_rail(&method("{}")).unwrap()),
+            rail: Arc::new(rail("{}")),
         };
         Ok(Box::pin(async { Ok(host) }))
     }
@@ -78,7 +79,7 @@ impl Page {
         let signed = prepared["signedRequest"].as_str().unwrap();
         let signed = input::bytes(signed, "signedRequest").unwrap();
         let auth = auth_request_of(&auth).unwrap();
-        let claim = approve(&self.user, &auth, &signed, scopes());
+        let claim = approve(&self.user, &auth, &signed, &scopes());
         let app_id = begun["appId"].as_str().unwrap();
         (text(app_id), text(&bytes_text(&claim)))
     }
