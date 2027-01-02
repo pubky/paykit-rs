@@ -83,6 +83,8 @@ pub(crate) struct World {
     pub(crate) shop: Paykit,
     /// The payment method of the payee's app.
     pub(crate) shop_rail: Arc<FakeRail>,
+    /// The store of the payee's app, to load it again.
+    pub(crate) shop_store: Arc<MemoryStore>,
     pub(crate) request: RequestRef,
 }
 
@@ -104,7 +106,8 @@ impl World {
         let mut wallet = join(&payer, env, config, pay, rail, Arc::clone(&timer)).await;
 
         let payee = signer("payee", &clock, &homeserver, &router);
-        let (mut shop, shop_rail) = shop(&payee, &router, timer).await;
+        let shop_store = Arc::new(MemoryStore::new());
+        let (mut shop, shop_rail) = shop(&payee, &shop_store, &router, timer).await;
         let request = ask_to_pay(&mut shop, &mut wallet).await;
         let world = Self {
             payer,
@@ -114,6 +117,7 @@ impl World {
             store,
             shop,
             shop_rail,
+            shop_store,
             request,
         };
         (world, wallet)
@@ -124,7 +128,8 @@ impl World {
     pub(crate) async fn another_shop(&self, name: &str, timer: Arc<dyn Timer>) -> Paykit {
         let (clock, homeserver) = (self.payer.clock(), self.payer.homeserver());
         let payee = signer(name, clock, homeserver, &self.router);
-        shop(&payee, &self.router, timer).await.0
+        let store = Arc::new(MemoryStore::new());
+        shop(&payee, &store, &self.router, timer).await.0
     }
 
     /// The payer's Dispatch.
@@ -308,13 +313,14 @@ pub(crate) fn approve(
     claim.plaintext()
 }
 
-/// The app of `payee`, which publishes its record at the Homeserver, and its payment method.
+/// The app of `payee` on `store`, which publishes its record at the Homeserver, and its payment method.
 async fn shop(
     payee: &TestSigner,
+    store: &Arc<MemoryStore>,
     router: &Arc<Router>,
     timer: Arc<dyn Timer>,
 ) -> (Paykit, Arc<FakeRail>) {
-    let env = payee.env_with(Arc::new(MemoryStore::new()), Arc::clone(router) as Arc<_>);
+    let env = payee.env_with(Arc::clone(store) as Arc<_>, Arc::clone(router) as Arc<_>);
     let clock = Arc::clone(payee.clock()) as Arc<dyn Clock>;
     let rail = Arc::new(FakeRail::with_clock(clock));
     let scopes = AppScopes::new().request();

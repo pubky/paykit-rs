@@ -10,13 +10,15 @@ use paykit_sdk::{
     PayOptions, PayeeActivity, PayeeStatus, PaymentEndpointIdentifier, PaymentEndpointPayload,
     PaymentReference, ReceiptDetails, ReceiptsOf, SentRequest, UnrequestedPayment,
 };
+use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::{Router, TestSigner, START_MS};
+use pubky_dispatch_core::ops::Position;
 
 use super::removed_app::code;
 use super::*;
 use crate::test_world::{
-    amount, draft, invite, received, recurring_draft, remove_app, send, world, World, BOLT11,
-    REQUEST,
+    amount, draft, invite, received, recurring_draft, remove_app, send, send_apart, world, World,
+    BOLT11, REQUEST,
 };
 use crate::testing::{no_dispatch, SlowDispatch};
 use crate::views::payee::PayeeActivityView;
@@ -29,7 +31,8 @@ struct Payee {
     signer: TestSigner,
     payer_signer: TestSigner,
     router: Arc<Router>,
-    runtime: TestRuntime,
+    store: Arc<MemoryStore>,
+    host: TestHost,
     payer: Paykit,
     /// The App ID of the payee's wallet.
     app: [u8; 16],
@@ -39,14 +42,14 @@ struct Payee {
 impl Payee {
     async fn new() -> Self {
         let host = TestHost::default();
-        let runtime = host.runtime.clone();
-        let (rail, timer) = (host.rail(), Arc::new(runtime.clone()));
+        let (rail, timer) = (host.rail(), Arc::new(host.runtime.clone()));
         let (world, payer) = World::new(Arc::clone(&rail) as Arc<_>, timer).await;
         let World {
             payee: signer,
             payer: payer_signer,
             router,
             mut shop,
+            shop_store: store,
             ..
         } = world;
         shop.send_apart(true);
@@ -54,11 +57,35 @@ impl Payee {
             signer,
             payer_signer,
             router,
-            runtime,
+            store,
+            host,
             payer,
             app: shop.app_id(),
             driver: Driver::start(shop, rail, no_dispatch()),
         }
+    }
+
+    /// Load the wallet again from its store, as a page does that was closed.
+    async fn reopen(&mut self) {
+        self.driver.close().await.unwrap();
+        let (store, router) = (Arc::clone(&self.store), Arc::clone(&self.router));
+        let env = self.signer.env_with(store as Arc<_>, router as Arc<_>);
+        self.driver = self.host.load(env, self.app).await;
+        send_apart(&self.driver).await;
+    }
+
+    /// Call `receive` a few times, and `flush` only where the README has a page call it that reads the
+    /// feed: after a report with another position than the one before, which is `last`. Tells how often.
+    async fn read_as_a_page(&self, last: &mut Position) -> usize {
+        let mut flushes = 0;
+        for _ in 0..4 {
+            let now = self.driver.receive().await.unwrap().report.cursor;
+            if std::mem::replace(last, now) != now {
+                self.driver.flush().await.unwrap();
+                flushes += 1;
+            }
+        }
+        flushes
     }
 
     /// Ask the payer for 0.002 btc.
@@ -74,7 +101,7 @@ impl Payee {
 
     /// What the payer receives once the tasks have run as far as they get.
     async fn payer_receives(&mut self) -> Vec<String> {
-        self.runtime.settled().await;
+        self.host.runtime.settled().await;
         received(&mut self.payer).await
     }
 }
@@ -118,6 +145,25 @@ async fn test_driver_request_kept_for_a_lost_dispatch_goes_once_after_the_next_r
     assert!(p.payer_receives().await.is_empty());
 }
 
+/// The rule of the README for a page that opened a wallet.
+#[tokio::test]
+async fn test_driver_request_kept_by_an_earlier_page_goes_once_with_a_receive_and_a_flush() {
+    let mut p = Payee::new().await;
+    p.router.remove(p.signer.origin());
+    let kept = p.send().await.unwrap().delivery;
+    assert!(matches!(kept, MessageDelivery::Kept { .. }), "{kept:?}");
+    p.reopen().await;
+    p.router
+        .add_dispatch(p.signer.origin(), p.signer.dispatch());
+    p.driver.receive().await.unwrap();
+    p.driver.flush().await.unwrap();
+    assert_eq!(p.payer_receives().await, [REQUEST]);
+    assert_eq!(p.listed().await.len(), 2);
+    p.driver.receive().await.unwrap();
+    p.driver.flush().await.unwrap();
+    assert!(p.payer_receives().await.is_empty());
+}
+
 #[tokio::test]
 async fn test_driver_request_that_fails_never_goes() {
     let mut p = Payee::new().await;
@@ -137,9 +183,9 @@ async fn test_driver_closing_during_a_send_tells_what_became_of_the_request() {
     let slow = SlowDispatch::before(&p.signer, &p.router);
     slow.held.store(true, Ordering::SeqCst);
     let (sent, behind) = (tokio::spawn(p.send()), tokio::spawn(p.send()));
-    p.runtime.settled().await;
+    p.host.runtime.settled().await;
     let closed = tokio::spawn(p.driver.close());
-    p.runtime.settled().await;
+    p.host.runtime.settled().await;
     // Nothing was made for the one that waited.
     assert!(matches!(behind.await.unwrap(), Err(WalletError::Closed)));
     assert!(!sent.is_finished());
@@ -267,11 +313,33 @@ async fn test_driver_list_goes_with_no_further_call() {
     assert!(p.payer_receives().await.is_empty());
 }
 
+/// What a `receive` queues by itself, as the renewal of a list in the second half of its 30 days, goes
+/// with the flush that the README asks for after one.
+#[tokio::test]
+async fn test_driver_list_renewed_by_a_receive_goes_with_the_flush_after_the_next_one() {
+    let mut p = Payee::new().await;
+    let published = p
+        .driver
+        .publish_list_to(p.payer.identity(), list("lnbc1one"));
+    published.await.unwrap();
+    let mut last = Position::default();
+    p.read_as_a_page(&mut last).await;
+    assert_eq!(p.payer_receives().await, [LIST]);
+    p.signer.clock().advance_ms(16 * 86_400_000);
+    p.read_as_a_page(&mut last).await;
+    assert_eq!(p.payer_receives().await, [LIST]);
+    // Reads that bring nothing ask for no flush.
+    assert_eq!(p.read_as_a_page(&mut last).await, 0);
+    assert!(p.payer_receives().await.is_empty());
+}
+
 /// What the docs of `publishListTo` and `withdrawListFrom` say of a call that failed.
 #[tokio::test]
 async fn test_driver_list_call_that_failed_still_goes_after_a_later_receive() {
     let mut p = Payee::new().await;
     let payer = p.payer.identity();
+    let mut last = Position::default();
+    p.read_as_a_page(&mut last).await;
     for shares in [true, false] {
         p.router.remove(p.signer.origin());
         let failed = if shares {
@@ -283,8 +351,7 @@ async fn test_driver_list_call_that_failed_still_goes_after_a_later_receive() {
         p.router
             .add_dispatch(p.signer.origin(), p.signer.dispatch());
         assert!(p.payer_receives().await.is_empty(), "shares: {shares}");
-        p.driver.receive().await.unwrap();
-        p.driver.flush().await.unwrap();
+        p.read_as_a_page(&mut last).await;
         assert_eq!(p.payer_receives().await, [LIST], "shares: {shares}");
     }
 }
@@ -314,7 +381,7 @@ async fn test_driver_list_calls_wait_for_no_contact() {
     slow.held.store(true, Ordering::SeqCst);
     let published = p.driver.publish_list_to(payer, list("lnbc1one"));
     published.await.unwrap();
-    p.runtime.settled().await;
+    p.host.runtime.settled().await;
     assert_eq!(slow.under_way.load(Ordering::SeqCst), 1);
     p.driver.withdraw_list_from(payer).await.unwrap();
     slow.held.store(false, Ordering::SeqCst);
@@ -333,7 +400,7 @@ async fn test_driver_list_that_never_left_is_withdrawn_with_nothing_sent() {
         p.send().await.unwrap();
         let published = p.driver.publish_list_to(payer, list("lnbc1one"));
         published.await.unwrap();
-        p.runtime.settled().await;
+        p.host.runtime.settled().await;
         if withdrawn {
             p.driver.withdraw_list_from(payer).await.unwrap();
         }
