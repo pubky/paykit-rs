@@ -415,6 +415,39 @@ fn test_errors_come_as_in_the_other_bindings() {
     }
 }
 
+/// The codes by which `paykit-ffi` takes an error as one that refuses the app. They are read from
+/// its source, as its `refuses_app` is its own.
+fn ffi_codes_refusing_the_app() -> BTreeSet<&'static str> {
+    let (_, method) = include_str!("../../paykit-ffi/src/error.rs")
+        .split_once("fn refuses_app(")
+        .expect("paykit-ffi has a `refuses_app`");
+    let (body, _) = method.split_once("\n    }\n").expect("the method ends");
+    // What is between two quotes is every second part.
+    body.split('"').skip(1).step_by(2).collect()
+}
+
+#[test]
+fn test_errors_that_refuse_the_app_are_those_of_the_other_bindings() {
+    let expected = ffi_codes_refusing_the_app();
+    assert_eq!(expected.len(), 5, "{expected:?}");
+    let mut refusing = BTreeSet::new();
+    for error in failures("reason") {
+        let error = WalletError::from(error);
+        let code = &error.failure().expect("a failure with a code").code;
+        assert_eq!(
+            error.refuses_app(),
+            expected.contains(code.as_str()),
+            "{code}"
+        );
+        if error.refuses_app() {
+            refusing.insert(code.clone());
+        }
+    }
+    // Each of them was there to be told apart.
+    assert!(refusing.iter().eq(&expected), "{refusing:?}");
+    assert!(!WalletError::Closed.refuses_app());
+}
+
 #[test]
 fn test_errors_not_joined_and_bare_store_failures_come_as_in_the_other_bindings() {
     let not_joined = || AppError::Refused(AppRefusal::NotJoined);

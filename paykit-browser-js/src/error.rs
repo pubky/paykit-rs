@@ -138,6 +138,27 @@ impl WalletError {
         }
     }
 
+    /// Whether the failure says that this app was removed, or that the Dispatch or its client no
+    /// longer takes it, as after a removal, but also for other reasons (Dispatch wire 7.2).
+    pub fn refuses_app(&self) -> bool {
+        self.failure().is_some_and(|failure| {
+            matches!(
+                failure.code.as_str(),
+                "app_removed"
+                    | "gone"
+                    | "not_current"
+                    | "dispatch_not_current"
+                    | "dispatch_cert_expired"
+            )
+        })
+    }
+
+    /// Whether the identity's signer removed this app.
+    pub(crate) fn is_app_removed(&self) -> bool {
+        self.failure()
+            .is_some_and(|failure| failure.code == "app_removed")
+    }
+
     /// This error of a step before the call wrote, sent or kept anything, such as a read: one
     /// that leaves open what that step's own request did comes as `NotSent`, since the call did
     /// nothing.

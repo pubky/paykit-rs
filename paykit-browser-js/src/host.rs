@@ -10,6 +10,7 @@ use paykit_browser::send::run_local;
 use paykit_browser::timer::JsTimer;
 use paykit_sdk::Timer;
 use pubky_dispatch_client::transport::BoxFuture;
+use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
@@ -24,7 +25,14 @@ pub use environment::{app_env, config, open_store, wrapping_key};
 pub use homeserver::JsHomeserver;
 pub use method::host_rail;
 
-/// The worker's timer and event loop.
+#[wasm_bindgen]
+extern "C" {
+    // A global in a worker, which has no `window`.
+    #[wasm_bindgen(js_namespace = performance, js_name = now)]
+    fn performance_now() -> f64;
+}
+
+/// The worker's timer, event loop and monotonic clock.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WorkerRuntime;
 
@@ -35,6 +43,11 @@ impl Timer for WorkerRuntime {
 }
 
 impl Runtime for WorkerRuntime {
+    fn monotonic_ms(&self) -> u64 {
+        // Counted from the worker's start. The cast drops the fraction.
+        performance_now() as u64
+    }
+
     fn spawn(&self, task: BoxFuture<'static, ()>) {
         wasm_bindgen_futures::spawn_local(task);
     }

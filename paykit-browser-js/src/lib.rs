@@ -8,11 +8,18 @@
 //!   and Kotlin bindings (`paykit-ffi`);
 //! - [`input`]: how IDs, amounts and whole numbers are written in JavaScript;
 //! - [`enrollment`]: an app's request, its approval and its join, kept in the host's store;
-//! - [`driver`]: the one owner of a wallet, which runs the page's calls in their order;
+//! - [`driver`]: the one owner of a wallet, which runs the page's calls in their order, and its
+//!   requests to other people's servers in tasks beside them;
+//! - [`feed`]: the loop that waits on the feed beside the calls, and hands the host what it reads;
 //! - [`method`]: the host's payment method as the SDK's `Rail`, which never lets a payment that
 //!   may still be made be made again;
+//! - [`payment`]: what a call that pays answers;
 //! - [`store`]: waiting for a store that another tab or worker still holds;
-//! - [`runtime`]: the worker's timer and tasks, and how long a call to the host may take.
+//! - [`runtime`]: the worker's timer, clock and tasks, and how long a call to the host may take.
+//!
+//! Once a wallet has a driver, its messages are sent and its senders looked up with no further call.
+//! The host runs [`Driver::follow_feed`](driver::Driver::follow_feed) to receive. It stores the
+//! events of each read, and acknowledges them when the docs there say: the loop never does.
 //!
 //! `host`, on `wasm32-unknown-unknown` only, joins them to what the host gives in JavaScript: its
 //! Homeserver reader, its payment method and its choice of wrapping key.
@@ -33,11 +40,14 @@
 pub mod driver;
 pub mod enrollment;
 pub mod error;
+pub mod feed;
 mod flights;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub mod host;
 pub mod input;
 pub mod method;
+pub mod payment;
+mod peer_work;
 pub mod runtime;
 pub mod store;
 #[cfg(test)]

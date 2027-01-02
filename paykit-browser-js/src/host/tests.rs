@@ -2,11 +2,12 @@
 //! promises, timers and a secure random generator, but no durable store: opening one is for a
 //! browser.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use paykit_browser::store::WrappingKey;
 use paykit_sdk::{
-    AttemptId, CandidateId, EndpointSource, PaidFor, PayOptions, PayOutcome, PaymentAmount,
+    AttemptId, CandidateId, EndpointSource, PaidFor, PayOutcome, PaymentAmount,
     PaymentEndpointCandidate, PaymentEndpointIdentifier, PaymentEndpointPayload, Rail, RailError,
     RailOutcome, RequestStatus, SettlementAnswer,
 };
@@ -18,9 +19,10 @@ use wasm_bindgen_test::wasm_bindgen_test;
 use super::homeserver::MAX_FILE_BYTES;
 use super::*;
 use crate::driver::Driver;
+use crate::feed::FeedEnd;
 use crate::input::{self, pubky_id_text};
 use crate::method::HostRail;
-use crate::test_world::{World, BOLT11, PAYLOAD};
+use crate::test_world::{self, received, World, BOLT11, PAYLOAD};
 
 /// The value of a JavaScript expression.
 fn js(expression: &str) -> JsValue {
@@ -471,19 +473,8 @@ async fn payer(members: &str) -> (World, Driver) {
 }
 
 async fn pay(world: &World, driver: &Driver) -> PayOutcome {
-    let request = world.request;
-    let paid = driver.pay(
-        move |wallet| {
-            Box::pin(async move {
-                let paid = wallet.pay_request(&request, PayOptions::default()).await;
-                Ok(paid.outcome?)
-            })
-        },
-        |wallet, attempt, _| {
-            Box::pin(async move { wallet.payment_outcome(&attempt).await.ok().flatten() })
-        },
-    );
-    paid.await.unwrap()
+    let paid = test_world::pay(driver, world.request).await;
+    paid.unwrap().outcome.unwrap()
 }
 
 #[wasm_bindgen_test]
@@ -500,7 +491,7 @@ async fn test_host_method_pays_a_request_of_the_sdk() {
         panic!("{outcome:?}");
     };
     let request = world.request;
-    let status = driver.call(move |wallet| {
+    let status = driver.read(move |wallet| {
         Box::pin(async move { Ok((wallet.identity(), wallet.request(&request).await?.status)) })
     });
     let (payer, status) = status.await.unwrap();
@@ -530,6 +521,54 @@ async fn test_host_method_throwing_from_pay_leaves_the_payment_open() {
     let outcome = pay(&world, &driver).await;
     assert_no_host_text(&outcome);
     assert!(matches!(outcome, PayOutcome::Pending { .. }), "{outcome:?}");
+}
+
+#[wasm_bindgen_test]
+async fn test_host_worker_sends_a_message_with_no_further_call() {
+    let rail = Arc::new(rail("{}"));
+    let (mut world, mut wallet) =
+        World::new(Arc::clone(&rail) as Arc<_>, Arc::new(WorkerRuntime)).await;
+    wallet.send_apart(true);
+    let driver = Driver::start(wallet, rail);
+    test_world::reject(&driver, world.request).await.unwrap();
+    for _ in 0..100 {
+        WorkerRuntime.sleep(1).await;
+        if received(&mut world.shop).await == [test_world::REJECTION] {
+            return;
+        }
+    }
+    panic!("nothing was sent");
+}
+
+#[wasm_bindgen_test]
+async fn test_host_monotonic_clock_goes_on_while_the_wall_clock_is_set_back() {
+    let mut last = WorkerRuntime.monotonic_ms();
+    js("globalThis.wallClock = Date.now");
+    js("Date.now = () => 0");
+    let begun = last;
+    for _ in 0..5 {
+        WorkerRuntime.sleep(2).await;
+        let now = WorkerRuntime.monotonic_ms();
+        assert!(now > last, "{now} after {last}");
+        last = now;
+    }
+    js("Date.now = globalThis.wallClock");
+    // Each sleep is two milliseconds, and a reading drops less than one.
+    assert!(last - begun >= 9, "{begun} to {last}");
+}
+
+#[wasm_bindgen_test]
+async fn test_host_worker_follows_the_feed_until_it_is_stopped() {
+    let (_world, driver) = payer("{}").await;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let read = Arc::clone(&reads);
+    // The Dispatch ends every wait at once, so the loop is in a pause by then.
+    let followed = driver.follow_feed(WorkerRuntime.sleep(50), move |given| {
+        read.fetch_add(usize::from(given.is_ok()), Ordering::SeqCst);
+        async { true }
+    });
+    assert_eq!(followed.await.unwrap(), FeedEnd::Stopped);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
 }
 
 #[wasm_bindgen_test]

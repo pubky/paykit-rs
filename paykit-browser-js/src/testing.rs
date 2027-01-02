@@ -1,21 +1,23 @@
 //! What the native tests of several modules share.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_channel::oneshot;
 use paykit_sdk::rail::ProofCheck;
 use paykit_sdk::{
-    AttemptId, EndpointSelection, PaymentAmount, PaymentEndpointCandidate,
-    PaymentEndpointIdentifier, PaymentEndpointPayload, RailDeclaration, RailError, RailOutcome,
-    RailPaid, RailPayment, Timer,
+    AppEnv, AttemptId, EndpointSelection, Paykit, PaykitConfig, PaymentAmount,
+    PaymentEndpointCandidate, PaymentEndpointIdentifier, PaymentEndpointPayload, RailDeclaration,
+    RailError, RailOutcome, RailPaid, RailPayment, Timer,
 };
-use pubky_dispatch_client::clock::TestClock;
-use pubky_dispatch_client::testing::START_MS;
-use pubky_dispatch_client::transport::BoxFuture;
+use pubky_dispatch_client::app::HomeserverReader;
+use pubky_dispatch_client::clock::{Clock, TestClock};
+use pubky_dispatch_client::testing::{Router, TestSigner, START_MS};
+use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 use serde_json::{Map, Value};
 
-use crate::flights::{Answer, Flights};
+use crate::driver::Driver;
+use crate::flights::{Answer, AppId, Flights};
 use crate::method::{EndpointSupport, HostRail, PaymentMethod};
 use crate::runtime::Runtime;
 use crate::test_world::BOLT11;
@@ -47,6 +49,10 @@ impl Timer for TestRuntime {
 }
 
 impl Runtime for TestRuntime {
+    fn monotonic_ms(&self) -> u64 {
+        self.0.now_ms()
+    }
+
     fn spawn(&self, task: BoxFuture<'static, ()>) {
         tokio::spawn(task);
     }
@@ -213,10 +219,126 @@ impl TestHost {
         Arc::new(rail.with_flights(self.flights.clone()))
     }
 
+    /// Load the wallet of `app` from the store of `env`, and give it a driver.
+    pub(crate) async fn load(&self, env: AppEnv, app: AppId) -> Driver {
+        let rail = self.rail();
+        let loaded = Paykit::load(
+            env,
+            PaykitConfig::default(),
+            app,
+            Arc::clone(&rail) as Arc<_>,
+            Arc::new(self.runtime.clone()),
+        );
+        Driver::start(Box::pin(loaded).await.unwrap(), rail)
+    }
+
     /// Have the latest `pay` answer, and let the wallet act on it.
     pub(crate) async fn answer(&self, answer: Answer) {
         self.method.answer(answer);
         self.runtime.settled().await;
+    }
+}
+
+/// Homeservers that answer no read of one identity's files while they are held.
+pub(crate) struct SlowHomeserver {
+    inner: Arc<dyn HomeserverReader>,
+    identity: [u8; 32],
+    held: AtomicBool,
+    asked: AtomicUsize,
+}
+
+impl SlowHomeserver {
+    /// One before that of `env`, which holds the reads of `identity`, and what a wallet that
+    /// reads there runs on.
+    pub(crate) fn before(env: AppEnv, identity: [u8; 32]) -> (Arc<Self>, AppEnv) {
+        let slow = Arc::new(Self {
+            inner: Arc::clone(&env.homeserver),
+            identity,
+            held: AtomicBool::new(true),
+            asked: AtomicUsize::new(0),
+        });
+        let homeserver = Arc::clone(&slow) as Arc<_>;
+        (slow, AppEnv { homeserver, ..env })
+    }
+
+    pub(crate) fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn answer(&self) {
+        self.held.store(false, Ordering::SeqCst);
+    }
+}
+
+impl HomeserverReader for SlowHomeserver {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+        limit_ms: Option<u64>,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        Box::pin(async move {
+            if identity == self.identity {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                while self.held.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+            }
+            self.inner.get(identity, path, limit_ms).await
+        })
+    }
+}
+
+/// A Dispatch that answers nothing while it is held.
+pub(crate) struct SlowDispatch {
+    inner: Arc<dyn Transport>,
+    pub(crate) held: AtomicBool,
+    /// Whether a request panics, as one of the host's code may.
+    pub(crate) panics: AtomicBool,
+    pub(crate) asked: AtomicUsize,
+    pub(crate) under_way: AtomicUsize,
+}
+
+impl SlowDispatch {
+    /// One before that of `signer`, not held yet.
+    pub(crate) fn before(signer: &TestSigner, router: &Router) -> Arc<Self> {
+        let slow = Arc::new(Self {
+            inner: signer.dispatch().transport(),
+            held: AtomicBool::new(false),
+            panics: AtomicBool::new(false),
+            asked: AtomicUsize::new(0),
+            under_way: AtomicUsize::new(0),
+        });
+        router.add(signer.origin(), Arc::clone(&slow) as Arc<_>);
+        slow
+    }
+}
+
+/// Notes the end of a request, also of one that is dropped.
+struct UnderWay<'a>(&'a AtomicUsize);
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Transport for SlowDispatch {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        Box::pin(async move {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            self.under_way.fetch_add(1, Ordering::SeqCst);
+            let _under_way = UnderWay(&self.under_way);
+            assert!(!self.panics.load(Ordering::SeqCst), "the host panics");
+            while self.held.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+            self.inner.send(request).await
+        })
     }
 }
 
