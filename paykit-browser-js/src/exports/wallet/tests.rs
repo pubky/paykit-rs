@@ -2,8 +2,8 @@
 
 use js_sys::Reflect;
 use paykit_sdk::{
-    payload_hash, AppScopes, PaykitError, PaymentDoubt, PaymentEndpointPayload, Timer,
-    MAX_OPEN_REQUESTS_PER_SENDER,
+    payload_hash, AppScopes, PaykitConfig, PaykitError, PaymentDoubt, PaymentEndpointPayload,
+    Timer, MAX_OPEN_REQUESTS_PER_SENDER,
 };
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::{Seeds, TestIdentity};
@@ -426,7 +426,14 @@ async fn test_exports_contact_changes_need_the_scope_to_manage_contacts() {
     let rail = Arc::new(rail("{}"));
     let pay_only = AppScopes::new().pay();
     let timer = Arc::new(WorkerRuntime);
-    let joined = join(&user, env, pay_only, Arc::clone(&rail) as Arc<_>, timer);
+    let joined = join(
+        &user,
+        env,
+        PaykitConfig::default(),
+        pay_only,
+        Arc::clone(&rail) as Arc<_>,
+        timer,
+    );
     let driver = Driver::start(in_time(joined).await, rail);
     let wallet = JsWallet::new(driver).into();
     let one = someone("one");

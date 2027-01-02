@@ -16,6 +16,7 @@ use crate::host::tests::js;
 use crate::input::{bytes_text, pubky_id_text};
 use crate::test_world::{
     may_be_paid, priced_draft, received, say_it_failed, send, World, BOLT11, PAYLOAD,
+    PUBLIC_PAYLOAD,
 };
 
 /// What the payment method answers once it paid.
@@ -29,14 +30,15 @@ const PAGE: &str = "
     const { handoffs } = globalThis;
 ";
 
-/// A wallet whose payment method answers a payment with `pay`, and has `members` too.
+/// A wallet whose payment method answers a payment, which it is given, with `pay`, and has `members`
+/// too.
 async fn paying(pay: &str, members: &str) -> (World, Driver) {
     js("globalThis.handoffs = []");
     let members = format!(
         "{{
-            pay: ({{ attemptId }}) => {{
-                globalThis.handoffs.push(attemptId);
-                return ({pay})();
+            pay: (payment) => {{
+                globalThis.handoffs.push(payment.attemptId);
+                return ({pay})(payment);
             }},
             ...{members}
         }}"
@@ -297,18 +299,66 @@ async fn test_exports_confirmation_of_one_refusal_lifts_no_other() {
     assert_eq!(told, json!([["transfer", "blocked"], 0, "Paid", 1]));
 }
 
+/// A wallet with a request that names no endpoint, of a payee with the public endpoint
+/// [`PUBLIC_PAYLOAD`]. The page finds the payload that its payment method was given in `paidTo`.
+async fn asked_for_any_endpoint() -> (World, JsValue) {
+    let pays = format!("({{ payload }}) => {{ globalThis.paidTo = payload; return {PAID}; }}");
+    let (mut world, driver) = paying(&pays, "{}").await;
+    in_time(world.ask_for_any_endpoint()).await;
+    in_time(driver.receive()).await.unwrap();
+    (world, page(driver))
+}
+
 #[wasm_bindgen_test]
 async fn test_exports_destination_is_paid_by_the_public_endpoints_it_was_previewed_with() {
-    let (world, wallet) = wallet().await;
+    let (world, wallet) = asked_for_any_endpoint().await;
     let told = on_page(
         &world,
         &wallet,
         "const [shown] = await w.requestDestinationPreview(id, { publicEndpoints: true });
+        // The payee gave the wallet no endpoint in private.
+        const asPrivate = { ...shown, publicEndpoints: false };
+        const error = await refused(w.payRequest(id, named(asPrivate)));
+        const unpaid = handoffs.length;
         const { outcome } = await w.payRequest(id, named(shown));
-        return [shown.publicEndpoints, outcome.kind, handoffs.length];",
+        return [shown.payload, shown.publicEndpoints, error.code, unpaid, outcome.kind, paidTo,
+            handoffs.length];",
     )
     .await;
-    assert_eq!(told, json!([true, "Paid", 1]));
+    let expected = json!([
+        PUBLIC_PAYLOAD,
+        true,
+        "waiting_for_list",
+        0,
+        "Paid",
+        PUBLIC_PAYLOAD,
+        1
+    ]);
+    assert_eq!(told, expected);
+}
+
+#[wasm_bindgen_test]
+async fn test_exports_payee_its_dispatch_does_not_confirm_is_paid_once_the_user_says_so() {
+    let (world, wallet) = asked_for_any_endpoint().await;
+    world.lose_payee_dispatch();
+    let told = on_page(
+        &world,
+        &wallet,
+        "const choices = { publicEndpoints: true };
+        const goesOn = { unconfirmedIdentity: true };
+        const errors = [await refused(w.requestDestinationPreview(id, choices))];
+        const [shown] = await w.requestDestinationPreview(id, { ...choices, ...goesOn });
+        // What the user said for the preview doesn't count for the payment.
+        errors.push(await refused(w.payRequest(id, named(shown))));
+        const unpaid = handoffs.length;
+        const { outcome } = await w.payRequest(id, { ...named(shown), ...goesOn });
+        return [errors.map(({ code, refusal }) => [code, refusal.code, refusal.ref]), unpaid,
+            outcome.kind, paidTo, handoffs.length];",
+    )
+    .await;
+    let unconfirmed = json!(["identity_unconfirmed", "identity_unconfirmed", null]);
+    let expected = json!([[unconfirmed, unconfirmed], 0, "Paid", PUBLIC_PAYLOAD, 1]);
+    assert_eq!(told, expected);
 }
 
 #[wasm_bindgen_test]

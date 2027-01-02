@@ -22,7 +22,9 @@ use paykit_sdk::{
 use paykit_sdk::{PayOptions, PayResult, PaymentMode, RequestStatus, UnrequestedPayment};
 #[cfg(not(target_arch = "wasm32"))]
 use pubky_dispatch_client::app::EventId;
-use pubky_dispatch_client::app::{AppEvent, UserConfirmed};
+#[cfg(target_arch = "wasm32")]
+use pubky_dispatch_client::app::DOC_CACHE_MS;
+use pubky_dispatch_client::app::{AppConfig, AppEvent, UserConfirmed};
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{Fault, FaultStore, MemoryStore};
 #[cfg(not(target_arch = "wasm32"))]
@@ -53,6 +55,9 @@ pub(crate) const REJECTION: &str = "paykit.payment_request_rejection";
 /// The endpoint the request is paid to.
 pub(crate) const BOLT11: &str = "btc-lightning-bolt11";
 pub(crate) const PAYLOAD: &str = "lnbc1invoice";
+/// The one public endpoint of the payee, once it publishes it ([`World::ask_for_any_endpoint`]).
+#[cfg(target_arch = "wasm32")]
+pub(crate) const PUBLIC_PAYLOAD: &str = "lnbc1public";
 
 /// What a signer knows of Paykit: the scopes an approval carries keys for.
 pub(crate) fn paykit_spec() -> ProtocolSpec {
@@ -89,7 +94,8 @@ impl World {
         let store = Arc::new(FaultStore::new(Arc::new(MemoryStore::new()), Fault::None));
         let env = payer.env_with(Arc::clone(&store) as Arc<_>, Arc::clone(&router) as Arc<_>);
         let pay = AppScopes::new().pay().manage_contacts();
-        let mut wallet = join(&payer, env, pay, rail, Arc::clone(&timer)).await;
+        let config = PaykitConfig::default();
+        let mut wallet = join(&payer, env, config, pay, rail, Arc::clone(&timer)).await;
 
         let payee = signer("payee", &clock, &homeserver, &router);
         let (mut shop, shop_rail) = shop(&payee, &router, timer).await;
@@ -169,6 +175,28 @@ impl World {
         let details = details.with_maybe_credited_confirmed(UserConfirmed::new());
         let receipt = Box::pin(self.shop.confirm_payment_with(&record, details)).await;
         assert!(receipt.unwrap().is_some());
+    }
+
+    /// Have the payee publish [`PUBLIC_PAYLOAD`], and then ask for 0.001 btc with no endpoint named.
+    /// The world's request is that one from now on, once the wallet receives it.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn ask_for_any_endpoint(&mut self) {
+        let endpoint = PaymentEndpointIdentifier::new(BOLT11).unwrap();
+        let payload = PaymentEndpointPayload::new(PUBLIC_PAYLOAD).unwrap();
+        let published = Box::pin(self.shop.set_public_endpoint(endpoint, payload)).await;
+        published.unwrap();
+        let mut draft = draft(amount("btc", "0.001"));
+        draft.destination = RequestDestination::Any;
+        let payer = self.payer.identity().public();
+        self.request = send(&mut self.shop, payer, draft).await;
+    }
+
+    /// The payee's Dispatch can't be reached, and what the wallet knows of the payee's apps is too
+    /// old to pay a public endpoint by.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn lose_payee_dispatch(&self) {
+        self.router.remove(self.payee.origin());
+        self.payer.clock().advance_ms(DOC_CACHE_MS);
     }
 
     /// The Dispatch takes the payer's `app` no more, and nothing says that it was removed.
@@ -262,7 +290,7 @@ pub(crate) fn approve(
     claim.plaintext()
 }
 
-/// The app of `payee`, and its payment method.
+/// The app of `payee`, which publishes its record at the Homeserver, and its payment method.
 async fn shop(
     payee: &TestSigner,
     router: &Arc<Router>,
@@ -272,7 +300,19 @@ async fn shop(
     let clock = Arc::clone(payee.clock()) as Arc<dyn Clock>;
     let rail = Arc::new(FakeRail::with_clock(clock));
     let scopes = AppScopes::new().request();
-    let shop = join(payee, env, scopes, Arc::clone(&rail) as Arc<_>, timer).await;
+    let config = PaykitConfig::default().with_app(AppConfig {
+        publishes_record: true,
+        ..AppConfig::default()
+    });
+    let shop = join(
+        payee,
+        env,
+        config,
+        scopes,
+        Arc::clone(&rail) as Arc<_>,
+        timer,
+    )
+    .await;
     (shop, rail)
 }
 
@@ -421,6 +461,7 @@ pub(crate) async fn acknowledge(driver: &Driver, last: EventId) {
 pub(crate) async fn join(
     signer: &TestSigner,
     env: AppEnv,
+    config: PaykitConfig,
     scopes: AppScopes,
     rail: Arc<dyn Rail>,
     timer: Arc<dyn Timer>,
@@ -433,7 +474,7 @@ pub(crate) async fn join(
     let name = format!("app {}", JOINED.fetch_add(1, Ordering::Relaxed));
     let keys = signer.identity().app_keys(&name);
     let request = signer.approve(&keys, &spec).unwrap();
-    let joined = Paykit::join(env, PaykitConfig::default(), request, rail, timer);
+    let joined = Paykit::join(env, config, request, rail, timer);
     let mut app = Box::pin(joined).await.unwrap();
     Box::pin(app.receive(None)).await.unwrap();
     app
