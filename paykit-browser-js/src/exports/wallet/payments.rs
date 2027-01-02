@@ -245,10 +245,12 @@ impl JsWallet {
     /// Acknowledge `outcome` once the host has stored it. It doesn't come again. A later outcome of
     /// the same attempt does, such as `Paid` after `Pending`.
     ///
-    /// Pass back what the wallet gave, with every member as it was, and never build one. The wallet
-    /// refuses what it never writes, such as an outcome without its `proofMessageId`, or whose `paid`
-    /// doesn't fit its `kind`, as `InvalidInput` for `outcome`. But it can't tell an outcome it
-    /// didn't give from one acknowledged before: this resolves then too, and acknowledges nothing.
+    /// Pass back only what the wallet gave, with every member as it was, and never build one. The
+    /// wallet refuses what it never writes, such as an outcome without its `proofMessageId`, or whose
+    /// `paid` doesn't fit its `kind`, as `InvalidInput` for `outcome`. But it can't tell every outcome
+    /// it didn't give, and this resolves then too. If a made-up one says more than what the wallet has
+    /// of that payment, such as `PaidUnreported` of a pending one, the wallet keeps it as
+    /// acknowledged. It can then hide how the payment really ended: a later `Failed` never comes.
     #[wasm_bindgen(js_name = acknowledgePaymentOutcome)]
     pub fn acknowledge_payment_outcome(&self, outcome: &JsValue) -> Promise {
         let call = input::payment_outcome(&json(outcome))

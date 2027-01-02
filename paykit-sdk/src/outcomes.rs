@@ -402,7 +402,9 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// Returns a store error if local state cannot be read or committed.
+    /// [`Refusal::Usage`], with nothing written, for an `outcome` to keep that no call returns: a
+    /// [`PayOutcome::Failed`] with an empty reason. A store error if local state cannot be read or
+    /// committed.
     pub async fn acknowledge_payment_outcome(&mut self, outcome: &PayOutcome) -> Result<()> {
         let attempt_id = outcome.attempt_id();
         let outcome_key = key::payment_outcome(&attempt_id);
@@ -430,6 +432,11 @@ impl Paykit {
             .await?
             .is_some()
         {
+            // The caller's own outcome may be the one kept now. Every list of outcomes would fail
+            // on one that doesn't read, so it is refused here, as the caller's input.
+            kept.outcome.check().map_err(|_| {
+                Refusal::Usage("Paykit spec 7.2: a failed outcome needs its reason".into())
+            })?;
             kept.acknowledged = true;
             tx.put(&outcome_key, &kept)?;
         } else {

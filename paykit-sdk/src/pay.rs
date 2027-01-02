@@ -834,7 +834,7 @@ pub enum PayOutcome {
     Failed {
         /// The attempt.
         attempt_id: AttemptId,
-        /// Why, without content.
+        /// Why, without content. Never empty in an outcome the SDK gives.
         reason: String,
     },
     /// Nothing yet: the attempt stays open until the payment method reports (Paykit spec
@@ -1933,6 +1933,17 @@ pub(crate) fn failed_read(error: AppError) -> PaykitError {
 const METHOD_FAILED: &str = "the payment method reported a failure";
 /// The reason of a failed outcome written for an attempt no payment started for.
 const NO_PAYMENT_STARTED: &str = "Paykit spec 7.2: no payment started";
+
+/// The reason returned for an attempt the host or its provider ended before any payment started:
+/// the `given` one, and for an empty one the text the kept outcome has. A `Failed` with an empty
+/// reason is never kept ([`crate::outcomes::StoredOutcome::check`]), so none is returned either.
+fn reason_or_kept(given: String) -> String {
+    if given.is_empty() {
+        NO_PAYMENT_STARTED.to_owned()
+    } else {
+        given
+    }
+}
 
 /// The reason of a failed outcome for an attempt its user resolved as failed.
 const USER_FAILED: &str = "the user resolved it as failed";
@@ -8463,7 +8474,7 @@ impl Paykit {
                         .map(|outcome| match outcome {
                             PayOutcome::Failed { attempt_id, .. } => PayOutcome::Failed {
                                 attempt_id,
-                                reason: why,
+                                reason: reason_or_kept(why),
                             },
                             other => other,
                         })
@@ -8736,6 +8747,7 @@ impl Paykit {
         if let Some(answer) = staged_answer(&entry)? {
             return Ok(answer);
         }
+        let reason = reason_or_kept(reason);
         entry.end_unfunded();
         let by = entry.started_by();
         match self.attempt_state(&entry).await? {
@@ -8759,11 +8771,6 @@ impl Paykit {
             None => {
                 entry.end_before_the_call();
                 entry.enter_stage(Stage::Abandoned);
-                let reason = if reason.is_empty() {
-                    NO_PAYMENT_STARTED.to_owned()
-                } else {
-                    reason
-                };
                 let outcome = PayOutcome::Failed { attempt_id, reason };
                 let mut tx = state::Tx::default();
                 tx.extend(self.journal_write(&entry)?);

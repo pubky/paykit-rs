@@ -163,8 +163,9 @@ pub fn held_request(reference: &str, refusals: &Refusals) -> Result<HeldRequest,
 /// # Errors
 ///
 /// [`WalletError::InvalidInput`] naming `attemptId` or `record` for a text that is none, and
-/// `outcome` for anything else no wallet writes, such as a member left out or a `paid` that doesn't
-/// fit the `kind`, and for `Other`, which doesn't say what to acknowledge.
+/// `outcome` for anything else no wallet writes, such as a member left out, a `paid` that doesn't
+/// fit the `kind` or a failure with an empty `reason`, and for `Other`, which doesn't say what to
+/// acknowledge.
 pub fn payment_outcome(json: &str) -> Result<PayOutcome, WalletError> {
     use PaymentOutcomeCase as Case;
     let id = |text: String| attempt_id(&text);
@@ -176,6 +177,7 @@ pub fn payment_outcome(json: &str) -> Result<PayOutcome, WalletError> {
             proof_message_id,
         } => PayOutcome::paid(id(attempt_id)?, proof_message_id),
         Case::PaidUnreported { attempt_id } => PayOutcome::paid_unreported(id(attempt_id)?),
+        Case::Failed { reason, .. } if reason.is_empty() => return Err(invalid("outcome")),
         Case::Failed { attempt_id, reason } => PayOutcome::failed(id(attempt_id)?, reason),
         Case::Pending { attempt_id } => PayOutcome::pending(id(attempt_id)?),
         Case::Uncertain { attempt_id } => PayOutcome::uncertain(id(attempt_id)?),
@@ -189,8 +191,9 @@ pub fn payment_outcome(json: &str) -> Result<PayOutcome, WalletError> {
         Case::Resolved { attempt_id } => PayOutcome::resolved(id(attempt_id)?),
         Case::Other { .. } => return Err(invalid("outcome")),
     };
-    // The wallet can't tell that it has no such outcome: it would acknowledge nothing, and the page
-    // would take it for done.
+    // The wallet can't tell that it gave no such outcome. It would acknowledge nothing, or keep this
+    // one as acknowledged, if it says more than the one it has of the attempt. That could hide how
+    // the payment really ended.
     let as_given = serde_json::to_value(PaymentOutcomeView::from(outcome.clone()));
     if as_given.ok() != Some(given) {
         return Err(invalid("outcome"));

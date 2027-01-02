@@ -231,6 +231,42 @@ async fn test_staged_commit_refused_fails_attempt_without_releasing_acceptance()
 }
 
 #[tokio::test]
+async fn test_staged_failure_without_a_text_is_told_as_it_is_kept() {
+    // The host or its provider ends the attempt and gives no text, in the commit stage or later.
+    // The outcome returned has the reason of the one kept, so the host can store and acknowledge
+    // it.
+    for refuses_at_once in [true, false] {
+        let w = World::new();
+        let (mut wallet, _shop, request) = received_request(&w, "0.03").await;
+        let staged = wallet.pay_request_staged(&request, PayOptions::default(), |_| async move {
+            if refuses_at_once {
+                CommitOutcome::Refused(String::new())
+            } else {
+                CommitOutcome::Pending
+            }
+        });
+        let mut outcome = staged.await.outcome.unwrap();
+        if !refuses_at_once {
+            let attempt = outcome.attempt_id();
+            let failed = wallet.fail_staged_attempt(attempt, String::new());
+            outcome = failed.await.unwrap();
+        }
+        let PayOutcome::Failed { reason, .. } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(!reason.is_empty());
+        assert_eq!(
+            wallet.payment_outcomes().await.unwrap(),
+            [outcome.clone()],
+            "refused at once: {refuses_at_once}"
+        );
+        wallet.acknowledge_payment_outcome(&outcome).await.unwrap();
+        assert_eq!(wallet.payment_outcomes().await.unwrap(), []);
+        assert_eq!(wallet.resume_payments().await.unwrap(), []);
+    }
+}
+
+#[tokio::test]
 async fn test_staged_commit_pending_holds_open_across_resume_then_fails_cleanly() {
     let w = World::new();
     let (mut wallet, mut shop, request) = received_request(&w, "0.04").await;

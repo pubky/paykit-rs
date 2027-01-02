@@ -4299,6 +4299,42 @@ async fn test_outcome_reported_by_resume_is_not_reported_again_by_reconcile() {
 }
 
 #[tokio::test]
+async fn test_outcome_that_would_not_read_is_refused_and_the_others_still_list() {
+    // A more conclusive outcome than the one kept is kept as acknowledged, as one its call
+    // couldn't keep. Without its reason a failure wouldn't read again, and no list would.
+    let w = World::new();
+    let (mut wallet, mut shop, first) = received_request(&w, "1").await;
+    let second = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let mut pending = Vec::new();
+    for request in [first, second] {
+        w.rail.next(Behaviour::Hang);
+        let paid = wallet.pay_request(&request, PayOptions::default()).await;
+        pending.push(paid.outcome.unwrap().attempt_id());
+    }
+    let listed = wallet.payment_outcomes().await.unwrap();
+    assert_eq!(listed.len(), 2);
+
+    let failed = |reason: &str| PayOutcome::failed(pending[0], reason.into());
+    let refused = wallet.acknowledge_payment_outcome(&failed("")).await;
+    let refused = refused.unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::Usage(_))),
+        "{refused:?}"
+    );
+    assert_eq!(wallet.payment_outcomes().await.unwrap(), listed);
+    assert_eq!(wallet.resume_payments().await.unwrap().len(), 2);
+
+    wallet
+        .acknowledge_payment_outcome(&failed("no route"))
+        .await
+        .unwrap();
+    let waiting = wallet.payment_outcomes().await.unwrap();
+    let waiting: Vec<_> = waiting.iter().map(PayOutcome::attempt_id).collect();
+    assert_eq!(waiting, [pending[1]]);
+}
+
+#[tokio::test]
 async fn test_outcome_survives_restart_before_host_acknowledges() {
     let w = World::new();
     let local_store = store();

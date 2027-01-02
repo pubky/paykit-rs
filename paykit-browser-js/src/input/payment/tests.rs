@@ -480,7 +480,11 @@ fn test_payment_outcome_refuses_what_no_wallet_gives() {
     let attempt = bytes_text(&ATTEMPT);
     let of_kind = |kind| json!({"kind": kind, "attemptId": attempt, "paid": "Maybe"});
     assert!(payment_outcome(&of_kind("Pending").to_string()).is_ok());
+    let failed =
+        |reason| json!({"kind": "Failed", "attemptId": attempt, "reason": reason, "paid": "No"});
+    assert!(payment_outcome(&failed("no route").to_string()).is_ok());
     for given in [
+        failed(""),
         of_kind("Other"),
         of_kind("pending"),
         of_kind("Refunded"),
