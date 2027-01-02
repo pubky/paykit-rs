@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use paykit_browser::store::WrappingKey;
 use paykit_sdk::{
-    AttemptId, CandidateId, EndpointSource, PaidFor, PayOutcome, PaymentAmount,
+    AttemptId, CandidateId, EndpointSource, PaidFor, PayOptions, PayOutcome, PaymentAmount,
     PaymentEndpointCandidate, PaymentEndpointIdentifier, PaymentEndpointPayload, Rail, RailError,
     RailOutcome, RequestStatus, SettlementAnswer,
 };
@@ -474,7 +474,9 @@ pub(crate) async fn payer(members: &str) -> (World, Driver) {
 }
 
 async fn pay(world: &World, driver: &Driver) -> PayOutcome {
-    let paid = test_world::pay(driver, world.request).await;
+    let paid = driver
+        .pay_request(world.request, PayOptions::default())
+        .await;
     paid.unwrap().outcome.unwrap()
 }
 
@@ -531,7 +533,8 @@ async fn test_host_worker_sends_a_message_with_no_further_call() {
         World::new(Arc::clone(&rail) as Arc<_>, Arc::new(WorkerRuntime)).await;
     wallet.send_apart(true);
     let driver = Driver::start(wallet, rail);
-    test_world::reject(&driver, world.request).await.unwrap();
+    let rejected = driver.reject_request(world.request, None);
+    rejected.await.unwrap();
     for _ in 0..100 {
         WorkerRuntime.sleep(1).await;
         if received(&mut world.shop).await == [test_world::REJECTION] {

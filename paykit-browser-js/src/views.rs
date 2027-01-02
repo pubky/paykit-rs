@@ -27,7 +27,7 @@ pub mod request;
 use paykit_lib::periods::PeriodRef;
 use paykit_lib::Rate;
 use paykit_sdk::{ActivityList, PaymentAmount, PaymentEndpointIdentifier, RequestRef};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::input::{bytes_text, pubky_id_text, WholeNumber};
@@ -99,9 +99,10 @@ impl<T> ActivityListView<T> {
     }
 }
 
-/// A Payment Request, by its payee and its request hash (Paykit wire 1.5).
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+/// A Payment Request, by its payee and its request hash (Paykit wire 1.5). The page passes it back
+/// as it is to name the request ([`request_id`](crate::input::request_id)).
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RequestIdView {
     /// The payee's Pubky ID.
     pub payee: String,

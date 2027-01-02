@@ -4,12 +4,14 @@ use std::future::Future;
 use std::sync::Arc;
 
 use js_sys::{Function, Promise};
+use pubky_dispatch_client::transport::BoxFuture;
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
 
 use super::{argument, entries, nothing, plain, promise, with, SharedRefusals};
 use crate::driver::{Driver, PeerOutcome};
 use crate::error::WalletError;
+use crate::feed::FeedRead;
 use crate::host::{hand_over, until_aborted};
 use crate::input;
 use crate::refusals::Refusals;
@@ -20,6 +22,8 @@ use crate::views::js::js_value;
 use crate::views::notice::NoticeView;
 use crate::views::peer::{kept_peer, pubky_ids, AllowListView, PeerAnswerView};
 use crate::views::receive::ReceiveReportView;
+
+mod payments;
 
 /// An open wallet, in the worker that opened it. `completeEnrollment` and `openWallet` make one.
 ///
@@ -34,7 +38,22 @@ use crate::views::receive::ReceiveReportView;
 /// Once the identity's signer removed the app, a call rejects with the code `app_removed`, except
 /// those that only read or acknowledge what the wallet holds: `keptPeer`,
 /// `blockedCounterparties`, `unacknowledgedEvents`, `acknowledgeEvents`, `notices`,
-/// `acknowledgeNotice`, `messageDelivery` and `messageDeliveryAfterTry`.
+/// `acknowledgeNotice`, `messageDelivery`, `messageDeliveryAfterTry`, `requests`, `request`,
+/// `payments`, `payment`, `paymentOutcomes`, `acknowledgePaymentOutcome`, `receipts` and
+/// `requestReceipts`.
+///
+/// # Payments
+///
+/// To pay a request, the page calls `requestDestinationPreview`, shows the user what it gives, and
+/// calls `payRequest` with exactly that. The docs of `payRequest` say what each answer means, and
+/// when the page must not pay again.
+///
+/// The wallet keeps each outcome until the host acknowledged it. The host stores an outcome, then
+/// acknowledges it, and takes those it missed from `resumePayments` or `paymentOutcomes`. An open
+/// payment whose outcome it acknowledged is still in `payments`.
+///
+/// A refusal the user may confirm has a `ref`, whichever call gave it. A `ref` counts for the wallet
+/// that gave it, until that wallet closes. The wallet keeps the latest 256.
 ///
 /// # Events
 ///
@@ -75,6 +94,19 @@ impl JsWallet {
         view: impl FnOnce(T, &mut Refusals) -> Result<JsValue, JsValue> + 'static,
     ) -> Promise {
         promise(call, Arc::clone(&self.refusals), view)
+    }
+
+    /// What gives each read of the feed to `on_read`, whose refusals this wallet keeps, and tells
+    /// whether it was taken.
+    fn hand_reads(
+        &self,
+        on_read: Function,
+    ) -> impl FnMut(FeedRead) -> BoxFuture<'static, bool> + Send {
+        let refusals = Arc::clone(&self.refusals);
+        move |read| {
+            let view = with(&refusals, |refusals| FeedReadView::new(read, refusals));
+            hand_over(&on_read, &view)
+        }
     }
 }
 
@@ -229,13 +261,8 @@ impl JsWallet {
             let on_read = on_read.ok_or(WalletError::InvalidInput { field: "onRead" })?;
             Ok((on_read, until_aborted(signal)?))
         };
-        let call = read().map(|(on_read, stop)| {
-            let refusals = Arc::clone(&self.refusals);
-            self.driver.follow_feed(stop, move |read| {
-                let view = with(&refusals, |refusals| FeedReadView::new(read, refusals));
-                hand_over(&on_read, &view)
-            })
-        });
+        let call =
+            read().map(|(on_read, stop)| self.driver.follow_feed(stop, self.hand_reads(on_read)));
         self.promise(call, plain(feed_end))
     }
 

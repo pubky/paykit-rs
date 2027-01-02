@@ -1,18 +1,19 @@
-//! What a page passes to the calls about payments: the choices of a payment and of its preview, and
-//! an outcome to acknowledge.
+//! What a page passes to the calls about requests and payments: which request or attempt, the
+//! choices of a payment and of its preview, and an outcome to acknowledge.
 
 use paykit_sdk::{
     AttemptId, PayOptions, PayOutcome, PaymentAmount, PaymentEndpointIdentifier, PaymentMode,
-    Refusal, UserConfirmed,
+    Refusal, RequestRef, UserConfirmed,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::object::{members, object};
-use super::{amount, fixed_bytes};
+use super::{amount, fixed_bytes, pubky_id};
 use crate::error::WalletError;
 use crate::refusals::Refusals;
 use crate::views::payment::PaymentOutcomeView;
+use crate::views::RequestIdView;
 
 /// The choices of a payment made by hand.
 #[derive(Default, Deserialize)]
@@ -32,6 +33,30 @@ struct PaymentOptions {
 struct Amount {
     asset: String,
     value: String,
+}
+
+/// The request named by the JSON text of an object `{ payee, requestHash }`, such as the `id` of a
+/// listed one.
+///
+/// # Errors
+///
+/// [`WalletError::InvalidInput`] naming `payee` or `requestHash` for a text that is none, and `id`
+/// for anything else of another form.
+pub fn request_id(json: &str) -> Result<RequestRef, WalletError> {
+    let id: RequestIdView = object(json).ok_or(invalid("id"))?;
+    Ok(RequestRef {
+        payee: pubky_id(&id.payee, "payee")?,
+        request_hash: fixed_bytes(&id.request_hash, "requestHash")?,
+    })
+}
+
+/// The ID of a payment's attempt.
+///
+/// # Errors
+///
+/// [`WalletError::InvalidInput`] naming `attemptId`, for a text that is none.
+pub fn attempt_id(text: &str) -> Result<AttemptId, WalletError> {
+    AttemptId::parse(text).map_err(|_| invalid("attemptId"))
 }
 
 /// The choices of a payment, from the JSON text of an object:
@@ -109,30 +134,36 @@ pub fn preview_options(json: &str, refusals: &Refusals) -> Result<PayOptions, Wa
 /// `outcome` for anything else no wallet gives, and for `Other`, which doesn't say what to
 /// acknowledge.
 pub fn payment_outcome(json: &str) -> Result<PayOutcome, WalletError> {
-    let attempt = |text: String| AttemptId::parse(&text).map_err(|_| invalid("attemptId"));
     Ok(match object(json).ok_or(invalid("outcome"))? {
         PaymentOutcomeView::Paid {
             attempt_id,
             proof_message_id,
-        } => PayOutcome::paid(attempt(attempt_id)?, proof_message_id),
+        } => PayOutcome::paid(self::attempt_id(&attempt_id)?, proof_message_id),
         PaymentOutcomeView::PaidUnreported { attempt_id } => {
-            PayOutcome::paid_unreported(attempt(attempt_id)?)
+            PayOutcome::paid_unreported(self::attempt_id(&attempt_id)?)
         }
         PaymentOutcomeView::Failed { attempt_id, reason } => {
-            PayOutcome::failed(attempt(attempt_id)?, reason)
+            PayOutcome::failed(self::attempt_id(&attempt_id)?, reason)
         }
-        PaymentOutcomeView::Pending { attempt_id } => PayOutcome::pending(attempt(attempt_id)?),
-        PaymentOutcomeView::Uncertain { attempt_id } => PayOutcome::uncertain(attempt(attempt_id)?),
+        PaymentOutcomeView::Pending { attempt_id } => {
+            PayOutcome::pending(self::attempt_id(&attempt_id)?)
+        }
+        PaymentOutcomeView::Uncertain { attempt_id } => {
+            PayOutcome::uncertain(self::attempt_id(&attempt_id)?)
+        }
         PaymentOutcomeView::PaidOutcomeUnwritten { attempt_id } => {
-            PayOutcome::paid_outcome_unwritten(attempt(attempt_id)?)
+            PayOutcome::paid_outcome_unwritten(self::attempt_id(&attempt_id)?)
         }
         PaymentOutcomeView::RecordHeld { attempt_id } => {
-            PayOutcome::record_held(attempt(attempt_id)?)
+            PayOutcome::record_held(self::attempt_id(&attempt_id)?)
         }
-        PaymentOutcomeView::RecordDivergent { attempt_id, record } => {
-            PayOutcome::record_divergent(attempt(attempt_id)?, fixed_bytes(&record, "record")?)
+        PaymentOutcomeView::RecordDivergent { attempt_id, record } => PayOutcome::record_divergent(
+            self::attempt_id(&attempt_id)?,
+            fixed_bytes(&record, "record")?,
+        ),
+        PaymentOutcomeView::Resolved { attempt_id } => {
+            PayOutcome::resolved(self::attempt_id(&attempt_id)?)
         }
-        PaymentOutcomeView::Resolved { attempt_id } => PayOutcome::resolved(attempt(attempt_id)?),
         PaymentOutcomeView::Other { .. } => return Err(invalid("outcome")),
     })
 }

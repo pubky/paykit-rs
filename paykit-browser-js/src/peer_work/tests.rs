@@ -72,7 +72,7 @@ impl Payer {
 
     /// Reject `request`, which leaves a message to its payee. Returns the message's ID.
     async fn reject(&self, request: RequestRef) -> Result<String, WalletError> {
-        test_world::reject(&self.driver, request).await
+        self.driver.reject_request(request, None).await
     }
 
     /// Have the first payee send a message, by which the wallet's copy of their `identity.json`

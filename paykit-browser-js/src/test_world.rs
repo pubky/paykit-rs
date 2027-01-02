@@ -2,21 +2,27 @@
 //! tests that need the SDK's own wallet. It builds on every target.
 
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::future::Future;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
+use paykit_lib::bodies::Conversion;
 use paykit_lib::scopes::{keyed_scopes, PAYKIT_SCOPE_NAMES};
+use paykit_lib::Rate;
 use paykit_sdk::rail::FakeRail;
+#[cfg(target_arch = "wasm32")]
+use paykit_sdk::Resolution;
 use paykit_sdk::{
-    AppEnv, AppScopes, Asset, Decimal, PayOptions, Paykit, PaykitConfig, PaymentAmount,
-    PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Rail, RequestDestination,
-    RequestDraft, RequestRef, RequestedScopes, Timer,
+    AppEnv, AppScopes, Asset, AttemptId, Decimal, Paykit, PaykitConfig, PaymentAmount,
+    PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Rail, ReceiptDetails,
+    RequestDestination, RequestDraft, RequestRef, RequestedScopes, Timer,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use paykit_sdk::{PayResult, PaymentMode, RequestStatus, UnrequestedPayment};
-use pubky_dispatch_client::app::AppEvent;
+use paykit_sdk::{PayOptions, PayResult, PaymentMode, RequestStatus, UnrequestedPayment};
 #[cfg(not(target_arch = "wasm32"))]
-use pubky_dispatch_client::app::{EventId, UserConfirmed};
+use pubky_dispatch_client::app::EventId;
+use pubky_dispatch_client::app::{AppEvent, UserConfirmed};
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{Fault, FaultStore, MemoryStore};
 #[cfg(not(target_arch = "wasm32"))]
@@ -28,10 +34,11 @@ use pubky_dispatch_core::records::{
     AppCert, AppCertBody, AppRequest, Approval, ApprovalClaim, AuthRequest, ListedApp, RemovedApp,
     DEFAULT_CERT_LIFETIME_MS,
 };
+use serde_json::{Map, Value};
 
 use crate::driver::Driver;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::error::WalletError;
-use crate::payment::PaymentResult;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::testing::TestRuntime;
 
@@ -136,6 +143,31 @@ impl World {
         let router = Arc::clone(&self.router) as Arc<_>;
         self.payer
             .env_with(Arc::clone(&self.store) as Arc<_>, router)
+    }
+
+    /// A message to the payer expired unread a moment ago. Once the wallet read that, it holds the
+    /// requests whose cancellation it may have been.
+    pub(crate) fn miss_a_message(&self) {
+        let now = self.payer.clock().now_ms();
+        self.payer.dispatch().push_missed(1, now - 1_000, now);
+    }
+
+    /// Have the payee receive the proof of `attempt`, which has the payment method's `proof`, and
+    /// answer it with a receipt.
+    pub(crate) async fn confirm_payment(
+        &mut self,
+        attempt: &AttemptId,
+        proof: Map<String, Value>,
+        details: ReceiptDetails,
+    ) {
+        let rail = &self.shop_rail;
+        rail.confirm_payment(attempt, None, amount("btc", "0.001"), proof);
+        Box::pin(self.shop.receive(None)).await.unwrap();
+        let record = self.shop.payee_activity().await.unwrap()[0].record;
+        // The payee's method may find no settlement in the proof.
+        let details = details.with_maybe_credited_confirmed(UserConfirmed::new());
+        let receipt = Box::pin(self.shop.confirm_payment_with(&record, details)).await;
+        assert!(receipt.unwrap().is_some());
     }
 
     /// The Dispatch takes the payer's `app` no more, and nothing says that it was removed.
@@ -246,24 +278,40 @@ pub(crate) async fn ask_to_pay(shop: &mut Paykit, wallet: &mut Paykit) -> Reques
 
 /// Have `shop` ask `payer`, who admits it, for 0.001 btc.
 pub(crate) async fn send_request(shop: &mut Paykit, payer: [u8; 32]) -> RequestRef {
-    let endpoint = (
-        PaymentEndpointIdentifier::new(BOLT11).unwrap(),
-        PaymentEndpointPayload::new(PAYLOAD).unwrap(),
-    );
-    let draft = RequestDraft::new(
-        amount(),
-        PaymentReference::new("order-1").unwrap(),
-        RequestDestination::Endpoints(BTreeMap::from([endpoint])),
-    )
-    .with_proposal_expires_at_ms(START_MS + DAY_MS);
+    send(shop, payer, draft(amount("btc", "0.001"))).await
+}
+
+/// Have `shop` ask `payer`, who admits it, for what `draft` says.
+pub(crate) async fn send(shop: &mut Paykit, payer: [u8; 32], draft: RequestDraft) -> RequestRef {
     let sent = Box::pin(shop.send_request(payer, draft)).await;
     sent.unwrap().request.unwrap()
 }
 
-fn amount() -> PaymentAmount {
+/// A request for `amount`, to be paid in btc.
+pub(crate) fn draft(amount: PaymentAmount) -> RequestDraft {
+    let endpoint = (
+        PaymentEndpointIdentifier::new(BOLT11).unwrap(),
+        PaymentEndpointPayload::new(PAYLOAD).unwrap(),
+    );
+    RequestDraft::new(
+        amount,
+        PaymentReference::new("order-1").unwrap(),
+        RequestDestination::Endpoints(BTreeMap::from([endpoint])),
+    )
+    .with_proposal_expires_at_ms(START_MS + DAY_MS)
+}
+
+/// A request for 10 usd, to be paid in btc at the payee's rate.
+pub(crate) fn priced_draft() -> RequestDraft {
+    let PaymentAmount { value, asset } = amount("btc", "0.0000123456");
+    let rate = Rate::new(asset, value).unwrap();
+    draft(amount("usd", "10")).with_conversion(Conversion::Fixed(vec![rate]))
+}
+
+pub(crate) fn amount(asset: &str, value: &str) -> PaymentAmount {
     PaymentAmount {
-        value: Decimal::new("0.001").unwrap(),
-        asset: Asset::new("btc").unwrap(),
+        value: Decimal::new(value).unwrap(),
+        asset: Asset::new(asset).unwrap(),
     }
 }
 
@@ -281,19 +329,6 @@ pub(crate) fn kinds(events: Vec<AppEvent>) -> Vec<String> {
     kinds.collect()
 }
 
-/// Pay `request`.
-pub(crate) fn pay(
-    driver: &Driver,
-    request: RequestRef,
-) -> impl Future<Output = Result<PaymentResult, WalletError>> + Send {
-    driver.pay(move |wallet| {
-        Box::pin(async move {
-            let paid = wallet.pay_request(&request, PayOptions::default()).await;
-            Ok(paid.into())
-        })
-    })
-}
-
 /// The answer of a payment to a payee's public endpoints while the record of its one app can't be
 /// read.
 #[cfg(not(target_arch = "wasm32"))]
@@ -302,19 +337,9 @@ pub(crate) async fn pay_unreadable_payee() -> PayResult {
     let (world, mut wallet) = World::new(Arc::new(FakeRail::new()), timer).await;
     world.payee.homeserver().set_down(true);
     let public = PaymentMode::Public(UserConfirmed::new());
-    let payment = UnrequestedPayment::new(world.request.payee, amount())
+    let payment = UnrequestedPayment::new(world.request.payee, amount("btc", "0.001"))
         .with_options(PayOptions::default().with_mode(public));
     Box::pin(wallet.pay_without_request(payment)).await
-}
-
-/// Reject `request`, which leaves a message to its payee. Returns the message's ID.
-pub(crate) fn reject(
-    driver: &Driver,
-    request: RequestRef,
-) -> impl Future<Output = Result<String, WalletError>> + Send {
-    driver.call(move |wallet| {
-        Box::pin(async move { Ok(wallet.reject_request(&request, None).await?) })
-    })
 }
 
 /// A call made on the Dispatch client itself, which the Dispatch answers.
@@ -331,9 +356,23 @@ pub(crate) fn invite(driver: &Driver) -> impl Future<Output = Result<(), WalletE
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn status(driver: &Driver, request: RequestRef) -> RequestStatus {
-    let read =
-        driver.read(move |wallet| Box::pin(async move { Ok(wallet.request(&request).await?) }));
-    read.await.unwrap().status
+    driver.request(request).await.unwrap().status
+}
+
+/// The user says that `attempt`, the wallet's only payment, failed, whatever the payment method says.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn say_it_failed(driver: &Driver, attempt: AttemptId) {
+    let said = driver.call(move |wallet| {
+        Box::pin(async move {
+            let obligation = wallet.payments().await?[0].obligation;
+            let failed = Resolution::Failed;
+            let confirmed = UserConfirmed::new();
+            let resolved = wallet.resolve_attempt(&obligation, attempt, failed, confirmed);
+            resolved.await?;
+            Ok(())
+        })
+    });
+    said.await.unwrap();
 }
 
 /// Reject `request`, and give the message up before it was sent. Its end is an event that waits
@@ -375,7 +414,10 @@ pub(crate) async fn join(
     let scopes = scopes.build().unwrap();
     let names: Vec<&str> = scopes.scopes.iter().map(String::as_str).collect();
     let spec = AppSpec::new(&names).with_permissions(&scopes.permissions);
-    let keys = signer.identity().app_keys("app");
+    // No two apps of a worker share an App ID, which the record of its `pay` calls goes by.
+    static JOINED: AtomicU32 = AtomicU32::new(0);
+    let name = format!("app {}", JOINED.fetch_add(1, Ordering::Relaxed));
+    let keys = signer.identity().app_keys(&name);
     let request = signer.approve(&keys, &spec).unwrap();
     let joined = Paykit::join(env, PaykitConfig::default(), request, rail, timer);
     let mut app = Box::pin(joined).await.unwrap();

@@ -2,7 +2,7 @@ use paykit_sdk::{BlockedPayment, PaymentDoubt};
 use serde_json::json;
 
 use super::*;
-use crate::input::{amount, bytes_text};
+use crate::input::{amount, bytes_text, pubky_id_text};
 
 const ATTEMPT: [u8; 16] = [7; 16];
 
@@ -72,6 +72,46 @@ async fn blocked() -> (Refusal, BlockedPayment) {
     };
     let payment = *payment.clone();
     (refusal, payment)
+}
+
+#[test]
+fn test_request_id_is_taken_as_a_request_shows_it() {
+    let request = RequestRef {
+        payee: [3; 32],
+        request_hash: [4; 32],
+    };
+    let shown = serde_json::to_value(RequestIdView::from(request)).unwrap();
+    assert_eq!(request_id(&shown.to_string()).unwrap(), request);
+    for (member, value) in [
+        // Each is a text of the other's form.
+        ("payee", json!(bytes_text(&[3; 32]))),
+        ("requestHash", json!(pubky_id_text(&[4; 32]))),
+        ("requestHash", json!(bytes_text(&[4; 16]))),
+    ] {
+        let other = with(&shown, member, value).to_string();
+        assert_eq!(refused(request_id(&other)), member);
+    }
+    for (member, value) in [
+        ("payee", Value::Null),
+        ("requestHash", json!(4)),
+        ("period", Value::Null),
+    ] {
+        let other = with(&shown, member, value).to_string();
+        assert_eq!(refused(request_id(&other)), "id", "{other}");
+    }
+    let list = json!([shown["payee"], shown["requestHash"]]);
+    for other in ["", "null", "{}", &list.to_string()] {
+        assert_eq!(refused(request_id(other)), "id", "{other}");
+    }
+}
+
+#[test]
+fn test_attempt_id_is_the_text_a_payment_shows() {
+    let attempt = AttemptId::from_bytes(ATTEMPT);
+    assert_eq!(attempt_id(&attempt.to_text()).unwrap(), attempt);
+    for other in ["", "hidden", &bytes_text(&[7; 32])] {
+        assert_eq!(refused(attempt_id(other)), "attemptId");
+    }
 }
 
 #[test]
@@ -278,12 +318,10 @@ async fn test_preview_options_confirm_only_what_holds_every_destination() {
 
 #[tokio::test]
 async fn test_preview_options_confirm_a_hold() {
-    use pubky_dispatch_client::clock::Clock;
     let rail = std::sync::Arc::new(paykit_sdk::rail::FakeRail::new());
     let timer = std::sync::Arc::new(crate::testing::NoWait);
     let (world, mut wallet) = crate::test_world::World::new(rail, timer).await;
-    let now = world.clock().now_ms();
-    world.own_dispatch().push_missed(1, now - 1_000, now);
+    world.miss_a_message();
     Box::pin(wallet.receive(None)).await.unwrap();
     let held = wallet.request(&world.request).await.unwrap().held.unwrap();
     let refusal = Refusal::HeldAfterRestore {

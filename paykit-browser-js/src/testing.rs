@@ -197,6 +197,8 @@ pub(crate) struct TestHost {
     pub(crate) flights: Flights,
     /// How long the method's history keeps a payment, `None` for good.
     pub(crate) history_retention_ms: Option<u64>,
+    /// Whether the method has no history.
+    pub(crate) no_history: bool,
 }
 
 impl TestHost {
@@ -204,7 +206,7 @@ impl TestHost {
     pub(crate) fn rail(&self) -> Arc<HostRail> {
         let mut declaration = RailDeclaration::new(86_400_000, 7_200_000)
             .with_idempotent(true)
-            .with_history(true)
+            .with_history(!self.no_history)
             .with_history_survives_restore(true);
         if let Some(ms) = self.history_retention_ms {
             declaration = declaration.with_history_retention_ms(ms);

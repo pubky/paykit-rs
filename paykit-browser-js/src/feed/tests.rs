@@ -4,8 +4,8 @@
 use super::*;
 use crate::runtime::in_callback;
 use crate::test_world::{
-    self, acknowledge, give_up_a_message, invite, kinds, received, reject, send_request,
-    unacknowledged, World, REJECTION, REQUEST,
+    self, acknowledge, give_up_a_message, invite, kinds, received, send_request, unacknowledged,
+    World, REJECTION, REQUEST,
 };
 use crate::testing::{SlowDispatch, TestHost, TestRuntime};
 use futures_channel::oneshot;
@@ -171,7 +171,8 @@ async fn test_feed_calls_and_peer_tasks_go_on_while_a_wait_is_held() {
     // No time passes here.
     assert_eq!(p.status().await, RequestStatus::Open);
     assert_eq!((p.waits(), p.held()), (1, 1));
-    let msg_id = reject(&p.driver, p.world.request).await.unwrap();
+    let rejected = p.driver.reject_request(p.world.request, None);
+    let msg_id = rejected.await.unwrap();
     let told = p.driver.message_delivery_after_try(msg_id).await.unwrap();
     assert!(
         matches!(told, Some(MessageDelivery::Accepted { .. })),

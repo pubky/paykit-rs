@@ -40,16 +40,8 @@ async fn with_receipt() -> (World, Paykit, PaymentView) {
     let attempt = paid.outcome.unwrap().attempt_id();
     let payment = wallet.payments().await.unwrap().remove(0);
     let proof = payment.proof.clone().unwrap().into_members();
-    let price = amount("btc", "0.001", "amount").unwrap();
-    world
-        .shop_rail
-        .confirm_payment(&attempt, None, price, proof);
-    let shop = &mut world.shop;
-    Box::pin(shop.receive(None)).await.unwrap();
-    let record = shop.payee_activity().await.unwrap()[0].record;
     let details = ReceiptDetails::new().with_metadata(object(metadata()));
-    let receipt = Box::pin(shop.confirm_payment_with(&record, details)).await;
-    assert!(receipt.unwrap().is_some());
+    world.confirm_payment(&attempt, proof, details).await;
     Box::pin(wallet.receive(None)).await.unwrap();
     let payment = wallet.payments().await.unwrap().remove(0);
     (world, wallet, payment)
@@ -180,8 +172,7 @@ async fn test_views_request_shows_the_rates_it_fixes() {
 #[tokio::test]
 async fn test_views_request_held_gives_the_refusal_to_confirm() {
     let (world, mut wallet, _) = world().await;
-    let now = world.clock().now_ms();
-    world.own_dispatch().push_missed(1, now - 1_000, now);
+    world.miss_a_message();
     Box::pin(wallet.receive(None)).await.unwrap();
     let request = listed(&wallet).await;
     let held = Box::new(request.held.clone().unwrap());

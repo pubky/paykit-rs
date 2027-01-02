@@ -25,9 +25,10 @@
 //! events of each read, and acknowledges them when the docs there say: the loop never does.
 //!
 //! Two parts are for `wasm32-unknown-unknown` only. `exports` is what JavaScript calls: enrollment,
-//! and the calls of an open wallet. It can't pay or request yet. `host` joins the rest to what the
-//! host gives in JavaScript: its Homeserver reader, its payment method, its choice of wrapping key and
-//! the callback that takes what the feed loop reads.
+//! and the calls of an open wallet. It pays and answers one-time Payment Requests, and can't request
+//! a payment yet. `host` joins the rest to what the host gives in JavaScript: its Homeserver reader,
+//! its payment method, its choice of wrapping key and the callback that takes what the feed loop
+//! reads.
 //!
 //! The browser host pieces, such as the durable store and the `fetch` transport, are in
 //! `paykit-browser`. The identity's signer stays outside the page: no identity secret enters

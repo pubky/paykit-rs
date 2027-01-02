@@ -25,7 +25,7 @@ impl Payer {
     }
 
     /// Its calls send their messages themselves, or leave them to the tasks (`apart`).
-    async fn at(host: TestHost, apart: bool) -> Self {
+    pub(super) async fn at(host: TestHost, apart: bool) -> Self {
         let rail = host.rail();
         let timer = Arc::new(host.runtime.clone());
         let (world, mut wallet) = Requested::new(Arc::clone(&rail) as Arc<_>, timer).await;
@@ -51,13 +51,16 @@ impl Payer {
 
     /// Start to pay the request.
     pub(super) async fn pay(&self) -> Paying {
-        let call = tokio::spawn(test_world::pay(&self.driver, self.world.request));
+        let paid = self
+            .driver
+            .pay_request(self.world.request, PayOptions::default());
+        let call = tokio::spawn(paid);
         self.host.runtime.settled().await;
         call
     }
 
     /// The payment, which the wallet stopped waiting for.
-    async fn left_paying(&self) -> AttemptId {
+    pub(super) async fn left_paying(&self) -> AttemptId {
         let call = self.pay().await;
         self.host.runtime.pass(PAY_LIMIT_MS).await;
         match told(call).await {
@@ -67,8 +70,7 @@ impl Payer {
     }
 
     async fn resume(&self) {
-        let call = self.driver.call(|wallet| Wallet::resume_payments(wallet));
-        call.await.unwrap();
+        self.driver.resume_payments().await.unwrap();
     }
 
     pub(super) async fn status(&self) -> RequestStatus {
@@ -294,8 +296,7 @@ async fn test_driver_close_ends_a_resume_that_looks_a_payment_up() {
     p.host.runtime.pass(IN_FLIGHT_MS).await;
     let (_never, gate) = oneshot::channel();
     *p.host.method.lookup_gate.lock().unwrap() = Some(gate);
-    let resume = p.driver.call(|wallet| Wallet::resume_payments(wallet));
-    let resume = tokio::spawn(resume);
+    let resume = tokio::spawn(p.driver.resume_payments());
     p.host.runtime.settled().await;
     assert_eq!(p.host.method.lookups.load(Ordering::SeqCst), 1);
     assert!(!resume.is_finished());

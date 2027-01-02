@@ -38,7 +38,9 @@ use crate::payment::{is_paid, PaymentResult};
 use crate::peer_work::{Peers, Tasks};
 use crate::runtime::{before, refuse_reentry};
 
+mod payments;
 mod peers;
+mod requests;
 
 pub use peers::PeerOutcome;
 
@@ -690,16 +692,14 @@ impl<W: Wallet> Driver<W> {
     {
         let shared = Arc::clone(&self.shared);
         let rail = Arc::clone(&shared.rail);
-        let told = if rail.declaration().history {
-            Ok(shared.payee_turns(|wallet| {
+        let told = self.refuse_without_history().map(|()| {
+            shared.payee_turns(|wallet| {
                 Box::pin(async move {
                     let told = call(wallet).await?;
                     Ok((told, rail.left_paying()))
                 })
-            }))
-        } else {
-            Err(WalletError::PaymentMethodWithoutLookup)
-        };
+            })
+        });
         async move {
             let (mut told, left) = match told?.await {
                 Err(error) if error.is_app_removed() => return Ok(PaymentResult::refused(error)),
@@ -711,6 +711,16 @@ impl<W: Wallet> Driver<W> {
                 }
             }
             Ok(told)
+        }
+    }
+
+    /// Refuse a payment method that has no history: whether it made a payment couldn't be found out
+    /// after a `pay` without an answer.
+    fn refuse_without_history(&self) -> Result<(), WalletError> {
+        if self.shared.rail.declaration().history {
+            Ok(())
+        } else {
+            Err(WalletError::PaymentMethodWithoutLookup)
         }
     }
 

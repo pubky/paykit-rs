@@ -1,6 +1,6 @@
 //! The JSON of each shape. `tests/events.rs` has that of the events.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use paykit_lib::bodies::Conversion;
@@ -11,15 +11,12 @@ use paykit_lib::Rate;
 use paykit_sdk::rail::FakeRail;
 use paykit_sdk::{
     Asset, AttemptId, Decimal, HeldMessages, KeptPeer, MessageDelivery, Notice, NoticeKind,
-    PayOptions, Paykit, PaymentDoubt, PaymentEndpointPayload, PaymentReference, RateSource,
-    ReceiveSummary, Refusal, RequestCount, RequestDestination, RequestDraft, SettlementSubject,
-    StopSubject, KEPT_MESSAGE_MS,
+    PayOptions, Paykit, PaymentDoubt, RateSource, ReceiveSummary, Refusal, RequestCount,
+    SettlementSubject, StopSubject, KEPT_MESSAGE_MS,
 };
 use pubky_dispatch_client::app::{AppError, AppEvent, Delivery, HeldCursor, RecordTarget};
 use pubky_dispatch_client::client::answers::{AllowList, Flagged, InviteCodeStatus};
-use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::TransportError;
-use pubky_dispatch_client::testing::START_MS;
 use pubky_dispatch_core::admission::{PeerEntry, ReplyGrant, ReplyOrigin};
 use pubky_dispatch_core::ops::Position;
 use pubky_dispatch_core::shared::ApplicationRef;
@@ -39,7 +36,7 @@ use crate::enrollment::{EnrollmentInfo, EnrollmentRequest};
 use crate::error::{PaymentRefusal, SettlementWarningOutcome, StorageError, WalletError};
 use crate::input::{amount, MAX_SAFE_INTEGER};
 use crate::refusals::Refusals;
-use crate::test_world::{send_request, World, BOLT11, PAYLOAD};
+use crate::test_world::{priced_draft, send, send_request, World, BOLT11, PAYLOAD};
 use crate::testing::NoWait;
 
 mod payments;
@@ -94,8 +91,7 @@ const NEEDS_USER: &str = "the user must see this and decide";
 #[tokio::test]
 async fn test_views_refusal_of_a_held_request_names_its_record() {
     let (world, mut wallet, _) = world().await;
-    let now = world.clock().now_ms();
-    world.own_dispatch().push_missed(1, now - 1_000, now);
+    world.miss_a_message();
     Box::pin(wallet.receive(None)).await.unwrap();
     let refusal = pay_refused(&mut wallet, world.request).await;
     let Refusal::HeldAfterRestore { held } = &refusal else {
@@ -171,23 +167,7 @@ fn payload_hash(refusal: &Refusal) -> String {
 #[tokio::test]
 async fn test_views_refusal_of_a_priced_payment_shows_the_rate_and_its_source() {
     let (mut world, mut wallet, _) = world().await;
-    let endpoint = (
-        PaymentEndpointIdentifier::new(BOLT11).unwrap(),
-        PaymentEndpointPayload::new(PAYLOAD).unwrap(),
-    );
-    let rate = Rate::new(
-        Asset::new("btc").unwrap(),
-        Decimal::new("0.0000123456").unwrap(),
-    );
-    let draft = RequestDraft::new(
-        amount("usd", "10", "amount").unwrap(),
-        PaymentReference::new("order-usd").unwrap(),
-        RequestDestination::Endpoints(BTreeMap::from([endpoint])),
-    )
-    .with_proposal_expires_at_ms(START_MS + 86_400_000)
-    .with_conversion(Conversion::Fixed(vec![rate.unwrap()]));
-    let sent = Box::pin(world.shop.send_request(wallet.identity(), draft)).await;
-    let request = sent.unwrap().request.unwrap();
+    let request = send(&mut world.shop, wallet.identity(), priced_draft()).await;
     Box::pin(wallet.receive(None)).await.unwrap();
 
     let mut refusal = pay_refused(&mut wallet, request).await;

@@ -1,0 +1,209 @@
+//! The calls about requests and payments, which the driver makes on the SDK's own wallet.
+
+use paykit_lib::periods::{AnchoredRule, Recurrence, Unit};
+use paykit_sdk::{PayOptions, ReceiptDetails, ReceiptsOf, RequestRef, RequestStatus};
+use pubky_dispatch_client::testing::START_MS;
+use std::slice::from_ref;
+
+use super::payments::Payer;
+use super::removed_app::code;
+use super::*;
+use crate::test_world::{amount, draft, invite, kinds, received, send, REJECTION};
+
+const CANCELLATION: &str = "paykit.payment_request_cancellation";
+
+/// Pay the request of `p`, whose method answers at once.
+async fn pay(p: &Payer) -> PayOutcome {
+    let paying = p.pay().await;
+    p.host.answer(Ok(paid())).await;
+    told(paying).await
+}
+
+fn no_choices() -> PayOptions {
+    PayOptions::default()
+}
+
+#[tokio::test]
+async fn test_driver_removed_app_still_reads_its_requests_and_payments() {
+    let p = Payer::new().await;
+    let request = p.world.request;
+    let outcome = pay(&p).await;
+    p.world.remove(p.app);
+    assert_eq!(code(invite(&p.driver).await), "app_removed");
+
+    let (d, attempt) = (&p.driver, outcome.attempt_id());
+    assert_eq!(d.requests().await.unwrap().entries.len(), 1);
+    assert_eq!(
+        d.request(request).await.unwrap().status,
+        RequestStatus::Paid
+    );
+    assert_eq!(d.payments().await.unwrap().len(), 1);
+    assert!(d.payment(attempt).await.unwrap().is_some());
+    assert!(d
+        .receipts(ReceiptsOf::All)
+        .await
+        .unwrap()
+        .entries
+        .is_empty());
+    assert_eq!(d.payment_outcomes().await.unwrap(), from_ref(&outcome));
+    d.acknowledge_payment_outcome(outcome).await.unwrap();
+    assert_eq!(d.payment_outcomes().await.unwrap(), []);
+}
+
+#[tokio::test]
+async fn test_driver_removed_app_answers_and_pays_no_request() {
+    let p = Payer::new().await;
+    let request = p.world.request;
+    p.world.remove(p.app);
+    assert_eq!(code(invite(&p.driver).await), "app_removed");
+
+    let d = &p.driver;
+    assert_eq!(code(d.reject_request(request, None).await), "app_removed");
+    assert_eq!(code(d.cancel_request(request, None).await), "app_removed");
+    let shown = d.request_destination_preview(request, no_choices());
+    assert_eq!(code(shown.await), "app_removed");
+    let paid = d.pay_request(request, no_choices()).await.unwrap();
+    assert_eq!(code(paid.outcome), "app_removed");
+    assert_eq!(code(d.resume_payments().await), "app_removed");
+}
+
+#[tokio::test]
+async fn test_driver_method_without_a_history_is_refused_before_the_payee_is_asked() {
+    let host = TestHost {
+        no_history: true,
+        ..TestHost::default()
+    };
+    let p = Payer::at(host, false).await;
+    let (d, request) = (&p.driver, p.world.request);
+    let case = "PaymentMethodWithoutLookup";
+    let shown = d.request_destination_preview(request, no_choices());
+    assert_eq!(refused(shown.await), case);
+    let paid = d.pay_request(request, no_choices());
+    assert_eq!(refused(paid.await), case);
+    assert_eq!(p.host.method.paid_for(), []);
+    assert_eq!(p.status().await, RequestStatus::Open);
+}
+
+#[tokio::test]
+async fn test_driver_pays_only_the_destination_that_was_shown() {
+    let p = Payer::new().await;
+    let (d, request) = (&p.driver, p.world.request);
+    let shown = d.request_destination_preview(request, no_choices());
+    let shown = shown.await.unwrap().remove(0);
+    let named = |hash| {
+        no_choices()
+            .with_list_app(shown.app_id)
+            .with_endpoint(shown.endpoint_id.clone())
+            .with_expected_payload_hash(hash)
+            .with_expected_amount(shown.amount.clone())
+    };
+    let changed = d.pay_request(request, named([9; 32])).await.unwrap();
+    assert_eq!(code(changed.outcome), "destination_changed");
+    assert_eq!(p.host.method.paid_for(), []);
+
+    let paying = tokio::spawn(d.pay_request(request, named(shown.payload_hash)));
+    p.host.runtime.settled().await;
+    p.host.answer(Ok(paid())).await;
+    let outcome = told(paying).await;
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn test_driver_recurring_request_is_listed_but_is_no_one_time_request() {
+    let mut p = Payer::new().await;
+    let rule = AnchoredRule::new(START_MS, 1, Unit::Month).unwrap();
+    let schedule = Recurrence::new(rule, START_MS, None).unwrap();
+    let identity = p
+        .driver
+        .read(|wallet| Box::pin(async { Ok(wallet.identity()) }));
+    let identity = identity.await.unwrap();
+    let recurring = draft(amount("btc", "0.001")).with_recurrence(schedule);
+    let recurring = send(&mut p.world.shop, identity, recurring).await;
+    p.driver.receive().await.unwrap();
+
+    let listed = p.driver.requests().await.unwrap().entries;
+    let listed = listed.iter().map(|view| (view.request, view.recurring));
+    let listed: HashMap<RequestRef, bool> = listed.collect();
+    let both = HashMap::from([(p.world.request, false), (recurring, true)]);
+    assert_eq!(listed, both);
+    assert_eq!(code(p.driver.request(recurring).await), "not_found");
+    let unknown = RequestRef {
+        request_hash: [0; 32],
+        ..recurring
+    };
+    assert_eq!(code(p.driver.request(unknown).await), "not_found");
+    let one_time = p.driver.request(p.world.request).await.unwrap();
+    assert_eq!(one_time.request, p.world.request);
+}
+
+#[tokio::test]
+async fn test_driver_answers_a_request_with_the_users_reason() {
+    for (rejects, status, kind) in [
+        (true, RequestStatus::Rejected, REJECTION),
+        (false, RequestStatus::Cancelled, CANCELLATION),
+    ] {
+        let mut p = Payer::new().await;
+        let (request, reason) = (p.world.request, Some("sold out".to_owned()));
+        let message = if rejects {
+            p.driver.reject_request(request, reason).await
+        } else {
+            p.driver.cancel_request(request, reason).await
+        };
+        let message = message.unwrap();
+        let answered = p.driver.request(request).await.unwrap();
+        assert_eq!(answered.status, status);
+        let told = p.driver.message_delivery_after_try(message).await.unwrap();
+        assert!(told.is_some(), "{kind}");
+        assert_eq!(received(&mut p.world.shop).await, [kind]);
+        let asked = p.world.shop.payee_activity().await.unwrap();
+        assert_eq!(asked[0].stop_reason.as_deref(), Some("sold out"));
+    }
+}
+
+#[tokio::test]
+async fn test_driver_resume_tells_the_outcomes_until_each_is_acknowledged() {
+    let p = Payer::new().await;
+    let attempt = p.left_paying().await;
+    let d = &p.driver;
+    let pending = PayOutcome::pending(attempt);
+    assert_eq!(d.resume_payments().await.unwrap(), from_ref(&pending));
+    assert_eq!(d.payment_outcomes().await.unwrap(), from_ref(&pending));
+    d.acknowledge_payment_outcome(pending).await.unwrap();
+    assert_eq!(d.resume_payments().await.unwrap(), []);
+    assert_eq!(d.payment_outcomes().await.unwrap(), []);
+    // The acknowledgement was of that outcome, and not of what comes after it.
+    p.host.answer(Ok(paid())).await;
+    let outcomes = d.payment_outcomes().await.unwrap();
+    assert!(
+        matches!(&outcomes[..], [PayOutcome::Paid { attempt_id, .. }] if *attempt_id == attempt),
+        "{outcomes:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_driver_receipt_comes_for_its_request_alone() {
+    let mut p = Payer::new().await;
+    let attempt = pay(&p).await.attempt_id();
+    let payment = p.driver.payment(attempt).await.unwrap().unwrap();
+    let proof = payment.proof.unwrap().into_members();
+    let details = ReceiptDetails::new();
+    p.world.confirm_payment(&attempt, proof, details).await;
+    let report = p.driver.receive().await.unwrap().report;
+    assert_eq!(kinds(report.events), ["paykit.payment_receipt"]);
+
+    let other = RequestRef {
+        request_hash: [0; 32],
+        ..p.world.request
+    };
+    for (of, listed) in [
+        (ReceiptsOf::All, 1),
+        (ReceiptsOf::Request(p.world.request), 1),
+        (ReceiptsOf::Request(other), 0),
+    ] {
+        let receipts = p.driver.receipts(of).await.unwrap().entries;
+        assert_eq!(receipts.len(), listed);
+        assert!(receipts.iter().all(|receipt| receipt.attempt_id == attempt));
+    }
+    let unknown = AttemptId::from_bytes(ATTEMPT);
+    assert!(p.driver.payment(unknown).await.unwrap().is_none());
+}

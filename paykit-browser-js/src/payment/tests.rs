@@ -16,7 +16,9 @@ async fn test_payment_result_keeps_the_outcome_and_the_failed_apps() {
     assert_eq!(result.outcome.unwrap(), PayOutcome::pending(attempt()));
     assert_eq!(result.public_failures, failures);
 
-    let result = PaymentResult::from(pay_unreadable_payee().await);
+    let refused = pay_unreadable_payee().await;
+    let failures = refused.public_failures.clone();
+    let result = PaymentResult::from(refused);
     let error = result.outcome.unwrap_err();
     assert_eq!(error.failure().unwrap().code, "no_destination");
     assert_eq!(result.public_failures, failures);

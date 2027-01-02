@@ -29,8 +29,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 - The new crate `paykit-browser-js` is the start of a package for JavaScript in a browser. It enrolls
   an app, opens and closes its wallet, keeps contacts and blocks, follows the feed, and lists and
-  acknowledges events and notices. It can't pay or request yet, and it isn't published: there is no
-  npm package.
+  acknowledges events and notices. It lists one-time Payment Requests, previews, pays, rejects and
+  cancels them, and lists payments, their outcomes and receipts. It can't request a payment yet, and
+  it isn't published: there is no npm package.
 
 ## [0.2.0-rc24] - 2027-01-01
 

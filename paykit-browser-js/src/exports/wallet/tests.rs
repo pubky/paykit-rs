@@ -16,11 +16,11 @@ use crate::host::WorkerRuntime;
 use crate::input::{bytes_text, pubky_id_text};
 use crate::runtime::in_callback;
 use crate::test_world::{
-    give_up_a_message, join, newcomer, received, reject, send_request, World, REJECTION,
+    give_up_a_message, join, newcomer, received, send_request, World, REJECTION,
 };
 
 /// A wallet with a request to pay.
-async fn payer(members: &str) -> (World, Driver) {
+pub(super) async fn payer(members: &str) -> (World, Driver) {
     in_time(tests::payer(members)).await
 }
 
@@ -41,6 +41,16 @@ fn calls() -> Vec<(&'static str, String)> {
     let one = someone("one");
     let of = |arguments: &str| arguments.to_owned();
     let event = format!("'{}'", "A".repeat(32));
+    // A request and a payment that the wallet doesn't know.
+    let request = format!("{{ payee: {one}, requestHash: '{}' }}", "A".repeat(43));
+    let attempt = format!("'{}'", "A".repeat(22));
+    let pay = format!(
+        "{request}, {{
+            listApp: {attempt}, endpoint: 'btc-lightning-bolt11',
+            expectedPayloadHash: '{}', expectedAmount: {{ asset: 'btc', value: '1' }},
+        }}",
+        "A".repeat(43)
+    );
     vec![
         ("allowList", of("")),
         ("keptPeer", one.clone()),
@@ -61,6 +71,22 @@ fn calls() -> Vec<(&'static str, String)> {
         ("flush", of("")),
         ("messageDelivery", of("'none'")),
         ("messageDeliveryAfterTry", of("'none'")),
+        ("requests", of("")),
+        ("request", request.clone()),
+        ("rejectRequest", request.clone()),
+        ("cancelRequest", request.clone()),
+        ("requestDestinationPreview", format!("{request}, {{}}")),
+        ("payRequest", pay),
+        ("payments", of("")),
+        ("payment", attempt.clone()),
+        ("resumePayments", of("")),
+        ("paymentOutcomes", of("")),
+        (
+            "acknowledgePaymentOutcome",
+            format!("{{ kind: 'Pending', attemptId: {attempt} }}"),
+        ),
+        ("receipts", of("")),
+        ("requestReceipts", request),
     ]
 }
 
@@ -113,6 +139,9 @@ async fn test_exports_calls_after_close_are_refused() {
     assert_eq!((&told[0], &told[2]), (&json!(true), &json!(true)));
     for (name, error) in by_call(&told[1]) {
         assert_eq!(error["kind"], "Closed", "{name}: {error}");
+        // Every error of a payment says which apps of the payee failed.
+        let failures = (name == "payRequest").then(|| json!([]));
+        assert_eq!(error.get("publicFailures"), failures.as_ref(), "{name}");
     }
 }
 
@@ -126,6 +155,8 @@ async fn test_exports_calls_from_inside_a_callback_are_refused() {
         let promise = in_callback(|| call.call1(&JsValue::UNDEFINED, &wallet)).unwrap();
         let error = refused(promise.unchecked_into()).await;
         assert_eq!(error["kind"], "Reentrant", "{name}: {error}");
+        let failures = (name == "payRequest").then(|| json!([]));
+        assert_eq!(error.get("publicFailures"), failures.as_ref(), "{name}");
         // It did nothing.
         let stand = format!(
             "return [await w.blockedCounterparties(), await w.keptPeer({})];",
@@ -155,13 +186,20 @@ async fn test_exports_removed_app_still_reads_and_acknowledges() {
             | "unacknowledgedEvents"
             | "notices"
             | "messageDelivery"
-            | "messageDeliveryAfterTry" => {
+            | "messageDeliveryAfterTry"
+            | "requests"
+            | "payments"
+            | "payment"
+            | "paymentOutcomes"
+            | "acknowledgePaymentOutcome"
+            | "receipts"
+            | "requestReceipts" => {
                 assert_eq!(error, &Value::Null, "{name}");
                 continue;
             }
-            // They run, and know no such event or notice.
+            // They run, and know no such event, notice or request.
             "acknowledgeEvents" => "client_usage",
-            "acknowledgeNotice" => "not_found",
+            "acknowledgeNotice" | "request" => "not_found",
             _ => "app_removed",
         };
         assert_eq!(error["code"], code, "{name}: {error}");
@@ -206,6 +244,42 @@ async fn test_exports_argument_of_another_form_is_named() {
     }
     for value in ["7", "{ aborted: true }", "new AbortController()"] {
         wrong.push((format!("followFeed(() => true, {value})"), "signal"));
+    }
+    let one = someone("one");
+    let request = format!("{{ payee: {one}, requestHash: '{}' }}", "A".repeat(43));
+    for (name, options) in [
+        ("request", ""),
+        ("rejectRequest", ""),
+        ("cancelRequest", ""),
+        ("requestReceipts", ""),
+        ("requestDestinationPreview", ", {}"),
+        ("payRequest", ", {}"),
+    ] {
+        for value in ["undefined", "null", "'hidden'", "{}", "[]", "() => 1", "1n"] {
+            wrong.push((format!("{name}({value}{options})"), "id"));
+        }
+        let peer = format!("{{ payee: 'hidden', requestHash: '{}' }}", "A".repeat(43));
+        wrong.push((format!("{name}({peer}{options})"), "payee"));
+        let hash = format!("{{ payee: {one}, requestHash: 'hidden' }}");
+        wrong.push((format!("{name}({hash}{options})"), "requestHash"));
+    }
+    for name in ["rejectRequest", "cancelRequest"] {
+        for value in ["7", "{}", "false"] {
+            wrong.push((format!("{name}({request}, {value})"), "reason"));
+        }
+    }
+    for name in ["requestDestinationPreview", "payRequest"] {
+        for value in ["undefined", "null", "'hidden'", "{ hidden: 1 }"] {
+            wrong.push((format!("{name}({request}, {value})"), "options"));
+        }
+    }
+    // A payment names what the user saw.
+    wrong.push((format!("payRequest({request}, {{}})"), "listApp"));
+    for value in ["undefined", "7", "'hidden'"] {
+        wrong.push((format!("payment({value})"), "attemptId"));
+    }
+    for value in ["undefined", "'hidden'", "{}"] {
+        wrong.push((format!("acknowledgePaymentOutcome({value})"), "outcome"));
     }
     for (call, argument) in wrong {
         let error = run(&wallet, &format!("return await refused(w.{call});")).await;
@@ -437,7 +511,8 @@ async fn test_exports_message_is_told_where_it_stands() {
     });
     in_time(apart).await.unwrap();
     world.router.remove(world.payee.origin());
-    let message = in_time(reject(&driver, world.request)).await.unwrap();
+    let rejected = driver.reject_request(world.request, None);
+    let message = in_time(rejected).await.unwrap();
     let wallet: JsValue = JsWallet::new(driver).into();
     let told = run(
         &wallet,
@@ -561,9 +636,14 @@ async fn test_exports_feed_callback_may_make_every_call_before_it_returns() {
     for (name, answer) in by_call(&told[1]) {
         let expected = match name {
             "followFeed" => json!("AlreadyFollowed"),
-            // They run, and know no such event or notice.
+            // They run, and know no such event, notice or request.
             "acknowledgeEvents" => json!("NotSent"),
-            "acknowledgeNotice" => json!("Permanent"),
+            "acknowledgeNotice"
+            | "request"
+            | "rejectRequest"
+            | "cancelRequest"
+            | "requestDestinationPreview"
+            | "payRequest" => json!("Permanent"),
             _ => Value::Null,
         };
         assert_eq!(answer, &expected, "{name}");

@@ -19,7 +19,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use js_sys::{Promise, JSON};
+use js_sys::Promise;
 use paykit_sdk::{AppEnv, AppScopes, Paykit};
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_core::records::AuthRequest;
@@ -28,7 +28,7 @@ use wasm_bindgen::JsValue;
 use zeroize::Zeroizing;
 
 use super::wallet::JsWallet;
-use super::{argument, entries, member, nothing, plain, promise};
+use super::{argument, entries, json, member, nothing, plain, promise};
 use crate::driver::Driver;
 use crate::enrollment::Enrollment;
 use crate::error::WalletError;
@@ -222,11 +222,7 @@ fn reference_of(reference: &JsValue) -> Result<[u8; 16], WalletError> {
 }
 
 fn scopes_of(scopes: &JsValue) -> Result<AppScopes, WalletError> {
-    // It gives `undefined` for what has no JSON.
-    let json = JSON::stringify(scopes)
-        .ok()
-        .and_then(|json| json.as_string());
-    input::scopes(&json.unwrap_or_default())
+    input::scopes(&json(scopes))
 }
 
 /// Its secret is wiped here as it is dropped. The page's own text of it stays with the page.

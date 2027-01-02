@@ -19,16 +19,8 @@ async fn payer() -> (Payer, Arc<SlowHomeserver>) {
 }
 
 fn preview(p: &Payer) -> JoinHandle<Result<Vec<ShownDestination>, WalletError>> {
-    let request = p.world.request;
-    let preview = p.driver.with_payee(move |wallet| {
-        Box::pin(async move {
-            let options = PayOptions::default();
-            Ok(wallet
-                .request_destination_preview(&request, options)
-                .await?)
-        })
-    });
-    tokio::spawn(preview)
+    let (request, options) = (p.world.request, PayOptions::default());
+    tokio::spawn(p.driver.request_destination_preview(request, options))
 }
 
 /// A call that is done by now, with no time passed.
@@ -88,10 +80,7 @@ async fn test_driver_payment_ended_while_its_payee_is_asked_writes_nothing() {
     p.reopen_on(p.world.env()).await;
     assert_eq!(refused(closed.await.unwrap()), "Closed");
     assert_eq!(refused(shown.await.unwrap()), "Closed");
-    let held = p
-        .driver
-        .read(|wallet| Box::pin(async move { Ok(wallet.payments().await?.len()) }));
-    assert_eq!(held.await.unwrap(), 0);
+    assert!(p.driver.payments().await.unwrap().is_empty());
     assert_eq!(p.host.method.paid_for(), []);
     assert_eq!(p.status().await, RequestStatus::Open);
 }

@@ -24,7 +24,7 @@ mod object;
 mod payment;
 mod scopes;
 
-pub use payment::{payment_options, payment_outcome, preview_options};
+pub use payment::{attempt_id, payment_options, payment_outcome, preview_options, request_id};
 pub use scopes::scopes;
 
 pub use enc::{b64 as bytes_text, pubky_id as pubky_id_text};
