@@ -1450,8 +1450,9 @@ impl NativeWallet {
     /// - A payment the method has answered returns at once with what is known, and never as
     ///   `wait_ended`: one that was made as `PaidOutcomeUnwritten` or `PaidUnreported`, one that
     ///   wasn't with the error of a request without an answer, or as `Pending` if it waits for
-    ///   its record behind another call, `Uncertain` if it was made offline. The wallet writes the
-    ///   rest at a later `resumePayments`.
+    ///   its record behind another call, `Uncertain` if it was made offline. The wallet records a
+    ///   payment that waits behind another call by itself after that call. A `resumePayments`
+    ///   writes what is still missing.
     ///   The recording of a payment made offline is the one request that goes on once it is being
     ///   sent. So the host always goes by the call's answer.
     /// - A proposal that is saved already returns `Kept` and goes by itself, once.
