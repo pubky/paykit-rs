@@ -7,7 +7,6 @@
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
@@ -29,7 +28,7 @@ use super::super::request::*;
 use super::*;
 use crate::error::{WalletFailure, QUOTA_LIMITS};
 use crate::input::payment_outcome;
-use crate::testing::assert_written;
+use crate::testing::{assert_written, SampleFile};
 
 /// A type with samples of all its forms.
 trait Sample: Sized {
@@ -184,8 +183,8 @@ macro_rules! samples {
     ($($list:ident: $type:literal = $view:ident $form:tt)+) => {
         $(shape!($view $form);)+
 
-        fn listed(file: &mut File) {
-            $(file.list::<$view>(stringify!($list), $type);)+
+        fn listed(file: &mut SampleFile) {
+            $(file.list(stringify!($list), $type, $view::samples());)+
         }
     };
 }
@@ -542,56 +541,17 @@ impl Sample for PaymentOutcomeView {
     }
 }
 
-/// The TypeScript file with the samples.
-#[derive(Default)]
-struct File {
-    lists: String,
-    /// The type of each list.
-    types: String,
-    /// The names of the package's types.
-    imports: BTreeSet<String>,
-}
-
-impl File {
-    /// Add the samples of `T` as the list `name`, whose entries have the `type_name` of the package.
-    fn list<T: Sample + Serialize>(&mut self, name: &str, type_name: &str) {
-        self.values(name, type_name, T::samples());
-    }
-
-    fn values(&mut self, name: &str, type_name: &str, values: Vec<impl Serialize>) {
-        writeln!(self.lists, "\nexport const {name} = [").unwrap();
-        for value in values {
-            writeln!(self.lists, "  {},", serde_json::to_string(&value).unwrap()).unwrap();
-        }
-        writeln!(self.lists, "] as const satisfies readonly {type_name}[];").unwrap();
-        writeln!(self.types, "  {name}: {type_name};").unwrap();
-        let words = type_name.split(|c: char| !c.is_ascii_alphanumeric());
-        let types = words.filter(|word| !word.is_empty());
-        self.imports.extend(types.map(str::to_owned));
-    }
-
-    fn text(&self) -> String {
-        let imports = self.imports.iter();
-        let imports: String = imports.map(|name| format!("  {name},\n")).collect();
-        format!(
-            "import type {{\n{imports}}} from \"../src/index.js\";\n{}\n\
-             /** The type of the entries of each list. */\n\
-             export interface SampleTypes {{\n{}}}\n",
-            self.lists, self.types
-        )
-    }
-}
-
 #[test]
 fn test_answers_have_the_types_of_the_npm_package() {
-    let mut file = File::default();
-    file.list::<WholeNumber>("wholeNumbers", "WholeNumber");
+    let mut file = SampleFile::default();
+    file.list("wholeNumbers", "WholeNumber", WholeNumber::samples());
     listed(&mut file);
-    file.list::<EventView>("walletEvents", "WalletEvent");
-    file.list::<FeedReadView>("feedReads", "FeedRead");
-    file.values("feedEnds", "FeedEnd", FEED_ENDS.to_vec());
-    file.values("keptPeers", "KeptPeer", KEPT_PEERS.to_vec());
-    file.list::<PaymentOutcomeView>("paymentOutcomes", "PaymentOutcome");
+    file.list("walletEvents", "WalletEvent", EventView::samples());
+    file.list("feedReads", "FeedRead", FeedReadView::samples());
+    file.list("feedEnds", "FeedEnd", FEED_ENDS.to_vec());
+    file.list("keptPeers", "KeptPeer", KEPT_PEERS.to_vec());
+    let outcomes = PaymentOutcomeView::samples();
+    file.list("paymentOutcomes", "PaymentOutcome", outcomes);
     assert_written("answers.gen.ts", &file.text());
 }
 

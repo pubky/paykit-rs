@@ -1,5 +1,5 @@
 /** Whether two types are the same. */
-type Same<A, B> =
+export type Same<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
 
 /** Compiles only with the right answer to whether two types are the same. */

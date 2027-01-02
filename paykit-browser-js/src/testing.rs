@@ -1,5 +1,7 @@
 //! What the native tests of several modules share.
 
+use std::collections::BTreeSet;
+use std::fmt::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,6 +18,7 @@ use pubky_dispatch_client::app::HomeserverReader;
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::testing::{Router, TestSigner, START_MS};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::driver::Driver;
@@ -24,6 +27,43 @@ use crate::method::{EndpointSupport, HostRail, PaymentMethod};
 use crate::own_dispatch::OwnDispatch;
 use crate::runtime::{within, Runtime};
 use crate::test_world::BOLT11;
+
+/// The text of a TypeScript file with lists of samples, which compiles only if each sample has the
+/// type of its list.
+#[derive(Default)]
+pub(crate) struct SampleFile {
+    lists: String,
+    /// The type of each list.
+    types: String,
+    /// The names of the package's types.
+    imports: BTreeSet<String>,
+}
+
+impl SampleFile {
+    /// Add `samples` as the list `name`, whose entries have the `type_name` of the package.
+    pub(crate) fn list(&mut self, name: &str, type_name: &str, samples: Vec<impl Serialize>) {
+        writeln!(self.lists, "\nexport const {name} = [").unwrap();
+        for sample in samples {
+            writeln!(self.lists, "  {},", serde_json::to_string(&sample).unwrap()).unwrap();
+        }
+        writeln!(self.lists, "] as const satisfies readonly {type_name}[];").unwrap();
+        writeln!(self.types, "  {name}: {type_name};").unwrap();
+        let words = type_name.split(|c: char| !c.is_ascii_alphanumeric());
+        let types = words.filter(|word| !word.is_empty());
+        self.imports.extend(types.map(str::to_owned));
+    }
+
+    pub(crate) fn text(&self) -> String {
+        let imports = self.imports.iter();
+        let imports: String = imports.map(|name| format!("  {name},\n")).collect();
+        format!(
+            "import type {{\n{imports}}} from \"../src/index.js\";\n{}\n\
+             /** The type of the entries of each list. */\n\
+             export interface SampleTypes {{\n{}}}\n",
+            self.lists, self.types
+        )
+    }
+}
 
 /// Check that `text` is the file `name` in `paykit-browser-npm/test`, which the TypeScript tests read.
 /// With `PAYKIT_BROWSER_WRITE_SHAPES=1` in the environment it is written instead.

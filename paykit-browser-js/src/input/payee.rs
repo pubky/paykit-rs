@@ -20,7 +20,7 @@ use crate::error::WalletError;
 /// A one-time request to send.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Draft {
+pub(super) struct Draft {
     amount: Option<Map<String, Value>>,
     destination: Option<Map<String, Value>>,
     payment_reference: Option<String>,
@@ -38,7 +38,7 @@ struct Draft {
 /// [`RequestDestinationView`](crate::views::payee::RequestDestinationView) writes it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Destination {
+pub(super) struct Destination {
     kind: Option<String>,
     endpoints: Option<Vec<Map<String, Value>>>,
     app_id: Option<String>,
@@ -47,7 +47,7 @@ struct Destination {
 /// The rates of a request, as [`ConversionView`](crate::views::request::ConversionView) writes them.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FixedRates {
+pub(super) struct FixedRates {
     kind: Option<String>,
     rates: Option<Vec<Map<String, Value>>>,
 }
@@ -55,7 +55,7 @@ struct FixedRates {
 /// An endpoint of a request or of a list.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Endpoint {
+pub(super) struct Endpoint {
     identifier: Option<String>,
     payload: Option<String>,
     /// Of a list only.
@@ -67,7 +67,7 @@ struct Endpoint {
 // could be passed with another payment.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ReceiptOptions {
+pub(super) struct ReceiptOptions {
     store_only: Option<bool>,
     metadata_json: Option<String>,
     payment_reference: Option<String>,
