@@ -7,6 +7,33 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc25] - 2027-01-02
+
+Twenty-fifth published build of Paykit v0.2, for integration work. It is not the launch build.
+
+### The wallet
+
+- An entry by another app of the same user, such as one that was just connected, is no longer
+  refused for good only because the Homeserver didn't answer. Paykit holds it back, names nobody,
+  and judges it once the Homeserver answers. Nothing is paid on an entry that waits.
+- After a failed read of the Homeserver, Paykit tries again at most once in ten minutes, and takes
+  up to 16 such entries in one `receive`. So an entry can show some minutes after the Homeserver is
+  back, and later with more of them. Entries that rc24 had already refused stay refused until they
+  are written again.
+- After a restore in place, Paykit no longer takes a blocked person for unblocked because of an old
+  change the wallet hadn't finished taking in. The block list at the Dispatch was right.
+
+### Stores and Dispatch
+
+- Dispatch is pinned to `1ef2e97be878133c892bf40727bcf1e5d2213a56` on its `main` branch, and
+  `pubky-swap` moves with it. The stores keep their versions. A wallet that ran this build doesn't
+  go back to rc24, which doesn't know the form in which such an entry is held back. In Rust it is
+  `Unopened::Unconfirmed`, with `not_taken` set and nobody flagged.
+- A Dispatch address with an unusual IPv4 form, or whose host's last part starts with a digit, is
+  refused when it is set.
+- The service reads and checks less for many requests of an app. While an account is frozen for a
+  move, it refuses an app's request for a full key bundle with `410 moved`.
+
 ## [0.2.0-rc24] - 2027-01-01
 
 Twenty-fourth published build of Paykit v0.2, for integration work. It is not the launch build.
