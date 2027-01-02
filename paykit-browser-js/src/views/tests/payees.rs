@@ -111,21 +111,26 @@ async fn test_views_payee_request_has_every_member() {
 #[tokio::test]
 async fn test_views_payment_without_a_request_has_nothing_requested() {
     let (world, _wallet, _) = world().await;
-    let mut entry = sent(&world).await.entries.remove(0);
+    let mut activity = sent(&world).await;
+    let entry = &mut activity.entries[0];
     (entry.request_hash, entry.payment_reference) = (None, None);
-    (entry.destination, entry.amount, entry.created_at_ms) = (None, None, None);
+    (entry.destination, entry.created_at_ms) = (None, None);
     entry.proposal_expires_at_ms = None;
-    let view = entry_json(&entry);
+    let view = json_of(PayeeActivityView::from(activity));
+    assert_eq!(view["recurringLeftOut"], 0);
+    assert_eq!(view["entries"].as_array().unwrap().len(), 1);
+    let view = &view["entries"][0];
     for member in [
         "requestHash",
         "paymentReference",
         "destination",
-        "amount",
         "createdAtMs",
         "proposalExpiresAtMs",
     ] {
         assert_eq!(view[member], Value::Null, "{member}");
     }
+    // What the payer says they paid.
+    assert_eq!(view["amount"], json!({"asset": "btc", "value": "0.001"}));
 }
 
 #[tokio::test]

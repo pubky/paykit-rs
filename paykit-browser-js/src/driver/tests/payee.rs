@@ -8,7 +8,7 @@ use paykit_lib::bodies::ListEndpoint;
 use paykit_lib::periods::PeriodRef;
 use paykit_sdk::{
     PayOptions, PayeeActivity, PayeeStatus, PaymentEndpointIdentifier, PaymentEndpointPayload,
-    ReceiptDetails, SentRequest,
+    PaymentReference, ReceiptDetails, ReceiptsOf, SentRequest, UnrequestedPayment,
 };
 use pubky_dispatch_client::testing::{Router, TestSigner, START_MS};
 
@@ -19,6 +19,7 @@ use crate::test_world::{
     REQUEST,
 };
 use crate::testing::{no_dispatch, SlowDispatch};
+use crate::views::payee::PayeeActivityView;
 
 const LIST: &str = "paykit.private_payment_list";
 const CANCELLATION: &str = "paykit.payment_request_cancellation";
@@ -205,6 +206,52 @@ async fn test_driver_payment_of_a_billing_period_is_credited() {
     assert_eq!(paid_at, Some(START_MS));
     let receipt = driver.confirm_payment(record, ReceiptDetails::new());
     assert!(receipt.await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn test_driver_payment_without_a_request_is_listed_and_credited() {
+    let (world, mut payer, _) = world().await;
+    let World {
+        mut shop,
+        shop_rail,
+        ..
+    } = world;
+    let shared = shop.publish_list_to(payer.identity(), list("lnbc1one"));
+    Box::pin(shared).await.unwrap();
+    assert_eq!(received(&mut payer).await, [LIST]);
+    let paid = amount("btc", "0.003");
+    let payment = UnrequestedPayment::new(shop.identity(), paid.clone());
+    let attempt = Box::pin(payer.pay_without_request(payment)).await;
+    let attempt = attempt.outcome.unwrap().attempt_id();
+    let proof = payer.payments().await.unwrap().remove(0).proof.unwrap();
+    shop_rail.confirm_payment(&attempt, None, paid, proof.into_members());
+
+    let driver = Driver::start(shop, TestHost::default().rail(), no_dispatch());
+    driver.receive().await.unwrap();
+    let listed = driver.payee_activity().await.unwrap();
+    let unrequested = |entry: &&PayeeActivity| entry.request_hash.is_none();
+    let record = listed.entries.iter().find(unrequested).unwrap().record;
+    let listed = serde_json::to_value(PayeeActivityView::from(listed)).unwrap();
+    assert_eq!(listed["recurringLeftOut"], 0);
+    let listed = listed["entries"].as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    let unrequested = listed.iter().find(|entry| entry["requestHash"].is_null());
+    let unrequested = unrequested.unwrap();
+    assert_eq!(unrequested["amount"]["value"], "0.003");
+    assert_eq!(unrequested["status"], "ProofReceived");
+
+    let reference = PaymentReference::new("order-2").unwrap();
+    let details = ReceiptDetails::new().with_payment_reference(reference);
+    let receipt = driver.confirm_payment(record, details).await.unwrap();
+    driver.flush().await.unwrap();
+    Box::pin(payer.receive(None)).await.unwrap();
+    let receipts = payer.receipts(ReceiptsOf::All).await.unwrap().entries;
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(Some(&receipts[0].msg_id), receipt.as_ref());
+    assert_eq!(receipts[0].payment_reference.as_deref(), Some("order-2"));
+    let listed = driver.payee_activity().await.unwrap().entries;
+    let credited = listed.iter().find(|entry| entry.record == record).unwrap();
+    assert_eq!(credited.status, PayeeStatus::Receipted);
 }
 
 #[tokio::test]

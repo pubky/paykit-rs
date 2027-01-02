@@ -481,23 +481,23 @@ async fn test_feed_receive_tells_that_the_app_is_removed_during_the_silence() {
 }
 
 /// Neither a newer document of the same generation nor one that doesn't verify says that the account
-/// left.
+/// left, and no document says nothing.
 #[tokio::test]
 async fn test_feed_document_that_names_no_other_dispatch_ends_no_question() {
-    for case in ["newer", "another's", "no document"] {
+    for case in ["newer", "another's", "no document", "no file", "down"] {
         let (mut s, follower) = Silent::asked().await;
         let signer = &s.p.world.payer;
-        if case == "newer" {
-            signer.sign_next(|_| {}).unwrap();
-        } else {
-            let other = s.p.world.payee.sign_next(|doc| doc.generation += 1);
-            let other = serde_json::to_vec(other.unwrap().signed()).unwrap();
-            let file = if case == "another's" {
-                other
-            } else {
-                b"{".to_vec()
-            };
-            signer.homeserver().put(s.p.id, IDENTITY_PATH, file);
+        let homeserver = signer.homeserver();
+        match case {
+            "newer" => drop(signer.sign_next(|_| {}).unwrap()),
+            "another's" => {
+                let other = s.p.world.payee.sign_next(|doc| doc.generation += 1);
+                let other = serde_json::to_vec(other.unwrap().signed()).unwrap();
+                homeserver.put(s.p.id, IDENTITY_PATH, other);
+            }
+            "no document" => homeserver.put(s.p.id, IDENTITY_PATH, b"{".to_vec()),
+            "no file" => homeserver.remove(s.p.id, IDENTITY_PATH),
+            _ => homeserver.set_down(true),
         }
         let looks = s.looks();
         s.pass(LIMIT_MS).await;
