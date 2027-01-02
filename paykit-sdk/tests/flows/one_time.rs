@@ -2357,6 +2357,32 @@ async fn test_request_to_answer_refuses_as_the_answer_while_the_record_awaits_it
 }
 
 #[tokio::test]
+async fn test_request_to_answer_reads_a_request_only_another_own_app_received() {
+    // The phone alone received the request and wrote its record. The wallet's records are listed
+    // and its copy lacks that one: a mere read says that there is no such request, and the call
+    // before an answer reads it from the Dispatch, as the answer would.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    let mut shop = w.shop().await;
+    wallet.receive(None).await.unwrap();
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    phone.receive(None).await.unwrap();
+    let unheld = wallet.request(&request).await.unwrap_err();
+    assert_eq!(unheld.refusal(), Some(&Refusal::NotFound));
+
+    let asked = wallet.request_to_answer(&request).await.unwrap();
+    assert!(asked == phone.request(&request).await.unwrap());
+    assert_eq!(asked.request, request);
+    assert_eq!(asked.status, RequestStatus::Open);
+    wallet.reject_request(&request, None).await.unwrap();
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::Rejected
+    );
+}
+
+#[tokio::test]
 async fn test_request_to_answer_needs_the_scope_of_an_answer() {
     let w = World::new();
     let scopes = paykit_sdk::AppScopes::new().contacts();
