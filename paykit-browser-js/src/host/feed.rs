@@ -17,17 +17,19 @@ use crate::views::js::js_value;
 /// Give `read` to the host's `on_read`, and tell whether the host took it: it answered `true`, or a
 /// promise of it. Any other answer and every error say no.
 ///
+/// The callback is called before this returns, and the future only waits for its answer: a loop that
+/// was stopped during the read drops that future, and the host still gets the read.
+///
 /// The loop waits for the callback without the wallet, so the callback may call the wallet and
 /// await that, also before it returns. No other callback may.
 pub fn hand_over(on_read: &Function, read: &impl Serialize) -> BoxFuture<'static, bool> {
-    let (on_read, read) = (on_read.clone(), js_value(read));
-    Box::pin(async move {
-        let answered = run_local(async move {
-            let returned = on_read.call1(&JsValue::UNDEFINED, &read?)?;
-            JsFuture::from(Promise::resolve(&returned)).await
-        });
-        matches!(answered.await, Ok(Ok(taken)) if taken.as_bool() == Some(true))
-    })
+    let returned = js_value(read).and_then(|read| on_read.call1(&JsValue::UNDEFINED, &read));
+    // Made now too: it listens to the promise, so one that rejects later is never unhandled.
+    let answer = returned.map(|returned| JsFuture::from(Promise::resolve(&returned)));
+    let answered = run_local(async move { answer?.await });
+    Box::pin(
+        async move { matches!(answered.await, Ok(Ok(taken)) if taken.as_bool() == Some(true)) },
+    )
 }
 
 /// Ends once the host's `AbortSignal` is aborted, and never without a signal (`undefined` or

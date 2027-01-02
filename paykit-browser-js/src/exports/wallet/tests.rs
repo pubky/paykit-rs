@@ -1,7 +1,9 @@
 //! The calls of a wallet at the scripted Dispatch, made by JavaScript.
 
-use paykit_sdk::MAX_OPEN_REQUESTS_PER_SENDER;
+use js_sys::Reflect;
+use paykit_sdk::{Timer, MAX_OPEN_REQUESTS_PER_SENDER};
 use pubky_dispatch_client::testing::{Seeds, TestIdentity};
+use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 use serde_json::{json, Value};
 use wasm_bindgen_futures::JsFuture;
 use wasm_bindgen_test::wasm_bindgen_test;
@@ -10,6 +12,7 @@ use super::*;
 use crate::exports::enrollment::{open, WalletHost};
 use crate::exports::tests::{refused, run};
 use crate::host::tests::{js, payer, rail};
+use crate::host::WorkerRuntime;
 use crate::input::{bytes_text, pubky_id_text};
 use crate::runtime::in_callback;
 use crate::test_world::{give_up_a_message, received, reject, send_request, World, REJECTION};
@@ -453,6 +456,140 @@ async fn test_exports_feed_callback_may_call_the_wallet() {
         told,
         json!([[[null, true, 0]], [], "AlreadyFollowed", "Stopped"])
     );
+}
+
+#[wasm_bindgen_test]
+async fn test_exports_feed_callback_may_make_every_call_before_it_returns() {
+    let (_world, wallet) = wallet().await;
+    let made = calls().into_iter().map(|(name, arguments)| {
+        // Another loop would read beside the one that waits here.
+        let done = if name == "followFeed" {
+            "(end) => end"
+        } else {
+            "() => null"
+        };
+        format!("w.{name}({arguments}).then({done}, (error) => error.kind)")
+    });
+    let made = made.collect::<Vec<_>>().join(", ");
+    let told = run(
+        &wallet,
+        &format!(
+            "let told;
+            const end = await w.followFeed(() => {{
+                const made = [{made}];
+                return Promise.all(made).then((all) => {{ told = all; return false; }});
+            }});
+            return [end, told];"
+        ),
+    )
+    .await;
+    assert_eq!(told[0], "NotTaken");
+    for (answer, (name, _)) in told[1].as_array().unwrap().iter().zip(calls()) {
+        let expected = match name {
+            "followFeed" => json!("AlreadyFollowed"),
+            // They run, and know no such event or notice.
+            "acknowledgeEvents" => json!("NotSent"),
+            "acknowledgeNotice" => json!("Permanent"),
+            _ => Value::Null,
+        };
+        assert_eq!(answer, &expected, "{name}");
+    }
+}
+
+#[wasm_bindgen_test]
+async fn test_exports_feed_callback_may_end_the_loop_before_it_returns() {
+    for (ends, end) in [
+        ("stop.abort()", "Stopped"),
+        ("closed = w.close()", "Closed"),
+    ] {
+        let (world, wallet) = wallet().await;
+        world.hold_feed_waits();
+        let told = run(
+            &wallet,
+            &format!(
+                "const stop = new AbortController();
+                let reads = 0;
+                let closed;
+                const end = await w.followFeed(() => {{ reads += 1; {ends}; return true; }},
+                    stop.signal).catch(({{ kind }}) => kind);
+                await closed;
+                return [end, reads];"
+            ),
+        )
+        .await;
+        assert_eq!(told, json!([end, 1]), "{ends}");
+    }
+}
+
+/// A Dispatch that calls the function `asked` of `page` as each request comes, and answers a
+/// moment later.
+struct SlowDispatch {
+    inner: Arc<dyn Transport>,
+    page: JsValue,
+}
+
+impl Transport for SlowDispatch {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        Box::pin(async move {
+            let asked = Reflect::get(&self.page, &"asked".into()).unwrap();
+            let asked: Function = asked.unchecked_into();
+            asked.call0(&self.page).unwrap();
+            WorkerRuntime.sleep(1).await;
+            self.inner.send(request).await
+        })
+    }
+}
+
+#[wasm_bindgen_test]
+async fn test_exports_feed_ended_during_a_read_still_gives_it_to_the_host() {
+    for (ends, end) in [
+        ("stop.abort()", "Stopped"),
+        ("closed = wallet.close()", "Closed"),
+    ] {
+        for on_read in [
+            "() => new Promise(() => {})",
+            "async () => true",
+            "() => { throw new Error('no'); }",
+            "async () => { throw new Error('no'); }",
+        ] {
+            let (world, wallet) = wallet().await;
+            let page = js("{ asked: () => {} }");
+            Reflect::set(&page, &"wallet".into(), &wallet).unwrap();
+            let slow = SlowDispatch {
+                inner: world.payer.dispatch().transport(),
+                page: page.clone(),
+            };
+            world.router.add(world.payer.origin(), Arc::new(slow));
+            let told = run(
+                &page,
+                &format!(
+                    "const {{ wallet }} = w;
+                    const stop = new AbortController();
+                    let closed;
+                    w.asked = () => {{ w.asked = () => {{}}; {ends}; }};
+                    let unhandled = 0;
+                    const count = () => {{ unhandled += 1; }};
+                    process.on('unhandledRejection', count);
+                    const reads = [];
+                    const end = await wallet.followFeed(({{ report, error }}) => {{
+                        reads.push([report !== null, error]);
+                        return ({on_read})();
+                    }}, stop.signal).catch(({{ kind }}) => kind);
+                    await closed;
+                    await new Promise((resolve) => setTimeout(resolve, 5));
+                    process.off('unhandledRejection', count);
+                    return [end, reads, unhandled];"
+                ),
+            )
+            .await;
+            let expected = json!([end, [[true, null]], 0]);
+            assert_eq!(told, expected, "{ends}, {on_read}");
+        }
+    }
 }
 
 #[wasm_bindgen_test]

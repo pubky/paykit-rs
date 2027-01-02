@@ -47,7 +47,8 @@ impl Driver<Paykit> {
     /// succeeded.
     ///
     /// `stop` ends a wait or a pause at once, and so does closing the wallet. A read under way ends
-    /// first, and is still handed over, but the loop then no longer waits for the host to take it.
+    /// first, and is still handed over, but the loop then no longer waits for the host to take it: it
+    /// calls `hand_over`, and drops the future it returns.
     /// Dropping the future ends a wait too, but loses the report of a read under way.
     ///
     /// # Errors
