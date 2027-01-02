@@ -6,10 +6,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use paykit_browser::store::WrappingKey;
+use paykit_sdk::rail::ProofCheck;
 use paykit_sdk::{
     AttemptId, CandidateId, EndpointSource, PaidFor, PayOptions, PayOutcome, PaymentAmount,
     PaymentEndpointCandidate, PaymentEndpointIdentifier, PaymentEndpointPayload, Rail, RailError,
-    RailOutcome, RequestStatus, SettlementAnswer,
+    RailOutcome, ReceiptDetails, RequestStatus, SettlementAnswer,
 };
 use pubky_dispatch_client::app::HomeserverReader;
 use pubky_dispatch_client::error::TransportError;
@@ -515,6 +516,136 @@ async fn test_host_method_pays_a_request_of_the_sdk() {
             "allowanceRecordKey": null,
         })
     );
+}
+
+/// The check of a payment's proof, as the payee's app of the SDK asks for it, with the payer's and
+/// the payee's Pubky ID and the attempt.
+async fn proof_check() -> (ProofCheck, [String; 3]) {
+    let (mut world, driver) =
+        payer("{ pay: () => ({ status: 'Paid', proofJson: '{\"preimage\":\"00\"}' }) }").await;
+    let PayOutcome::Paid { attempt_id, .. } = pay(&world, &driver).await else {
+        panic!("not paid");
+    };
+    let proof = Map::from_iter([("preimage".to_owned(), json!("00"))]);
+    let credited = world.confirm_payment(&attempt_id, proof, ReceiptDetails::new());
+    credited.await;
+    let names = [
+        pubky_id_text(&world.payer.identity().public()),
+        pubky_id_text(&world.request.payee),
+        attempt_id.to_text(),
+    ];
+    (world.shop_rail.proof_checks().remove(0), names)
+}
+
+/// The rail of a payment method that can tell who paid, with `members` in place of its own.
+fn rail_stating_payer(members: &str) -> HostRail {
+    rail(&format!(
+        r#"{{ endpoints: [{{ identifier: "{BOLT11}", statesPayer: true }}],
+            paidBy: () => true, ...{members} }}"#
+    ))
+}
+
+#[wasm_bindgen_test]
+async fn test_host_method_is_given_the_proof_and_then_its_sender() {
+    let (check, [payer, payee, attempt_id]) = proof_check().await;
+    let rail = rail_stating_payer(
+        "{
+            verify: async (...given) => { globalThis.givenToVerify = given; return 1767225600000; },
+            paidBy: async (...given) => { globalThis.givenToPaidBy = given; return true; },
+        }",
+    );
+    let verified = rail.verify(check.clone()).await;
+    assert_eq!(verified, Ok(Some(1_767_225_600_000)));
+    // Another one than the proof's payer, so that the two can't be taken for each other.
+    let sender = [7; 32];
+    assert_eq!(rail.paid_by(check, sender).await, Ok(true));
+
+    let given = js("JSON.stringify([globalThis.givenToVerify, globalThis.givenToPaidBy])");
+    let given: Value = serde_json::from_str(&given.as_string().unwrap()).unwrap();
+    let proof = json!({
+        "payer": payer,
+        "payee": payee,
+        "identifier": BOLT11,
+        "payload": PAYLOAD,
+        "amount": { "asset": "btc", "value": "0.001" },
+        "paidFor": "Request",
+        "attemptId": attempt_id,
+        "proofJson": r#"{"preimage":"00"}"#,
+    });
+    assert_eq!(given, json!([[proof], [proof, pubky_id_text(&sender)]]));
+}
+
+#[wasm_bindgen_test]
+async fn test_host_method_says_who_paid_only_by_true_or_false() {
+    let (check, _) = proof_check().await;
+    let paid_by = |body: &str| {
+        let rail = rail_stating_payer(&format!("{{ paidBy: {body} }}"));
+        let check = check.clone();
+        async move { rail.paid_by(check, [7; 32]).await }
+    };
+    for (body, paid) in [
+        ("() => true", true),
+        ("async () => true", true),
+        ("() => false", false),
+        ("async () => false", false),
+    ] {
+        assert_eq!(paid_by(body).await, Ok(paid), "{body}");
+    }
+    // After `false` the proof can be dropped for good, so nothing else is read as one.
+    for body in [
+        "() => undefined",
+        "async () => {}",
+        "() => null",
+        "() => 0",
+        "() => 1",
+        "() => 'secret'",
+        "() => { throw new Error('secret'); }",
+        "async () => { throw new Error('secret'); }",
+    ] {
+        let paid = paid_by(body).await;
+        assert_no_host_text(&paid);
+        assert!(
+            matches!(paid, Err(RailError::Unavailable(_))),
+            "{body}: {paid:?}"
+        );
+    }
+    // A method with no endpoint that states the payer isn't asked.
+    let not_asked = rail("{ paidBy: () => false }")
+        .paid_by(check, [7; 32])
+        .await;
+    assert!(
+        matches!(not_asked, Err(RailError::Unavailable(_))),
+        "{not_asked:?}"
+    );
+}
+
+#[wasm_bindgen_test]
+async fn test_host_method_verifies_by_a_time_or_null() {
+    let (check, _) = proof_check().await;
+    let verify = |body: &str| {
+        let rail = rail(&format!("{{ verify: {body} }}"));
+        let check = check.clone();
+        async move { rail.verify(check).await }
+    };
+    assert_eq!(verify("() => 5").await, Ok(Some(5)));
+    assert_eq!(verify("() => null").await, Ok(None));
+    assert_eq!(verify("async () => null").await, Ok(None));
+    for body in [
+        "() => undefined",
+        "() => true",
+        "() => -1",
+        "() => NaN",
+        "() => 'secret'",
+        "() => { throw new Error('secret'); }",
+        "async () => { throw new Error('secret'); }",
+    ] {
+        let verified = verify(body).await;
+        assert_no_host_text(&verified);
+        assert!(
+            matches!(verified, Err(RailError::Unavailable(_))),
+            "{body}: {verified:?}"
+        );
+    }
 }
 
 #[wasm_bindgen_test]
