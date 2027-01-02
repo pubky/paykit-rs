@@ -26,8 +26,8 @@ impl JsWallet {
     /// **Once it resolved, the request is made. Never send a second one for it, whatever `delivery`
     /// says**: the payer could pay both. The wallet delivers it with no further call while it is
     /// open, and `flush` tries it once more. One whose `delivery` is `Kept` waits for the Dispatch: it
-    /// goes with a `flush` after the next `receive` that succeeds. A payer whom the user blocks gets
-    /// nothing.
+    /// goes by itself once a `receive` succeeds. If the wallet was closed before that, call `flush`
+    /// after the first `receive` that succeeds. A payer whom the user blocks gets nothing.
     ///
     /// # When it rejects
     ///

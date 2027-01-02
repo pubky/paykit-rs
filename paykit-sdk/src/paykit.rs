@@ -865,6 +865,10 @@ pub struct Paykit {
     pub(crate) read_for_record_edit: bool,
     /// See [`Paykit::kept_to_send`].
     pub(crate) kept_to_send: bool,
+    /// Whether a batch kept from an earlier call waits for the Dispatch, and its messages with it.
+    /// Once the batch went, this becomes `kept_to_send` (`Paykit::kept_went`). A load doesn't look
+    /// for the batches of an earlier run: a read that can't send one sets this.
+    pub(crate) kept_waits: bool,
     /// Whether every read kept in `first_read_summary` was made by
     /// `Paykit::read_before_record_edit`: those receives decided the held messages already,
     /// so a flush makes no extra receive for them ([`Paykit::flush`]).
@@ -1041,6 +1045,7 @@ impl Paykit {
             complete_history_answer: None,
             read_for_record_edit: false,
             kept_to_send: false,
+            kept_waits: false,
             kept_reads_for_record_edit_only: false,
             own_record_unknown: false,
             held_change_untold: true,
@@ -2314,6 +2319,13 @@ impl Paykit {
             }
             Err(error) => return Err(error.into()),
         };
+        // The client sends the kept batches before it reads the feed.
+        let waits = |event: &AppEvent| matches!(event, AppEvent::KeptBatchesWaiting { .. });
+        if report.events.iter().any(waits) {
+            self.kept_waits = true;
+        } else {
+            self.kept_went();
+        }
         // Keep a durable Paykit-side mark for any obligation whose claim was just observed
         // SETTLED in the feed or claim reread so a later recreated FREE claim cannot erase it
         // (Paykit spec 7.2, Kept proofs). First after the read: the client tells a claim's

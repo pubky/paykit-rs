@@ -181,8 +181,8 @@ does when a call rejects is there, and in the docs of `requestDestinationPreview
    `{ amount: { asset: "btc", value: "0.001" }, paymentReference, destination: { kind: "Endpoints",
    endpoints: [{ identifier, payload }] } }`. Once it resolved, the request is made. Store the
    `requestHash` of its `request` on the order, and never send a second one, whatever its `delivery`
-   says: the payer could pay both. One that is `Kept` goes with a `flush` after the next `receive`
-   that succeeds.
+   says: the payer could pay both. One that is `Kept` goes by itself once a `receive` succeeds. If the
+   page was closed before that, it goes with the first `flush` after that `receive`.
 3. After a `receive`, find the order in the `entries` of `payeeActivity` by that hash. Its `status`
    says how it stands. `ProofReceived` is only the payer's word that they paid.
 4. Call `confirmPayment(record, {})` with the `record` of that entry. An ID says that the payment is

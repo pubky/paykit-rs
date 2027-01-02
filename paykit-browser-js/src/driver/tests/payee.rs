@@ -92,7 +92,7 @@ async fn test_driver_sent_request_goes_with_no_further_call() {
 }
 
 #[tokio::test]
-async fn test_driver_request_kept_for_a_lost_dispatch_goes_once_with_a_later_flush() {
+async fn test_driver_request_kept_for_a_lost_dispatch_goes_once_after_the_next_receive() {
     let mut p = Payee::new().await;
     p.router.remove(p.signer.origin());
     let sent = p.send().await.unwrap();
@@ -104,11 +104,8 @@ async fn test_driver_request_kept_for_a_lost_dispatch_goes_once_with_a_later_flu
     p.router
         .add_dispatch(p.signer.origin(), p.signer.dispatch());
     assert!(p.payer_receives().await.is_empty());
-    // The read records the request and queues its message.
     p.driver.receive().await.unwrap();
-    assert!(p.payer_receives().await.is_empty());
     assert_eq!(p.listed().await.len(), 2);
-    p.driver.flush().await.unwrap();
     assert_eq!(p.payer_receives().await, [REQUEST]);
     p.driver.flush().await.unwrap();
     assert!(p.payer_receives().await.is_empty());
