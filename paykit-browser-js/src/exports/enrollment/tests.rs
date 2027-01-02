@@ -403,6 +403,7 @@ async fn test_exports_enrollment_names_the_host_member_it_refuses() {
         ("{ extraPorts: 8443 }", "extraPorts"),
         ("{ extraPorts: ['8443'] }", "extraPorts"),
         ("{ extraPorts: [443, 65536] }", "extraPorts"),
+        ("{ extraPorts: [8443, 0] }", "extraPorts"),
     ] {
         let [begin, prepare, accept, complete, open] = exported(&host(members));
         for call in [complete, open] {

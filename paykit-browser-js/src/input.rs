@@ -101,9 +101,13 @@ pub fn whole_number(number: f64, field: &'static str) -> Result<u64, WalletError
 ///
 /// # Errors
 ///
-/// [`WalletError::InvalidInput`] naming `field`, for a number that is no whole number up to 65,535.
+/// [`WalletError::InvalidInput`] naming `field`, for a number that is no whole number from 1 to
+/// 65,535.
 pub fn port(number: f64, field: &'static str) -> Result<u16, WalletError> {
-    u16::try_from(whole_number(number, field)?).map_err(|_| WalletError::InvalidInput { field })
+    u16::try_from(whole_number(number, field)?)
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or(WalletError::InvalidInput { field })
 }
 
 /// The ID of a duty event, as [`event_id_text`] writes it.
@@ -251,10 +255,11 @@ mod tests {
     }
 
     #[test]
-    fn test_input_port_is_a_whole_number_of_sixteen_bits() {
+    fn test_input_port_is_a_whole_number_of_sixteen_bits_above_zero() {
+        assert_eq!(port(1.0, "extraPorts").unwrap(), 1);
         assert_eq!(port(8443.0, "extraPorts").unwrap(), 8443);
         assert_eq!(port(65_535.0, "extraPorts").unwrap(), u16::MAX);
-        for given in [65_536.0, -1.0, 443.5, f64::NAN] {
+        for given in [0.0, -0.0, 65_536.0, -1.0, 443.5, f64::NAN] {
             assert_eq!(refused(port(given, "extraPorts")), "extraPorts");
         }
     }
