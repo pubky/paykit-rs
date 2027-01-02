@@ -113,7 +113,8 @@ fn receipt_json() -> Value {
     })
 }
 
-/// Every event with a shape of its own that no acknowledgement waits for, with its JSON.
+/// Every event with fields that no acknowledgement waits for, and one that comes with its name
+/// alone, each with its JSON.
 fn named_events() -> Vec<(AppEvent, Value)> {
     let (key, key_text) = bytes::<32>(5);
     let (writer, writer_text) = bytes::<16>(6);
@@ -272,7 +273,7 @@ fn storage_text(error: StoreError) -> String {
     paykit_browser_js::error::WalletError::from(error).to_string()
 }
 
-/// Every event without a shape of its own that a test outside the client can build.
+/// Every other event without fields that a test outside the client can build.
 fn other_events() -> Vec<AppEvent> {
     let (key, app, text) = ([5; 32], [6; 16], || "text".to_owned());
     vec![
@@ -474,7 +475,7 @@ fn duties() -> Vec<(Value, Value)> {
         recovery(json!(name), wire.unwrap())
     };
     let other = |family: &str, name: &str, fields: Value| {
-        let view = json!({"family": family, "kind": "Other", "name": name});
+        let view = json!({"family": family, "kind": name});
         (json!({ name: fields }), view)
     };
     let delete = json!({
@@ -634,7 +635,7 @@ fn duties() -> Vec<(Value, Value)> {
         other("Account", "MemberChanged", json!({"protocol": "paykit"})),
         (
             json!("AccountGone"),
-            json!({"family": "Account", "kind": "Other", "name": "AccountGone"}),
+            json!({"family": "Account", "kind": "AccountGone"}),
         ),
     ]
 }
@@ -732,11 +733,10 @@ async fn test_events_have_their_shape_and_keep_their_id() {
 }
 
 #[test]
-fn test_events_without_a_shape_come_as_other_with_their_name() {
+fn test_events_without_fields_come_with_their_name_as_the_kind() {
     for event in other_events() {
         let expected = json!({
-            "id": null, "family": ffi_family(event.clone()), "kind": "Other",
-            "name": case(&event),
+            "id": null, "family": ffi_family(event.clone()), "kind": case(&event),
         });
         assert_eq!(view(event), expected);
     }
@@ -756,11 +756,11 @@ async fn test_events_have_the_families_names_and_fields_of_the_other_bindings() 
         assert_eq!(members.remove("family").unwrap(), family, "{name}");
         let fields = declared.get(&(family.to_owned(), name.clone())).unwrap();
         seen.insert((family.to_owned(), name.clone()));
-        if members["kind"] == "Other" {
-            assert_eq!(members["name"], name);
+        assert_eq!(members.remove("kind").unwrap(), name);
+        if members.is_empty() {
+            // It comes without fields.
             continue;
         }
-        assert_eq!(members.remove("kind").unwrap(), name);
         let members: BTreeSet<String> = members.keys().cloned().collect();
         let expected: BTreeSet<String> = fields
             .iter()

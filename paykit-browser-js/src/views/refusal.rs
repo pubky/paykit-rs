@@ -8,13 +8,14 @@ use crate::error::PaymentRefusal;
 use crate::input::{bytes_text, pubky_id_text, WholeNumber};
 use crate::refusals::Refusals;
 
-/// What was refused and, for the five refusals a user may confirm, the evidence to show them and
-/// the reference that confirms it.
+/// What was refused. Only a refusal whose `ref` isn't `null` can be confirmed, whatever its `code`
+/// or `evidence`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefusalView {
     /// What the page passes back once the user confirmed exactly this refusal
-    /// ([`Refusals::get`]). `null` for every refusal that can't be confirmed.
+    /// ([`Refusals::get`]). `null` for every refusal that can't be confirmed. It may also be `null`
+    /// for one that usually has it: the user then can't confirm this one.
     #[serde(rename = "ref")]
     pub reference: Option<String>,
     /// What was refused, as a stable name.
@@ -24,7 +25,8 @@ pub struct RefusalView {
     /// Whether an attempt was written and then failed, with nothing paid. The rest of this view is
     /// then the refusal that failed it, which is also the one to confirm.
     pub attempt_failed: bool,
-    /// What the user must see to confirm it. `null` for a refusal that can't be confirmed.
+    /// What to show the user about it, `null` if there is nothing. It only describes: it may come
+    /// for any refusal, also one that can't be confirmed.
     pub evidence: Option<EvidenceView>,
 }
 
@@ -33,18 +35,36 @@ impl RefusalView {
     pub fn new(refusal: &PaymentRefusal, refusals: &mut Refusals) -> Self {
         let cause = refusal.attempted_failure();
         let shown = cause.as_ref().unwrap_or(refusal);
-        let evidence = EvidenceView::of(shown.sdk());
         Self {
-            reference: evidence.as_ref().and_then(|_| refusals.keep(shown.sdk())),
+            reference: confirmable(shown.sdk())
+                .then(|| refusals.keep(shown.sdk()))
+                .flatten(),
             code: shown.code(),
             reason: shown.reason(),
             attempt_failed: cause.is_some(),
-            evidence,
+            evidence: EvidenceView::of(shown.sdk()),
         }
     }
 }
 
-/// What the user must see to confirm a refusal. A refusal without any can't be confirmed.
+/// Whether a user may confirm `refusal`. Each such refusal has evidence, which the user must see
+/// first.
+fn confirmable(refusal: &Refusal) -> bool {
+    match refusal {
+        Refusal::HeldAfterRestore { .. }
+        | Refusal::Blocked { .. }
+        | Refusal::MayBePaid { doubt: Some(_), .. }
+        | Refusal::Transfer { .. } => true,
+        // Of any other source, the user can't be shown where the rate comes from.
+        Refusal::PricedByRate { payment } => matches!(
+            payment.source,
+            RateSource::Request | RateSource::PeriodDetails { .. }
+        ),
+        _ => false,
+    }
+}
+
+/// What a refusal is about. Of one the user may confirm, it is what they must see to do so.
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all_fields = "camelCase")]
 pub enum EvidenceView {
@@ -110,7 +130,7 @@ pub enum EvidenceView {
 }
 
 impl EvidenceView {
-    /// The evidence of a refusal a user may confirm, `None` for every other.
+    /// The evidence of `refusal`, `None` if it has none here.
     fn of(refusal: &Refusal) -> Option<Self> {
         Some(match refusal {
             Refusal::HeldAfterRestore { held } => Self::HeldAfterRestore {

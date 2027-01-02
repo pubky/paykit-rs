@@ -622,7 +622,7 @@ fn full_summary() -> (ReceiveSummary, Value) {
         "heldCursor": {"kind": "Ahead", "held": 9, "position": 8}, "sendersAwaited": 4,
         "events": [
             {"id": null, "family": "Key", "kind": "ListingWaitsForKey"},
-            {"id": null, "family": "Inbox", "kind": "Other", "name": "Held"},
+            {"id": null, "family": "Inbox", "kind": "Held"},
         ],
         "applied": ["msg-1"],
         "heldMessages": {"released": 1, "withdrawn": 2, "stillHeld": 3}, "resends": 5,

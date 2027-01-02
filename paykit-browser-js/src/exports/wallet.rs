@@ -44,6 +44,9 @@ use crate::views::receive::ReceiveReportView;
 ///   `unacknowledgedEvents` lists, and waits for the next read that succeeds before it acknowledges
 ///   as above.
 ///
+/// The `kind` of an event says what happened. The host takes a `kind` it doesn't know like `Other`:
+/// it stores the event's `id`, and acknowledges it as usual.
+///
 /// A `StoredEntryDropped` event of a message that waited for admission may have to wait longer: the
 /// host guide says when, under "Notices and errors".
 #[wasm_bindgen(js_name = Wallet)]

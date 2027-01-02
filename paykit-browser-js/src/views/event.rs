@@ -1,8 +1,8 @@
 //! What happened in the wallet, for the page to show or act on ([`AppEvent`]).
 //!
 //! The host stores what an event says, then acknowledges the events up to its ID. Every event that
-//! waits for that has its ID here, also one without a shape of its own: none could otherwise be
-//! acknowledged, and it would come again at each start.
+//! waits for that has its ID here, also one without fields: none could otherwise be acknowledged,
+//! and it would come again at each start.
 
 use pubky_dispatch_client::app::{
     Alarm, AppEvent, CertificateRefusal, DropReason, EntryReceipt, ListsLeftOut, RecordBaseCause,
@@ -14,7 +14,8 @@ use serde::Serialize;
 use super::error::ErrorView;
 use crate::input::{bytes_text, event_id_text, pubky_id_text, WholeNumber};
 
-/// One event.
+/// One event. A page takes a `kind` it doesn't know like `Other`: it stores the `id`, and
+/// acknowledges it as usual.
 #[derive(Serialize)]
 pub struct EventView {
     /// The ID to acknowledge it by ([`input::event_id`](crate::input::event_id)). `null` only for
@@ -23,19 +24,23 @@ pub struct EventView {
     /// What it is about: `Inbox`, `Delivery`, `Record`, `Key`, `Account` or `Recovery`, and `Other`
     /// for an event this version doesn't know.
     pub family: &'static str,
-    /// What happened: its `kind` and the fields of that kind.
+    /// What happened, by the name the event has in the Swift and Kotlin bindings, such as
+    /// `Rotated`, also when it has no fields here. `Other` for an event this version doesn't know.
+    pub kind: &'static str,
+    /// The fields of its `kind`, beside the members above.
     #[serde(flatten)]
-    pub event: EventKindView,
+    pub fields: Option<EventFieldsView>,
 }
 
 impl From<AppEvent> for EventView {
     fn from(event: AppEvent) -> Self {
         let id = event.id().map(event_id_text);
-        let (family, name) = family_and_name(&event);
+        let (family, kind) = family_and_name(&event);
         Self {
             id,
             family,
-            event: EventKindView::new(event, name),
+            kind,
+            fields: EventFieldsView::of(event),
         }
     }
 }
@@ -45,7 +50,7 @@ macro_rules! families {
     ($event:expr, $($family:ident { $($name:ident),+ $(,)? })+) => {
         match $event {
             $($(AppEvent::$name { .. } => (stringify!($family), stringify!($name)),)+)+
-            _ => ("Other", "Unknown"),
+            _ => ("Other", "Other"),
         }
     };
 }
@@ -89,12 +94,14 @@ fn family_and_name(event: &AppEvent) -> (&'static str, &'static str) {
     }
 }
 
-/// What happened. The events the host guide tells a host to act on have their own shape, and every
-/// other comes as `Other` with its name. So does one that asks for a call this crate doesn't have,
-/// such as a backup or a push registration.
+/// The fields of an event, in a case named like its `kind`. The events the host guide tells a host
+/// to act on have them, and every other comes with its `kind` alone. So does one that asks for a
+/// call this crate doesn't have, such as a backup or a push registration, and one that says all
+/// with its name: `ListingWaitsForKey`, when the wallet's records can't be listed until the
+/// identity's signer stores a key.
 #[derive(Serialize)]
-#[serde(tag = "kind", rename_all_fields = "camelCase")]
-pub enum EventKindView {
+#[serde(untagged, rename_all_fields = "camelCase")]
+pub enum EventFieldsView {
     /// A message was received and is recorded.
     MessageReceived {
         /// Its entry in the inbox.
@@ -203,8 +210,6 @@ pub enum EventKindView {
         /// The protocol it concerns.
         protocol: String,
     },
-    /// The wallet's records can't be listed until the identity's signer stores a key.
-    ListingWaitsForKey,
     /// The wallet stopped on an alarm.
     Alarm {
         /// The alarm.
@@ -290,17 +295,12 @@ pub enum EventKindView {
         /// How many.
         held: WholeNumber,
     },
-    /// Any other event.
-    Other {
-        /// What happened, by the name the event has in the Swift and Kotlin bindings, such as
-        /// `Rotated`. `Unknown` for an event this version doesn't know.
-        name: &'static str,
-    },
 }
 
-impl EventKindView {
-    fn new(event: AppEvent, name: &'static str) -> Self {
-        match event {
+impl EventFieldsView {
+    /// The fields of `event`, `None` for one that comes without any.
+    fn of(event: AppEvent) -> Option<Self> {
+        Some(match event {
             AppEvent::MessageReceived {
                 receipt,
                 seq,
@@ -398,7 +398,6 @@ impl EventKindView {
             AppEvent::SeenMarksIncomplete { protocol, .. } => {
                 Self::SeenMarksIncomplete { protocol }
             }
-            AppEvent::ListingWaitsForKey => Self::ListingWaitsForKey,
             AppEvent::Alarm(alarm) => Self::Alarm {
                 value: alarm.into(),
             },
@@ -481,8 +480,8 @@ impl EventKindView {
             AppEvent::MessagesHeldAtRestore { msg_ids, .. } => Self::MessagesHeldAtRestore {
                 held: msg_ids.len().into(),
             },
-            _ => Self::Other { name },
-        }
+            _ => return None,
+        })
     }
 }
 

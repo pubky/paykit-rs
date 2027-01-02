@@ -131,6 +131,13 @@ runs anew after that, and only its last run writes.
 When the method answered `Paid` and the wallet couldn't record it yet, the outcome is
 `PaidUnreported`: show the payment as made, and don't pay again. The wallet records it later.
 
+### Events
+
+An event is `{ id, family, kind }`, with the fields of its `kind` beside them if it has any here. Its
+`kind` is the name it has in the Swift and Kotlin bindings, and `Other` is an event this version
+doesn't know. A page must take a `kind` it doesn't know like `Other`: store its `id`, and acknowledge
+it as usual.
+
 ### Following the feed
 
 `followFeed(onRead, signal)` reads the feed, and then again each time it shows something, until the
