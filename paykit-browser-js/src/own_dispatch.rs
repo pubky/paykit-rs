@@ -7,8 +7,14 @@ use pubky_dispatch_client::app::DOC_CACHE_MS;
 use pubky_dispatch_client::transport::{
     BoxFuture, FirstSend, Request, Response, TimeoutClass, Transport, TransportError,
 };
+use pubky_dispatch_core::records::{IdentityDoc, VersionOrder};
 
 use crate::input::pubky_id_text;
+
+/// How many reads of the feed go on without an answer for one look, until [`DOC_CACHE_MS`] after the
+/// last of them. The Dispatch client needs two: it looks for the own `identity.json` itself, and only
+/// in a read that begins after another of its requests got no answer.
+const READS_PER_LOOK: u8 = 2;
 
 /// A wallet's transport, which notes whether the last request to the user's own account got an
 /// answer. After one that didn't, the Dispatch is asked without the wallet before the feed is read
@@ -23,9 +29,44 @@ pub struct OwnDispatch {
     account: OnceLock<String>,
     /// Why the last request to that account got no answer, `None` after an answer.
     unanswered: Mutex<Option<TransportError>>,
-    /// When the own `identity.json` was last looked for, by the worker's monotonic clock
-    /// ([`Self::identity_look_due`]).
-    looked_ms: Mutex<Option<u64>>,
+    look: Mutex<Look>,
+}
+
+/// The last look for the own `identity.json` at the Homeserver, while the Dispatch doesn't answer.
+#[derive(Default)]
+struct Look {
+    /// When it was made, or the last read went on for it, by the worker's monotonic clock.
+    last_ms: Option<u64>,
+    found: Option<IdentityDoc>,
+    /// The reads that went on for it, up to [`READS_PER_LOOK`].
+    reads: u8,
+}
+
+impl Look {
+    fn is_over(&self, now_ms: u64) -> bool {
+        self.last_ms
+            .is_none_or(|at| now_ms.saturating_sub(at) >= DOC_CACHE_MS)
+    }
+
+    fn found_news(&self, held: &Held) -> bool {
+        self.found.as_ref().is_some_and(|doc| held.lacks(doc))
+    }
+}
+
+/// What the wallet holds of its own account.
+pub(crate) struct Held {
+    pub(crate) app: [u8; 16],
+    pub(crate) doc: IdentityDoc,
+}
+
+impl Held {
+    /// Whether `doc`, a verified document of the account, has the wallet go on without its Dispatch:
+    /// the account is at a later generation, or the signer removed the app (Dispatch spec 12.2, 12.5,
+    /// 12.6).
+    fn lacks(&self, doc: &IdentityDoc) -> bool {
+        self.doc.compare(doc) == VersionOrder::Newer
+            && (doc.generation() > self.doc.generation() || doc.listed_cert(&self.app).is_none())
+    }
 }
 
 impl OwnDispatch {
@@ -42,7 +83,7 @@ impl OwnDispatch {
             inner,
             account: OnceLock::new(),
             unanswered: Mutex::default(),
-            looked_ms: Mutex::default(),
+            look: Mutex::default(),
         })
     }
 
@@ -57,15 +98,43 @@ impl OwnDispatch {
         self.noted().clone()
     }
 
-    /// Whether the Homeserver is to be asked at `now_ms` if the account goes on at another Dispatch.
-    /// If so, that counts as done, whatever comes of it: the next time is [`DOC_CACHE_MS`] later.
-    pub(crate) fn identity_look_due(&self, now_ms: u64) -> bool {
-        let mut looked_ms = self.looked_ms.lock().unwrap_or_else(|e| e.into_inner());
-        let due = looked_ms.is_none_or(|at| now_ms.saturating_sub(at) >= DOC_CACHE_MS);
+    /// Whether the Homeserver is to be asked at `now_ms` for the own `identity.json`: at most every
+    /// [`DOC_CACHE_MS`], and not while the last look found what the wallet still lacks. If so, that
+    /// counts as done, whatever comes of it.
+    pub(crate) fn look_due(&self, held: &Held, now_ms: u64) -> bool {
+        let mut look = self.look();
+        let due = look.is_over(now_ms) && !look.found_news(held);
         if due {
-            *looked_ms = Some(now_ms);
+            *look = Look {
+                last_ms: Some(now_ms),
+                ..Look::default()
+            };
         }
         due
+    }
+
+    /// Keep what the look found.
+    pub(crate) fn found(&self, doc: Option<IdentityDoc>) {
+        self.look().found = doc;
+    }
+
+    /// Whether a read of the feed goes on at `now_ms` though the Dispatch doesn't answer, because the
+    /// last look found what the wallet still lacks. If so, it counts as one of [`READS_PER_LOOK`]:
+    /// each can hold the wallet until its time limit.
+    pub(crate) fn reads_on(&self, held: &Held, now_ms: u64) -> bool {
+        let mut look = self.look();
+        if !look.found_news(held) {
+            return false;
+        }
+        if look.is_over(now_ms) {
+            look.reads = 0;
+        }
+        let reads_on = look.reads < READS_PER_LOOK;
+        if reads_on {
+            look.reads += 1;
+            look.last_ms = Some(now_ms);
+        }
+        reads_on
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -75,6 +144,10 @@ impl OwnDispatch {
 
     fn noted(&self) -> MutexGuard<'_, Option<TransportError>> {
         self.unanswered.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn look(&self) -> MutexGuard<'_, Look> {
+        self.look.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Note what became of a request with this path (Dispatch wire 7.4).

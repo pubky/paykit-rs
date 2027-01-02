@@ -249,7 +249,9 @@ impl JsWallet {
     ///
     /// After a request that the user's Dispatch didn't answer, this first asks whether it answers
     /// again, and the other calls go on meanwhile. If it doesn't, this rejects with the error of a
-    /// read without an answer. To read again and again, call `followFeed`.
+    /// read without an answer. Call it again later all the same: if the account was started again at
+    /// another Dispatch, or the app was removed, a later call finds that out without an answer. To read
+    /// again and again, call `followFeed`.
     pub fn receive(&self) -> Promise {
         self.promise(Ok(self.driver.receive()), |summary, refusals| {
             js_value(&ReceiveReportView::new(summary, refusals))
@@ -264,7 +266,8 @@ impl JsWallet {
     ///
     /// After a request that the user's Dispatch didn't answer, the loop first asks whether it answers
     /// again, which holds up no other call. While it doesn't, `onRead` gets the error of a read
-    /// without an answer.
+    /// without an answer. Answer `true` all the same: if the account was started again at another
+    /// Dispatch, the loop finds that out and goes on there, and if the app was removed, it ends.
     ///
     /// `signal` is an `AbortSignal` that stops the loop, or left out. A read under way is still
     /// given to `onRead` then, but the loop doesn't wait for its answer.

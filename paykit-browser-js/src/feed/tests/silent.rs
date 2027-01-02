@@ -4,12 +4,12 @@ use super::*;
 use crate::testing::SlowHomeserver;
 use pubky_dispatch_client::app::{OpBatch, DOC_CACHE_MS};
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::testing::{Fault, ScriptedDispatch, Seeds, TestIdentity};
+use pubky_dispatch_client::testing::{Fault, ScriptedDispatch, Seeds, TestIdentity, START_MS};
 use pubky_dispatch_client::transport::{Transport, TransportError};
 use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::OpKind;
-use pubky_dispatch_core::records::Inbox;
+use pubky_dispatch_core::records::{Inbox, RemovedApp};
 use serde_json::Value;
 
 /// The time limit of a request here.
@@ -94,6 +94,41 @@ impl Silent {
         reads
     }
 
+    /// The Dispatch falls silent while it holds the wait of the loop, so no request of the wallet
+    /// itself was left without an answer yet.
+    async fn during_a_wait() -> (Self, Follower) {
+        let mut s = Self::over(ScriptedDispatch::holding_transport).await;
+        let follower = s.p.follow().await;
+        assert_eq!(follower.failed(), [false]);
+        assert_eq!(s.feed_reads(), [READ, WAIT]);
+        s.silence(true);
+        (s, follower)
+    }
+
+    /// The user's account goes on at another Dispatch.
+    fn leave(&self) {
+        let signer = &self.p.world.payer;
+        let (key, clock) = (signer.identity().key(), Arc::clone(signer.clock()));
+        let next = ScriptedDispatch::recovering(key, [9; 32], clock, 2, 1).unwrap();
+        self.p.world.router.add_dispatch(NEXT, &next);
+        let doc = signer.sign_next(|doc| {
+            doc.generation = 2;
+            doc.inbox = Inbox::new(NEXT, next.service_key());
+            doc.recovery_from = Some(1);
+        });
+        next.deliver_identity(&doc.unwrap()).unwrap();
+    }
+
+    /// A `receive`, whose requests without an answer all reach their time limit.
+    async fn receive(&self) -> FeedRead {
+        let read = tokio::spawn(self.p.driver.receive());
+        for _ in 0..3 {
+            self.pass(LIMIT_MS).await;
+        }
+        assert!(read.is_finished());
+        read.await.unwrap()
+    }
+
     /// How often the user's own `identity.json` was read.
     fn looks(&self) -> u64 {
         let homeserver = self.p.world.payer.homeserver();
@@ -114,6 +149,11 @@ fn unanswered_write() -> Fault {
         path: "/ops".into(),
         after: 0,
     }
+}
+
+fn recovered<'a>(events: impl IntoIterator<Item = &'a AppEvent>) -> bool {
+    let recovered = |event: &AppEvent| matches!(event, AppEvent::ProviderRecovered { .. });
+    events.into_iter().any(recovered)
 }
 
 /// The case and the code of each failed read since the last look.
@@ -283,23 +323,161 @@ async fn test_feed_wallet_whose_state_fails_to_load_is_read_without_a_question()
 #[tokio::test]
 async fn test_feed_account_that_left_its_dispatch_is_read_without_its_answer() {
     let (mut s, follower) = Silent::asked().await;
-    let signer = &s.p.world.payer;
-    let (key, clock) = (signer.identity().key(), Arc::clone(signer.clock()));
-    let next = ScriptedDispatch::recovering(key, [9; 32], clock, 2, 1).unwrap();
-    s.p.world.router.add_dispatch(NEXT, &next);
-    let doc = signer.sign_next(|doc| {
-        doc.generation = 2;
-        doc.inbox = Inbox::new(NEXT, next.service_key());
-        doc.recovery_from = Some(1);
-    });
-    next.deliver_identity(&doc.unwrap()).unwrap();
+    s.leave();
     s.pass(LIMIT_MS).await;
     assert_eq!(s.feed_reads(), [READ]);
     assert_eq!(follower.failed(), [false; 0]);
     s.pass(LIMIT_MS).await;
     let events: Vec<_> = follower.events().into_iter().flatten().collect();
-    let recovered = |event: &AppEvent| matches!(event, AppEvent::ProviderRecovered { .. });
-    assert!(events.iter().any(recovered), "{events:?}");
+    assert!(recovered(&events), "{events:?}");
+}
+
+/// The client looks for the document itself only in the second read.
+#[tokio::test]
+async fn test_feed_account_that_left_before_a_wait_ended_is_followed_after_the_usual_pauses() {
+    let (mut s, follower) = Silent::during_a_wait().await;
+    s.leave();
+    let looks = s.looks();
+    // The wait, and then the question.
+    s.pass(LIMIT_MS).await;
+    s.pass(LIMIT_MS).await;
+    assert_eq!((s.feed_reads(), s.looks()), (vec![ASK, READ], looks + 1));
+    s.pass(LIMIT_MS).await;
+    let told = [("OutcomeUnknown", "transport_no_answer".to_owned())];
+    assert_eq!(errors(&follower), told);
+    s.pass(MIN_PAUSE_MS).await;
+    s.pass(LIMIT_MS).await;
+    assert_eq!((s.feed_reads(), s.looks()), (vec![ASK, READ], looks + 2));
+    s.pass(LIMIT_MS).await;
+    let events: Vec<_> = follower.events().into_iter().flatten().collect();
+    assert!(recovered(&events), "{events:?}");
+}
+
+#[tokio::test]
+async fn test_feed_account_that_leaves_after_a_look_is_followed_from_the_next_one() {
+    let (mut s, follower) = Silent::during_a_wait().await;
+    let looks = s.looks();
+    s.pass(LIMIT_MS).await;
+    s.pass(LIMIT_MS).await;
+    assert_eq!((follower.failed(), s.looks()), (vec![true], looks + 1));
+    s.leave();
+    s.feed_reads();
+    let mut passed_ms = 0;
+    while s.looks() == looks + 1 {
+        assert!(!s.feed_reads().contains(&READ));
+        s.pass(MIN_PAUSE_MS).await;
+        passed_ms += MIN_PAUSE_MS;
+    }
+    // A pause and a question may have been under way.
+    let latest_ms = DOC_CACHE_MS + MAX_PAUSE_MS + LIMIT_MS;
+    assert!((DOC_CACHE_MS..=latest_ms).contains(&passed_ms));
+    assert_eq!(s.feed_reads().last(), Some(&READ));
+    follower.failed();
+    for pass_ms in [LIMIT_MS, MAX_PAUSE_MS, LIMIT_MS, LIMIT_MS] {
+        s.pass(pass_ms).await;
+    }
+    let reads = std::mem::take(&mut *follower.reads.lock().unwrap());
+    let read = reads.iter().flatten().flat_map(|read| &read.report.events);
+    assert!(recovered(read), "{reads:?}");
+}
+
+/// Each read that goes on without the answer can hold the wallet until its time limit.
+#[tokio::test]
+async fn test_feed_account_whose_document_the_client_cannot_read_gets_two_reads_in_ten_minutes() {
+    let (mut s, follower) = Silent::during_a_wait().await;
+    s.leave();
+    s.pass(LIMIT_MS).await;
+    s.pass(LIMIT_MS).await;
+    let homeserver = Arc::clone(s.p.world.payer.homeserver());
+    homeserver.set_down(true);
+    let looks = s.looks();
+    for _ in 0..8 {
+        s.pass(MAX_PAUSE_MS).await;
+    }
+    let count = |reads: &[&str]| reads.iter().filter(|read| **read == READ).count();
+    let reads = s.feed_reads();
+    assert_eq!((count(&reads), reads.last()), (2, Some(&ASK)), "{reads:?}");
+    // That one is the client's.
+    assert_eq!(s.looks(), looks + 1);
+    assert!(follower.failed().iter().all(|failed| *failed));
+
+    homeserver.set_down(false);
+    s.p.world.clock().advance_ms(DOC_CACHE_MS);
+    while count(&s.feed_reads()) == 0 {
+        assert_eq!(s.looks(), looks + 1);
+        s.pass(MIN_PAUSE_MS).await;
+    }
+    // The client's again.
+    assert_eq!(s.looks(), looks + 2);
+    s.pass(LIMIT_MS).await;
+    let reads = std::mem::take(&mut *follower.reads.lock().unwrap());
+    let read = reads.iter().flatten().flat_map(|read| &read.report.events);
+    assert!(recovered(read), "{reads:?}");
+}
+
+#[tokio::test]
+async fn test_feed_receive_follows_an_account_that_left_its_dispatch() {
+    for leaves_first in [true, false] {
+        let s = Silent::new().await;
+        // As after a wait of a loop without an answer.
+        let own_dispatch = &s.p.driver.shared.own_dispatch;
+        own_dispatch.set_unanswered(TransportError::Timeout);
+        s.silence(true);
+        if !leaves_first {
+            s.receive().await.unwrap_err();
+        }
+        s.leave();
+        if !leaves_first {
+            let looks = s.looks();
+            s.receive().await.unwrap_err();
+            assert_eq!(s.looks(), looks);
+            s.pass(DOC_CACHE_MS).await;
+        }
+        s.receive().await.unwrap_err();
+        let read = s.receive().await.unwrap();
+        assert!(recovered(&read.report.events), "{leaves_first}: {read:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_feed_loop_ends_once_the_app_is_removed_during_the_silence() {
+    let (mut s, follower) = Silent::during_a_wait().await;
+    // The signer can't reach the Dispatch either.
+    let app_id = s.p.app;
+    let removed = s.p.world.payer.sign_next(|doc| {
+        doc.apps.retain(|listed| listed.app_id != app_id);
+        let distrust_from = START_MS;
+        doc.removed.push(RemovedApp {
+            app_id,
+            distrust_from,
+        });
+        doc.data_epoch += 1;
+    });
+    removed.unwrap();
+    for _ in 0..2 {
+        s.pass(LIMIT_MS).await;
+        s.pass(LIMIT_MS).await;
+        assert_eq!(s.feed_reads(), [ASK, READ]);
+        s.pass(LIMIT_MS).await;
+        let told = [("OutcomeUnknown", "transport_no_answer".to_owned())];
+        assert_eq!(errors(&follower), told);
+        s.pass(MIN_PAUSE_MS).await;
+    }
+    s.pass(2 * MIN_PAUSE_MS).await;
+    assert!(follower.end().await.unwrap_err().is_app_removed());
+}
+
+#[tokio::test]
+async fn test_feed_receive_tells_that_the_app_is_removed_during_the_silence() {
+    let s = Silent::new().await;
+    let own_dispatch = &s.p.driver.shared.own_dispatch;
+    own_dispatch.set_unanswered(TransportError::Timeout);
+    s.silence(true);
+    s.p.world.remove(s.p.app);
+    for _ in 0..2 {
+        assert!(!s.receive().await.unwrap_err().is_app_removed());
+    }
+    assert!(s.receive().await.unwrap_err().is_app_removed());
 }
 
 /// Neither a newer document of the same generation nor one that doesn't verify says that the account

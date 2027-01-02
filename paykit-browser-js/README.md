@@ -248,10 +248,15 @@ other answer and every error of `onRead` end the loop. A failed read is handed o
 While the user's own Dispatch doesn't answer, the reads leave the wallet to the other calls. After a
 request without an answer, the loop and each `receive` first ask, without the wallet, whether the
 Dispatch answers again. If it doesn't, `onRead` gets the error of a read without an answer, and
-`receive` rejects with it. Two things still hold the wallet until their time limit, up to 40 seconds:
+`receive` rejects with it. Go on reading all the same. If the account was started again at another
+Dispatch, or the signer removed the app, the wallet finds that out at the user's Homeserver, where it
+looks at most every ten minutes. It then follows the account, or ends with `app_removed`.
+
+Three things still hold the wallet until their time limit, up to 40 seconds:
 
 - a read that is under way, or that begins without that question, for a waiting message whose sender
   was looked up;
+- up to two reads in ten minutes, to follow the account or learn that the app was removed;
 - a call that asks the Dispatch itself, such as the first try of a new request.
 
 After each read that succeeded, the host stores what the events say, and only then acknowledges up to

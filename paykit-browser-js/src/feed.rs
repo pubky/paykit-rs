@@ -21,6 +21,7 @@ use pubky_dispatch_core::records::{IdentityDoc, IDENTITY_PATH};
 
 use crate::driver::{Driver, Shared};
 use crate::error::WalletError;
+use crate::own_dispatch::Held;
 use crate::runtime::{before, is_over, refuse_reentry, Runtime};
 
 /// What one read of the feed gave.
@@ -54,7 +55,9 @@ impl Driver<Paykit> {
     ///
     /// After a request to the user's own Dispatch got no answer, the loop first asks whether it
     /// answers again, which holds up no other call. While it doesn't, the loop hands over the error
-    /// that a read would end in, and tries again after the same pauses.
+    /// that a read would end in, and tries again after the same pauses. If the account was started
+    /// again at another Dispatch, or the signer removed the app, the loop finds that out at the
+    /// Homeserver, where it looks at most every ten minutes, and goes on there or ends.
     ///
     /// `stop` ends a wait, that question or a pause at once, and so does closing the wallet. A read
     /// under way ends first, and is still handed over, but the loop then no longer waits for the host
@@ -146,11 +149,16 @@ fn is_final(error: &WalletError) -> bool {
 /// for other calls: the error of the request when it got no answer either. What an answer says isn't
 /// used.
 ///
-/// It never keeps a read from what that does without this answer. An app whose reads wait for
-/// something else, as a paused one's do, asks nothing, and an account that is at a later generation
-/// needs no answer of the Dispatch it left (Dispatch spec 12.5, 12.6). So after a question without an
-/// answer it looks for the own `identity.json` at the Homeserver, at most every ten minutes, as the
-/// Dispatch client does in a read.
+/// It keeps no read from what that does without this answer. An app whose reads wait for something
+/// else, as a paused one's do, asks nothing. An account that is at a later generation needs no answer
+/// of the Dispatch it left (Dispatch spec 12.5, 12.6), and a removed app learns of its removal from
+/// the own `identity.json` (Dispatch spec 12.2). So after a question without an answer it looks for
+/// that document at the Homeserver, at most every ten minutes, as the Dispatch client does in a read.
+///
+/// Once it found one of the two, it looks no more, and lets reads go on until the wallet holds that
+/// document. It lets two go on, which is what the client needs to take the document, and then none
+/// for ten minutes: if the client can't read the document, each would hold the wallet until its time
+/// limit.
 pub(crate) async fn dispatch_answers(shared: &Shared<Paykit>) -> Result<(), WalletError> {
     let dispatch = &shared.own_dispatch;
     if dispatch.unanswered().is_none() {
@@ -166,13 +174,14 @@ pub(crate) async fn dispatch_answers(shared: &Shared<Paykit>) -> Result<(), Wall
                 let _ = wallet.app_mut().pending_duty_events().await;
                 wait = wallet.app().feed_wait(0);
             }
-            let app = wallet.app();
-            let held = app.own_identity();
-            let held = (held.identity(), held.generation());
-            Ok((wait, held, app.homeserver_reader()))
+            let held = Held {
+                app: wallet.app_id(),
+                doc: wallet.app().own_identity().clone(),
+            };
+            Ok((wait, held, wallet.app().homeserver_reader()))
         })
     });
-    let (wait, (identity, generation), files) = asked.await?;
+    let (wait, held, files) = asked.await?;
     if wait.seconds() == 0 {
         return Ok(());
     }
@@ -180,19 +189,19 @@ pub(crate) async fn dispatch_answers(shared: &Shared<Paykit>) -> Result<(), Wall
     let (Woken::ReadNow, Some(error)) = (woken, dispatch.unanswered()) else {
         return Ok(());
     };
-    let unanswered = Err(AppError::Transport(error).into());
-    if !dispatch.identity_look_due(shared.tasks.runtime.monotonic_ms()) {
-        return unanswered;
+    let runtime = &shared.tasks.runtime;
+    if dispatch.look_due(&held, runtime.monotonic_ms()) {
+        let identity = held.doc.identity();
+        let published = files.get(identity, IDENTITY_PATH.into(), None).await;
+        dispatch.found(published.ok().flatten().and_then(|file| {
+            let signed = parse_json(&file).ok()?;
+            IdentityDoc::verify(&signed, &identity).ok()
+        }));
     }
-    let published = files.get(identity, IDENTITY_PATH.into(), None).await;
-    let newest = published.ok().flatten().and_then(|file| {
-        let signed = parse_json(&file).ok()?;
-        IdentityDoc::verify(&signed, &identity).ok()
-    });
-    if newest.is_some_and(|doc| doc.generation() > generation) {
+    if dispatch.reads_on(&held, runtime.monotonic_ms()) {
         return Ok(());
     }
-    unanswered
+    Err(AppError::Transport(error).into())
 }
 
 /// Wait on the feed until the wallet should read it, and sleep the pause owed before that.

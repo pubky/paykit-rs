@@ -794,8 +794,10 @@ impl Driver<Paykit> {
     /// call waits it ends after the message in hand, and the next one goes on from there.
     ///
     /// After a request to the user's own Dispatch got no answer, it first asks whether the Dispatch
-    /// answers again, and the other calls go on meanwhile. The read is queued only once it does. A
-    /// caller that drops the future before that ends the call, with nothing read.
+    /// answers again, and the other calls go on meanwhile. The read is queued only once it does, or to
+    /// follow an account that was started again at another Dispatch or learn that the app was removed
+    /// ([`Self::follow_feed`]). A caller that drops the future before that ends the call, with nothing
+    /// read.
     ///
     /// # Errors
     ///

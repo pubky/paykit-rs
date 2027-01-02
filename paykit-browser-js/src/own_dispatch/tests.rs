@@ -1,5 +1,7 @@
 use super::*;
 use crate::runtime::is_over;
+use pubky_dispatch_client::testing::{Seeds, TestIdentity};
+use pubky_dispatch_core::records::{IdentityBody, IdentityPolicy, Inbox, ListedApp};
 
 const OWN: [u8; 32] = [7; 32];
 const LIMIT_MS: u64 = 9;
@@ -132,21 +134,102 @@ async fn test_own_dispatch_notes_nothing_of_other_accounts() {
     assert_eq!(dispatch.unanswered(), Some(TransportError::Timeout));
 }
 
-#[test]
-fn test_own_dispatch_identity_look_is_due_every_ten_minutes() {
-    let dispatch = own(Ok(200), None);
-    let looks = [
-        (5, true),
-        (5, false),
-        (4 + DOC_CACHE_MS, false),
-        // The refused ones don't count.
-        (5 + DOC_CACHE_MS, true),
-        (4 + 2 * DOC_CACHE_MS, false),
-        (5 + 2 * DOC_CACHE_MS, true),
-    ];
-    for (now_ms, due) in looks {
-        assert_eq!(dispatch.identity_look_due(now_ms), due, "{now_ms}");
+const APP: [u8; 16] = [3; 16];
+
+/// The document `version` of an account at `generation`, which lists [`APP`] or doesn't.
+fn document(version: u64, generation: u64, lists: bool) -> IdentityDoc {
+    let identity = TestIdentity::new(&Seeds::default(), "own");
+    let inbox = Inbox::new("https://dispatch.example", [9; 32]);
+    let policy = IdentityPolicy::default();
+    let mut body = IdentityBody::first(identity.public(), [0; 16], inbox, policy);
+    (body.version, body.generation) = (version, generation);
+    if lists {
+        let cert = [4; 32];
+        body.apps.push(ListedApp { app_id: APP, cert });
     }
+    IdentityDoc::sign(identity.key(), body).unwrap()
+}
+
+fn held(doc: IdentityDoc) -> Held {
+    Held { app: APP, doc }
+}
+
+#[test]
+fn test_own_dispatch_held_document_lacks_a_later_generation_and_a_removal() {
+    let held = held(document(5, 2, true));
+    for (found, lacks) in [
+        ((6, 3, true), true),
+        ((6, 3, false), true),
+        ((6, 2, false), true),
+        ((6, 2, true), false),
+        ((5, 2, true), false),
+        // Another body at the version held, and older ones.
+        ((5, 2, false), false),
+        ((5, 3, true), false),
+        ((4, 2, false), false),
+        ((6, 1, false), false),
+    ] {
+        let (version, generation, lists) = found;
+        let doc = document(version, generation, lists);
+        assert_eq!(held.lacks(&doc), lacks, "{found:?}");
+    }
+}
+
+#[test]
+fn test_own_dispatch_look_that_finds_nothing_new_is_due_every_ten_minutes() {
+    let held = held(document(5, 2, true));
+    for found in [None, Some(document(6, 2, true))] {
+        let dispatch = own(Ok(200), None);
+        let looks = [
+            (5, true),
+            (5, false),
+            (4 + DOC_CACHE_MS, false),
+            // The refused ones don't count.
+            (5 + DOC_CACHE_MS, true),
+            (4 + 2 * DOC_CACHE_MS, false),
+            (5 + 2 * DOC_CACHE_MS, true),
+        ];
+        for (now_ms, due) in looks {
+            assert_eq!(dispatch.look_due(&held, now_ms), due, "{now_ms}");
+            if due {
+                dispatch.found(found.clone());
+            }
+            assert!(!dispatch.reads_on(&held, now_ms), "{now_ms}");
+        }
+    }
+}
+
+#[test]
+fn test_own_dispatch_look_that_finds_news_lets_two_reads_go_on_every_ten_minutes() {
+    let before = held(document(5, 2, true));
+    let dispatch = own(Ok(200), None);
+    assert!(dispatch.look_due(&before, 5));
+    dispatch.found(Some(document(6, 3, true)));
+    let again = 7 + DOC_CACHE_MS;
+    for (now_ms, reads_on) in [
+        (5, true),
+        (7, true),
+        (7, false),
+        // The ten minutes begin with the last read that went on.
+        (again - 1, false),
+        (again, true),
+        (again, true),
+        (again, false),
+        (again + DOC_CACHE_MS, true),
+    ] {
+        assert!(!dispatch.look_due(&before, now_ms), "{now_ms}");
+        assert_eq!(dispatch.reads_on(&before, now_ms), reads_on, "{now_ms}");
+    }
+    // It ends once the wallet holds the document, or a later one.
+    for version in [6, 7] {
+        let after = held(document(version, 3, true));
+        let now_ms = again + 2 * DOC_CACHE_MS;
+        assert!(!dispatch.reads_on(&after, now_ms), "{version}");
+        assert!(!dispatch.look_due(&after, now_ms - 1), "{version}");
+    }
+    assert!(dispatch.look_due(&held(document(6, 3, true)), again + 2 * DOC_CACHE_MS));
+    // What an earlier look found doesn't count any more.
+    assert!(!dispatch.reads_on(&before, again + 2 * DOC_CACHE_MS));
 }
 
 #[tokio::test]
