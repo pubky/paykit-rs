@@ -64,17 +64,19 @@ mod payments;
 /// first stores what the events say, in their order. Then:
 ///
 /// - after a read that succeeded, by `receive` or `followFeed`, it acknowledges up to the last
-///   event with an `id` in that read's report, and no further;
+///   event with an `id` among those in that read's report and those it had listed before the read,
+///   and no further. A report doesn't repeat the listed ones, and may bring none itself;
 /// - after a read that failed or was missed, and each time the wallet is opened, it stores what
 ///   `unacknowledgedEvents` lists, and waits for the next read that succeeds before it acknowledges
 ///   as above. The wallet takes what it needs from the events during that read, and only from those
-///   not acknowledged yet.
+///   not acknowledged yet. An event first listed after that read began waits for the one after it.
 ///
 /// The `kind` of an event says what happened. The host takes a `kind` it doesn't know like `Other`:
 /// it stores the event's `id`, and acknowledges it as usual.
 ///
-/// A `StoredEntryDropped` event of a message that waited for admission may have to wait longer: the
-/// host guide says when, under "Notices and errors".
+/// A `StoredEntryDropped` event of a message that waited for admission may have to wait longer. While
+/// `unacknowledgedEvents` still lists one after the read, the host acknowledges only up to the event
+/// before it. The host guide says what ends that, under "Notices and errors".
 #[wasm_bindgen(js_name = Wallet)]
 pub struct JsWallet {
     driver: Driver,
@@ -235,8 +237,9 @@ impl JsWallet {
     /// waits it ends after the message in hand, and with `more` the next read goes on from there.
     ///
     /// Store what the events of the report say, in their order. Then acknowledge up to the last one
-    /// with an `id`, and no further. If it fails, acknowledge nothing until a later read succeeds:
-    /// "Events" in the docs of `Wallet` has the whole rule.
+    /// with an `id`, or, if none has one, up to the last that was listed before this call, and no
+    /// further. If it fails, acknowledge nothing until a later read succeeds: "Events" in the docs of
+    /// `Wallet` has the whole rule.
     pub fn receive(&self) -> Promise {
         self.promise(Ok(self.driver.receive()), |summary, refusals| {
             js_value(&ReceiveReportView::new(summary, refusals))
@@ -270,8 +273,9 @@ impl JsWallet {
 
     /// The events that wait for an acknowledgement, in their order, also those of earlier openings.
     ///
-    /// Store what they say, but don't acknowledge them for having been listed: the wallet needs
-    /// them until a read of the feed succeeds. "Events" in the docs of `Wallet` has the whole rule.
+    /// Store what they say, but don't acknowledge them yet: the wallet needs them until the next read
+    /// of the feed has succeeded. Acknowledge them then, also when its report doesn't name them.
+    /// "Events" in the docs of `Wallet` has the whole rule.
     #[wasm_bindgen(js_name = unacknowledgedEvents)]
     pub fn unacknowledged_events(&self) -> Promise {
         let call = self
@@ -284,9 +288,9 @@ impl JsWallet {
     /// Acknowledge the event with the ID `through` and **every event before it**. They don't come
     /// again.
     ///
-    /// Before this, store what all of them say. `through` is the `id` of the last event that has
-    /// one in the report of a read that succeeded, and never of a later event: "Events" in the docs
-    /// of `Wallet` has the whole rule.
+    /// Before this, store what all of them say. `through` is the `id` of the last event that has one
+    /// among those in the report of a read that succeeded and those listed before that read, and
+    /// never of a later event: "Events" in the docs of `Wallet` has the whole rule.
     #[wasm_bindgen(js_name = acknowledgeEvents)]
     pub fn acknowledge_events(&self, through: &JsValue) -> Promise {
         let through = argument(through, "through").and_then(|id| input::event_id(&id, "through"));

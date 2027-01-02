@@ -355,6 +355,27 @@ async fn test_feed_event_comes_again_until_the_host_acknowledges_it() {
 }
 
 #[tokio::test]
+async fn test_feed_event_listed_before_a_read_that_brings_none_is_acknowledged_after_it() {
+    let mut p = Payer::new(true).await;
+    give_up_a_message(&p.driver, p.world.request).await;
+    p.reopen().await;
+    let listed = unacknowledged(&p.driver).await;
+    let [event] = &listed[..] else {
+        panic!("{listed:?}");
+    };
+    let report = p.driver.receive().await.unwrap().report;
+    assert!(
+        report.events.iter().all(|event| event.id().is_none()),
+        "{report:?}"
+    );
+    assert_eq!(unacknowledged(&p.driver).await, listed);
+    acknowledge(&p.driver, event.id().unwrap()).await;
+    assert_eq!(unacknowledged(&p.driver).await, []);
+    p.reopen().await;
+    assert_eq!(unacknowledged(&p.driver).await, []);
+}
+
+#[tokio::test]
 async fn test_feed_second_loop_reads_nothing_until_the_first_has_ended() {
     let mut p = Payer::new(true).await;
     let first = p.follow().await;

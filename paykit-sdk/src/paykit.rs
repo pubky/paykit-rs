@@ -597,10 +597,10 @@ pub struct HeldMessages {
 #[non_exhaustive]
 pub struct ReceiveSummary {
     /// The client's report of the feed read. Once the receive has returned, the host may
-    /// acknowledge its duty events for Paykit up to the last one the report shows, and
-    /// app-wide only once every other protocol each is for has handled it. With as many
-    /// notices of lost messages unacknowledged as the SDK keeps, it first acknowledges those
-    /// and receives again ([`Paykit::receive`], "Acknowledging duty events").
+    /// acknowledge its duty events for Paykit up to the last one the report shows or the host
+    /// had listed before, and app-wide only once every other protocol each is for has handled
+    /// it. With as many notices of lost messages unacknowledged as the SDK keeps, it first
+    /// acknowledges those and receives again ([`Paykit::receive`], "Acknowledging duty events").
     /// A received message's entry receipt identifies any invitation redeemed for that
     /// delivery. This service observation does not authorize a payment or replace the
     /// signed request and its seller-scope checks.
@@ -1921,13 +1921,16 @@ impl Paykit {
     /// counterparty that can't be reached to deliver one.
     ///
     /// **Acknowledging duty events.** Once this call has returned, the host may acknowledge for
-    /// Paykit the duty events up to the last one its summary's report shows, with
-    /// [`Paykit::acknowledge_events`], whether the call returned early, as with an account
-    /// gone, or not: the SDK has kept what it needs of the events about stored entries before
-    /// it returns. One case waits for the host: with as many notices of lost messages
-    /// unacknowledged as the SDK keeps, a message dropped while it waited for admission may not
-    /// be counted yet. The host then acknowledges such notices ([`Paykit::acknowledge_notice`])
-    /// and calls this again before it acknowledges the events: with its event gone, the message
+    /// Paykit, with [`Paykit::acknowledge_events`], the duty events up to the last one among those
+    /// its summary's report shows and those [`Paykit::unacknowledged_events`] had listed before
+    /// this call. That holds whether the call returned early, as with an account gone, or not: it
+    /// goes through every duty event not acknowledged yet, reported or not, and the SDK has kept
+    /// what it needs of those about stored entries before it returns. An event first listed after
+    /// this call began waits for the next one. One case waits for the host: with as many notices
+    /// of lost messages unacknowledged as the SDK keeps, a message dropped while it waited for
+    /// admission may not be counted yet, and its `AppEvent::StoredEntryDropped` is still listed.
+    /// The host then acknowledges such notices ([`Paykit::acknowledge_notice`]) and calls this
+    /// again before it acknowledges that event or a later one: with its event gone, the message
     /// is never counted. The app-wide [`App::ack_events`] acknowledges each event for every
     /// protocol it is for, so in an app with other protocols the host calls it only once each
     /// of those has handled the event too. The SDK itself acknowledges for Paykit each event it
@@ -1947,8 +1950,8 @@ impl Paykit {
     /// before the error, the client counts the duty events the read raised as handed to the
     /// host, so no later report shows them: after an error, the host takes them from
     /// [`Paykit::unacknowledged_events`], and acknowledges them, as above, only once a later
-    /// receive has returned, up to the last event its report shows, so the SDK has taken
-    /// those about stored entries first.
+    /// receive has returned, so the SDK has taken those about stored entries first. That
+    /// receive's report doesn't show them again.
     ///
     /// # Errors
     ///
@@ -2060,7 +2063,8 @@ impl Paykit {
     /// ([`App::ack_events_for`]).
     ///
     /// The host first keeps what the events say. Then, once a [`Paykit::receive`] has returned,
-    /// it acknowledges up to the last duty event of that receive's report, and no further.
+    /// it acknowledges up to the last duty event among those of that receive's report and those
+    /// it had listed before that receive, and no further.
     /// After a receive that failed it waits for a later one that returns. "Acknowledging duty
     /// events" in the docs of [`Paykit::receive`] has the whole rule, with the one event that
     /// may have to wait longer, and so has the host guide (`docs/paykit-host-guide.md`) under
@@ -2479,9 +2483,9 @@ impl Paykit {
             account_gone(&report.events) || (report.stopped && account_gone(&duties));
         self.read_stopped = report.stopped;
         // The duty events about stored entries and divergent records are taken before
-        // anything returns, so that once the host acknowledges what this report showed none
-        // is lost: only the SDK's own marks and notes are kept here, and nothing is written at
-        // the Dispatch (`stored.rs`, `divergent.rs`).
+        // anything returns, so that once the host acknowledges what this report showed, or
+        // what it had listed before, none is lost: only the SDK's own marks and notes are kept
+        // here, and nothing is written at the Dispatch (`stored.rs`, `divergent.rs`).
         on_heap(|| self.take_stored_events(&duties)).await?;
         report.events = on_heap(|| self.shown_events(report.events)).await?;
         if let Some(shown) = shown {

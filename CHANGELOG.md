@@ -28,6 +28,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 - In Rust, `Paykit::acknowledge_events` acknowledges the duty events up to one for Paykit. Before, a
   host passed the name `"paykit"` to `App::ack_events_for`, which still works.
+- Once a `receive` has returned, a host may also acknowledge the duty events it had listed before, with
+  none in that receive's report. Until now the docs allowed only the report's own, so the listed ones
+  came back at every start. The host guide has the rule under "Notices and errors".
 - In Rust, `delivery_code` gives the stable code of the failure that `MessageDelivery::Queued` or
   `MessageDelivery::Failed` keeps as text, as the Kotlin and Swift bindings show it.
 

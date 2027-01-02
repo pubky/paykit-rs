@@ -189,9 +189,10 @@ other answer and every error of `onRead` end the loop. A failed read is handed o
 `true` it is tried again once a pause is over.
 
 After each read that succeeded, the host stores what the events say, and only then acknowledges up to
-the last event with an `id` in that read's report. After a read that failed or that it didn't take,
-and each time it opens the wallet, it stores what `unacknowledgedEvents` lists, and acknowledges
-nothing before the next read that succeeds. The docs of `Wallet` in
+the last event with an `id` among those in that read's report and those it had listed before the read.
+After a read that failed or that it didn't take, and each time it opens the wallet, it stores what
+`unacknowledgedEvents` lists, and acknowledges nothing before the next read that succeeds. That read
+covers the listed events, also when it brings none itself. The docs of `Wallet` in
 [`src/exports/wallet.rs`](src/exports/wallet.rs) have the whole rule.
 
 The promise of `followFeed` resolves with `"Stopped"`, `"NotTaken"` or `"AlreadyFollowed"`. It rejects
