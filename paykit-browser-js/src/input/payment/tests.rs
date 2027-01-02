@@ -6,22 +6,25 @@ use serde_json::json;
 
 use super::*;
 use crate::input::{amount, bytes_text, pubky_id_text};
-use crate::test_world::World;
+use crate::test_world::{World, PAYLOAD};
 use crate::testing::NoWait;
+use crate::views::refusal::RefusalView;
 
 const ATTEMPT: [u8; 16] = [7; 16];
 
-/// A payment to a private destination with what the user was shown of it, and the choices it gives.
+/// A payment to a private destination as the user was shown it, and the choices it gives.
 fn shown_destination() -> (Value, PayOptions) {
-    let given = json!({
-        "listApp": bytes_text(&[1; 16]), "endpoint": "btc-lightning-bolt11",
-        "expectedPayloadHash": bytes_text(&[2; 32]),
-        "expectedAmount": {"asset": "btc", "value": "0.001"},
-    });
+    let payload = PaymentEndpointPayload::new(PAYLOAD).unwrap();
+    let hash = payload_hash(&payload);
+    let given = json!({ "destination": {
+        "appId": bytes_text(&[1; 16]), "identifier": "btc-lightning-bolt11", "payload": PAYLOAD,
+        "payloadHash": bytes_text(&hash), "amount": {"asset": "btc", "value": "0.001"},
+        "publicEndpoints": false, "confirmations": [],
+    } });
     let choices = PayOptions::default()
         .with_list_app([1; 16])
         .with_endpoint(PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap())
-        .with_expected_payload_hash([2; 32])
+        .with_expected_payload_hash(hash)
         .with_expected_amount(amount("btc", "0.001", "amount").unwrap());
     (given, choices)
 }
@@ -31,6 +34,12 @@ fn with(given: &Value, member: &str, value: Value) -> Value {
     let mut given = given.clone();
     given[member] = value;
     given
+}
+
+/// `given` with `member` of its destination set to `value`.
+fn shown_with(given: &Value, member: &str, value: Value) -> Value {
+    let shown = with(&given["destination"], member, value);
+    with(given, "destination", shown)
 }
 
 fn pay(given: &Value) -> Result<PayOptions, WalletError> {
@@ -125,45 +134,87 @@ fn test_payment_options_name_the_destination_the_user_was_shown() {
     let (given, choices) = shown_destination();
     assert_eq!(pay(&given).unwrap(), choices);
     for (member, value) in [
-        ("listApp", json!("not an app")),
-        ("listApp", json!(bytes_text(&[1; 32]))),
-        ("endpoint", json!("not/an/endpoint")),
-        ("endpoint", json!("private")),
-        ("expectedPayloadHash", json!(bytes_text(&[2; 16]))),
+        ("appId", json!("not an app")),
+        ("appId", json!(bytes_text(&[1; 32]))),
+        ("identifier", json!("not/an/endpoint")),
+        ("identifier", json!("private")),
+        ("payload", json!("")),
+        ("payloadHash", json!(bytes_text(&[2; 16]))),
     ] {
-        assert_eq!(refused(pay(&with(&given, member, value))), member);
+        let other = shown_with(&given, member, value);
+        assert_eq!(refused(pay(&other)), member, "{other}");
+    }
+}
+
+#[test]
+fn test_payment_options_refuse_a_payload_of_another_hash() {
+    let (given, _) = shown_destination();
+    for (member, value) in [
+        ("payload", json!("lnbc1another")),
+        ("payloadHash", json!(bytes_text(&[2; 32]))),
+    ] {
+        assert_eq!(refused(pay(&shown_with(&given, member, value))), "payload");
     }
 }
 
 #[test]
 fn test_payment_options_refuse_a_destination_with_a_member_left_out() {
-    let (given, _) = shown_destination();
-    for member in [
-        "listApp",
-        "endpoint",
-        "expectedPayloadHash",
-        "expectedAmount",
-    ] {
-        assert_eq!(refused(pay(&with(&given, member, Value::Null))), member);
-        let mut without = given.clone();
-        without.as_object_mut().unwrap().remove(member);
-        assert_eq!(refused(pay(&without)), member);
-        // Only the amount of a public endpoint may be unknown.
-        let public = pay(&with(&without, "publicEndpoints", json!(true)));
-        if member == "expectedAmount" {
-            assert_eq!(public.unwrap().expected_amount, None);
-        } else {
-            assert_eq!(refused(public), member);
+    let (private, _) = shown_destination();
+    let public = shown_with(&private, "publicEndpoints", json!(true));
+    for given in [private, public] {
+        let members = given["destination"].as_object().unwrap();
+        assert_eq!(members.len(), 7);
+        for member in members.keys() {
+            assert_eq!(
+                refused(pay(&shown_with(&given, member, json!(null)))),
+                member
+            );
+            let mut without = given.clone();
+            let shown = without["destination"].as_object_mut().unwrap();
+            shown.remove(member);
+            assert_eq!(refused(pay(&without)), member);
         }
-        let private = pay(&with(&without, "publicEndpoints", json!(false)));
-        assert_eq!(refused(private), member);
     }
+    for none in [json!({}), json!({ "destination": null })] {
+        assert_eq!(refused(pay(&none)), "destination");
+    }
+}
+
+#[test]
+fn test_payment_options_refuse_a_destination_of_another_form() {
+    let (given, _) = shown_destination();
+    for (member, value) in [
+        ("listApp", json!(bytes_text(&[1; 16]))),
+        ("confirmed", json!([])),
+        ("appId", json!(1)),
+        ("amount", json!(["btc", "1"])),
+        ("amount", json!("1")),
+        ("publicEndpoints", json!("false")),
+        ("confirmations", json!("none")),
+    ] {
+        let other = shown_with(&given, member, value);
+        assert_eq!(refused(pay(&other)), "destination", "{other}");
+    }
+    for other in [json!([given["destination"]]), json!("the first")] {
+        let other = with(&given, "destination", other);
+        assert_eq!(refused(pay(&other)), "options", "{other}");
+    }
+}
+
+#[test]
+fn test_payment_options_pay_as_the_destination_was_previewed() {
+    let (given, choices) = shown_destination();
+    let public = pay(&shown_with(&given, "publicEndpoints", json!(true)));
+    let mode = PaymentMode::Public(UserConfirmed::new());
+    assert_eq!(public.unwrap(), choices.with_mode(mode));
+    // The choice is the destination's alone.
+    let beside = with(&given, "publicEndpoints", json!(true));
+    assert_eq!(refused(pay(&beside)), "options");
 }
 
 #[test]
 fn test_payment_options_take_an_amount_of_decimal_text_alone() {
     let (given, _) = shown_destination();
-    let public = with(&given, "publicEndpoints", json!(true));
     for amount in [
         json!({"asset": "btc", "value": "1e3"}),
         json!({"asset": "", "value": "1"}),
@@ -174,42 +225,33 @@ fn test_payment_options_take_an_amount_of_decimal_text_alone() {
         json!({"asset": "btc", "value": "1", "fee": null}),
         json!({}),
     ] {
-        for given in [&given, &public] {
-            let read = pay(&with(given, "expectedAmount", amount.clone()));
-            assert_eq!(refused(read), "expectedAmount", "{amount}");
-        }
-    }
-    // Of another form than an object.
-    for amount in [json!(["btc", "1"]), json!("1"), json!(1)] {
-        let read = pay(&with(&given, "expectedAmount", amount));
-        assert_eq!(refused(read), "options");
+        let read = pay(&shown_with(&given, "amount", amount.clone()));
+        assert_eq!(refused(read), "amount", "{amount}");
     }
 }
 
 #[test]
-fn test_payment_options_take_each_choice_only_when_it_is_true() {
-    let confirmed = UserConfirmed::new;
+fn test_options_take_each_choice_only_when_it_is_true() {
     let (given, choices) = shown_destination();
-    let public = choices.clone().with_mode(PaymentMode::Public(confirmed()));
-    let unconfirmed = choices
-        .clone()
-        .with_unconfirmed_identity_confirmed(confirmed());
+    let unconfirmed =
+        |options: PayOptions| options.with_unconfirmed_identity_confirmed(UserConfirmed::new());
+    let member = "unconfirmedIdentity";
+    let read = pay(&with(&given, member, json!(true)));
+    assert_eq!(read.unwrap(), unconfirmed(choices.clone()));
+    let public = PayOptions::default().with_mode(PaymentMode::Public(UserConfirmed::new()));
     for (member, chosen) in [
         ("publicEndpoints", public),
-        ("unconfirmedIdentity", unconfirmed),
+        (member, unconfirmed(PayOptions::default())),
     ] {
-        assert_eq!(pay(&with(&given, member, json!(true))).unwrap(), chosen);
-        for not_chosen in [json!(false), Value::Null] {
-            let read = pay(&with(&given, member, not_chosen));
-            assert_eq!(read.unwrap(), choices);
+        assert_eq!(preview(&json!({ member: true })).unwrap(), chosen);
+    }
+    for not_chosen in [json!(false), Value::Null] {
+        let read = pay(&with(&given, member, not_chosen.clone()));
+        assert_eq!(read.unwrap(), choices);
+        for member in ["publicEndpoints", member] {
+            let read = preview(&json!({ member: not_chosen }));
+            assert_eq!(read.unwrap(), PayOptions::default());
         }
-        let alone = json!({ member: true });
-        let (mode, identity) = (chosen.mode, chosen.unconfirmed_identity_confirmed);
-        let read = preview(&alone).unwrap();
-        assert_eq!(
-            (read.mode, read.unconfirmed_identity_confirmed),
-            (mode, identity)
-        );
     }
 }
 
@@ -218,17 +260,15 @@ fn test_options_refuse_another_form_and_a_name_they_do_not_know() {
     let (given, _) = shown_destination();
     let refusals = Refusals::default();
     for (member, value) in [
-        ("expectedAmmount", json!({"asset": "btc", "value": "1"})),
-        ("expectedAmmount", Value::Null),
+        ("unconfirmedIdentiy", json!(true)),
+        ("unconfirmedIdentiy", Value::Null),
         ("earlyPayment", json!(true)),
         ("confirmAll", json!(true)),
-        ("publicEndpoints", json!("true")),
-        ("publicEndpoints", json!(1)),
         ("unconfirmedIdentity", json!("yes")),
         ("confirmed", json!(true)),
         ("confirmed", json!("all")),
         ("confirmed", json!([null])),
-        ("listApp", json!(1)),
+        ("listApp", json!(bytes_text(&[1; 16]))),
     ] {
         assert_eq!(
             refused(pay(&with(&given, member, value.clone()))),
@@ -237,14 +277,11 @@ fn test_options_refuse_another_form_and_a_name_they_do_not_know() {
         let alone = json!({ member: value });
         assert_eq!(refused(preview(&alone)), "options", "{alone}");
     }
-    for text in [
-        "",
-        "null",
-        "[]",
-        "true",
-        "{",
-        r#"[null,null,null,null,null,null,null]"#,
-    ] {
+    for value in [json!("true"), json!(1)] {
+        let alone = json!({ "publicEndpoints": value });
+        assert_eq!(refused(preview(&alone)), "options", "{alone}");
+    }
+    for text in ["", "null", "[]", "true", "{", "[null,null,null]"] {
         assert_eq!(refused(payment_options(text, &refusals)), "options");
         assert_eq!(refused(preview_options(text, &refusals)), "options");
     }
@@ -323,7 +360,7 @@ async fn test_preview_options_confirm_only_what_holds_every_destination() {
 }
 
 #[tokio::test]
-async fn test_preview_options_confirm_a_hold() {
+async fn test_hold_is_taken_by_the_reference_of_its_refusal_alone() {
     let (world, mut wallet) = world().await;
     world.miss_a_message();
     Box::pin(wallet.receive(None)).await.unwrap();
@@ -334,67 +371,98 @@ async fn test_preview_options_confirm_a_hold() {
     let mut refusals = Refusals::default();
     let reference = refusals.keep(&refusal).unwrap();
     let given = json!({ "confirmed": [reference] }).to_string();
-    let confirmed = PayOptions::default().with_possibly_cancelled_confirmed(held);
+    let confirmed = PayOptions::default().with_possibly_cancelled_confirmed(held.clone());
     assert_eq!(preview_options(&given, &refusals).unwrap(), confirmed);
+
+    assert_eq!(held_request(&reference, &refusals).unwrap(), held);
+    let of_another = refusals.keep(&may_be_paid(doubt(1))).unwrap();
+    for other in [of_another, bytes_text(&[9; 16]), "hidden".to_owned()] {
+        assert_eq!(refused(held_request(&other, &refusals)), "ref");
+    }
 }
 
 #[test]
 fn test_preview_options_take_no_destination() {
     assert_eq!(preview(&json!({})).unwrap(), PayOptions::default());
     let (given, _) = shown_destination();
-    for (member, value) in given.as_object().unwrap() {
-        assert_eq!(refused(preview(&json!({ member: value }))), member);
-        let none = json!({ member: null });
-        assert_eq!(preview(&none).unwrap(), PayOptions::default());
-    }
+    assert_eq!(refused(preview(&given)), "options");
 }
 
-/// Every outcome the SDK gives, each with the kind and the other members of its view.
-fn outcomes() -> Vec<(PayOutcome, &'static str, Value)> {
+#[test]
+fn test_payment_options_take_no_confirmation_from_the_destination() {
+    let mut refusals = Refusals::default();
+    let refusal = may_be_paid(doubt(1));
+    let shown = RefusalView::new(&refusal.into(), &mut refusals);
+    let shown = serde_json::to_value(shown).unwrap();
+    let (given, choices) = shown_destination();
+    let given = shown_with(&given, "confirmations", json!([shown]));
+    let pay = |given: &Value| payment_options(&given.to_string(), &refusals);
+    assert_eq!(pay(&given).unwrap(), choices);
+    let confirmed = pay(&with(&given, "confirmed", json!([shown["ref"]])));
+    assert_eq!(
+        confirmed.unwrap(),
+        choices.with_may_be_paid_confirmed(doubt(1))
+    );
+}
+
+/// Every outcome the SDK gives, each with its `kind`, its `paid` and the other members of its view.
+fn outcomes() -> Vec<(PayOutcome, &'static str, &'static str, Value)> {
     let attempt = AttemptId::from_bytes(ATTEMPT);
     let none = || json!({});
     vec![
         (
             PayOutcome::paid(attempt, Some("proof-1".into())),
             "Paid",
+            "Yes",
             json!({"proofMessageId": "proof-1"}),
         ),
         (
             PayOutcome::paid(attempt, None),
             "Paid",
+            "Yes",
             json!({"proofMessageId": null}),
         ),
         (
             PayOutcome::paid_unreported(attempt),
             "PaidUnreported",
+            "Yes",
             none(),
         ),
         (
             PayOutcome::failed(attempt, "no route".into()),
             "Failed",
+            "No",
             json!({"reason": "no route"}),
         ),
-        (PayOutcome::pending(attempt), "Pending", none()),
-        (PayOutcome::uncertain(attempt), "Uncertain", none()),
+        (PayOutcome::pending(attempt), "Pending", "Maybe", none()),
+        (PayOutcome::uncertain(attempt), "Uncertain", "Maybe", none()),
         (
             PayOutcome::paid_outcome_unwritten(attempt),
             "PaidOutcomeUnwritten",
+            "Yes",
             none(),
         ),
-        (PayOutcome::record_held(attempt), "RecordHeld", none()),
+        (
+            PayOutcome::record_held(attempt),
+            "RecordHeld",
+            "Yes",
+            none(),
+        ),
         (
             PayOutcome::record_divergent(attempt, [8; 32]),
             "RecordDivergent",
+            "Yes",
             json!({"record": bytes_text(&[8; 32])}),
         ),
-        (PayOutcome::resolved(attempt), "Resolved", none()),
+        (PayOutcome::resolved(attempt), "Resolved", "Maybe", none()),
     ]
 }
 
 #[test]
 fn test_payment_outcome_is_shown_by_its_case_and_taken_back_the_same() {
-    for (outcome, kind, mut expected) in outcomes() {
+    for (outcome, kind, paid, mut expected) in outcomes() {
         expected["kind"] = json!(kind);
+        expected["paid"] = json!(paid);
         expected["attemptId"] = json!(bytes_text(&ATTEMPT));
         let view = PaymentOutcomeView::from(outcome.clone());
         let shown = serde_json::to_value(view).unwrap();
@@ -403,9 +471,21 @@ fn test_payment_outcome_is_shown_by_its_case_and_taken_back_the_same() {
 
         let other = with(&shown, "attemptId", json!("AA"));
         assert_eq!(refused(payment_outcome(&other.to_string())), "attemptId");
-        for (member, value) in [("paid", json!(true)), ("attemptId", json!(7))] {
-            let other = with(&shown, member, value).to_string();
-            assert_eq!(refused(payment_outcome(&other)), "outcome", "{other}");
+        let mut others = vec![
+            with(&shown, "attemptId", json!(7)),
+            with(&shown, "confirmed", Value::Null),
+        ];
+        let unfit = ["Yes", "Maybe", "No"].into_iter().filter(|p| *p != paid);
+        let unfit = unfit.map(Value::from).chain([json!(true), Value::Null]);
+        others.extend(unfit.map(|paid| with(&shown, "paid", paid)));
+        others.extend(shown.as_object().unwrap().keys().map(|member| {
+            let mut without = shown.clone();
+            without.as_object_mut().unwrap().remove(member);
+            without
+        }));
+        for other in others {
+            let read = payment_outcome(&other.to_string());
+            assert_eq!(refused(read), "outcome", "{other}");
         }
     }
 }
@@ -413,21 +493,21 @@ fn test_payment_outcome_is_shown_by_its_case_and_taken_back_the_same() {
 #[test]
 fn test_payment_outcome_refuses_what_no_wallet_gives() {
     let attempt = bytes_text(&ATTEMPT);
+    let of_kind = |kind| json!({"kind": kind, "attemptId": attempt, "paid": "Maybe"});
+    assert!(payment_outcome(&of_kind("Pending").to_string()).is_ok());
     for given in [
-        json!({"kind": "Other", "attemptId": attempt}),
-        json!({"kind": "paid", "attemptId": attempt}),
-        json!({"kind": "Refunded", "attemptId": attempt}),
-        json!({"kind": "Pending"}),
-        json!({"kind": "Failed", "attemptId": attempt}),
-        json!({"kind": "RecordDivergent", "attemptId": attempt}),
-        json!({"attemptId": attempt}),
-        json!(["Pending", attempt]),
+        of_kind("Other"),
+        of_kind("pending"),
+        of_kind("Refunded"),
+        json!(["Pending", attempt, "Maybe"]),
         json!("Pending"),
         json!(null),
     ] {
         let read = payment_outcome(&given.to_string());
         assert_eq!(refused(read), "outcome", "{given}");
     }
-    let record = json!({"kind": "RecordDivergent", "attemptId": attempt, "record": attempt});
+    assert_eq!(refused(payment_outcome("")), "outcome");
+    let mut record = of_kind("RecordDivergent");
+    record["record"] = json!(attempt);
     assert_eq!(refused(payment_outcome(&record.to_string())), "record");
 }

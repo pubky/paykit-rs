@@ -21,6 +21,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   Only `No` allows another payment.
 - In Rust, `PayOptions::decides_destination` says whether the choices of a payment name a destination
   or confirm something of one. A preview refuses those.
+- In Rust, `payload_hash` gives the hash that names a Payment Endpoint Payload, as
+  `ShownDestination::payload_hash` and `PayOptions::expected_payload_hash` have it.
 
 ### Messages and events
 

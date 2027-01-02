@@ -1,7 +1,10 @@
 //! The calls of a wallet at the scripted Dispatch, made by JavaScript.
 
 use js_sys::Reflect;
-use paykit_sdk::{AppScopes, PaykitError, Refusal, Timer, MAX_OPEN_REQUESTS_PER_SENDER};
+use paykit_sdk::{
+    payload_hash, AppScopes, PaykitError, PaymentEndpointPayload, Refusal, Timer,
+    MAX_OPEN_REQUESTS_PER_SENDER,
+};
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::{Seeds, TestIdentity};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
@@ -16,7 +19,7 @@ use crate::host::WorkerRuntime;
 use crate::input::{bytes_text, pubky_id_text};
 use crate::runtime::in_callback;
 use crate::test_world::{
-    give_up_a_message, join, newcomer, received, send_request, World, REJECTION,
+    give_up_a_message, join, newcomer, received, send_request, World, BOLT11, PAYLOAD, REJECTION,
 };
 
 /// A wallet with a request to pay.
@@ -36,7 +39,18 @@ fn someone(name: &str) -> String {
     format!("'{}'", pubky_id_text(&id))
 }
 
-/// Every call of a wallet but `close`, with good arguments.
+/// A destination as a preview writes one, which no payee offers.
+pub(super) fn a_destination() -> Value {
+    let payload = PaymentEndpointPayload::new(PAYLOAD).unwrap();
+    json!({
+        "appId": bytes_text(&[0; 16]), "identifier": BOLT11, "payload": PAYLOAD,
+        "payloadHash": bytes_text(&payload_hash(&payload)),
+        "amount": { "asset": "btc", "value": "1" }, "publicEndpoints": false, "confirmations": [],
+    })
+}
+
+/// Every call of a wallet but `close`, with good arguments. But no wallet here has given the `ref`
+/// of `confirmPossiblyCancelled`, so that one is refused before its turn.
 fn calls() -> Vec<(&'static str, String)> {
     let one = someone("one");
     let of = |arguments: &str| arguments.to_owned();
@@ -44,13 +58,7 @@ fn calls() -> Vec<(&'static str, String)> {
     // A request and a payment that the wallet doesn't know.
     let request = format!("{{ payee: {one}, requestHash: '{}' }}", "A".repeat(43));
     let attempt = format!("'{}'", "A".repeat(22));
-    let pay = format!(
-        "{request}, {{
-            listApp: {attempt}, endpoint: 'btc-lightning-bolt11',
-            expectedPayloadHash: '{}', expectedAmount: {{ asset: 'btc', value: '1' }},
-        }}",
-        "A".repeat(43)
-    );
+    let pay = format!("{request}, {{ destination: {} }}", a_destination());
     vec![
         ("allowList", of("")),
         ("keptPeer", one.clone()),
@@ -77,13 +85,14 @@ fn calls() -> Vec<(&'static str, String)> {
         ("cancelRequest", request.clone()),
         ("requestDestinationPreview", format!("{request}, {{}}")),
         ("payRequest", pay),
+        ("confirmPossiblyCancelled", format!("{request}, {attempt}")),
         ("payments", of("")),
         ("payment", attempt.clone()),
         ("resumePayments", of("")),
         ("paymentOutcomes", of("")),
         (
             "acknowledgePaymentOutcome",
-            format!("{{ kind: 'Pending', attemptId: {attempt} }}"),
+            format!("{{ kind: 'Pending', attemptId: {attempt}, paid: 'Maybe' }}"),
         ),
         ("receipts", of("")),
         ("requestReceipts", request),
@@ -138,7 +147,11 @@ async fn test_exports_calls_after_close_are_refused() {
     let told = told.as_array().unwrap();
     assert_eq!((&told[0], &told[2]), (&json!(true), &json!(true)));
     for (name, error) in by_call(&told[1]) {
-        assert_eq!(error["kind"], "Closed", "{name}: {error}");
+        let kind = match name {
+            "confirmPossiblyCancelled" => "InvalidInput",
+            _ => "Closed",
+        };
+        assert_eq!(error["kind"], kind, "{name}: {error}");
         // Every error of a payment says which apps of the payee failed.
         let failures = (name == "payRequest").then(|| json!([]));
         assert_eq!(error.get("publicFailures"), failures.as_ref(), "{name}");
@@ -200,6 +213,10 @@ async fn test_exports_removed_app_still_reads_and_acknowledges() {
             // They run, and know no such event, notice or request.
             "acknowledgeEvents" => "client_usage",
             "acknowledgeNotice" | "request" => "not_found",
+            "confirmPossiblyCancelled" => {
+                assert_eq!(error["field"], "ref", "{error}");
+                continue;
+            }
             _ => "app_removed",
         };
         assert_eq!(error["code"], code, "{name}: {error}");
@@ -254,6 +271,7 @@ async fn test_exports_argument_of_another_form_is_named() {
         ("requestReceipts", ""),
         ("requestDestinationPreview", ", {}"),
         ("payRequest", ", {}"),
+        ("confirmPossiblyCancelled", ", 'none'"),
     ] {
         for value in ["undefined", "null", "'hidden'", "{}", "[]", "() => 1", "1n"] {
             wrong.push((format!("{name}({value}{options})"), "id"));
@@ -274,7 +292,13 @@ async fn test_exports_argument_of_another_form_is_named() {
         }
     }
     // A payment names what the user saw.
-    wrong.push((format!("payRequest({request}, {{}})"), "listApp"));
+    wrong.push((format!("payRequest({request}, {{}})"), "destination"));
+    for value in ["undefined", "7", "'hidden'"] {
+        wrong.push((
+            format!("confirmPossiblyCancelled({request}, {value})"),
+            "ref",
+        ));
+    }
     for value in ["undefined", "7", "'hidden'"] {
         wrong.push((format!("payment({value})"), "attemptId"));
     }
@@ -644,6 +668,7 @@ async fn test_exports_feed_callback_may_make_every_call_before_it_returns() {
             | "cancelRequest"
             | "requestDestinationPreview"
             | "payRequest" => json!("Permanent"),
+            "confirmPossiblyCancelled" => json!("InvalidInput"),
             _ => Value::Null,
         };
         assert_eq!(answer, &expected, "{name}");

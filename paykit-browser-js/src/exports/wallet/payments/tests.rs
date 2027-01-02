@@ -1,12 +1,15 @@
 //! Requests and payments, by JavaScript calls alone.
 
-use paykit_sdk::{AttemptId, PaykitError, PaymentDoubt, ReceiptDetails, Refusal};
+use paykit_sdk::{
+    payload_hash, AttemptId, PaykitError, PaymentDoubt, PaymentEndpointPayload, ReceiptDetails,
+    Refusal,
+};
 use pubky_dispatch_client::testing::START_MS;
 use serde_json::{json, Value};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_test::wasm_bindgen_test;
 
-use super::super::tests::payer;
+use super::super::tests::{a_destination, payer};
 use super::*;
 use crate::driver::Driver;
 use crate::exports::tests::{in_time, run};
@@ -21,10 +24,7 @@ const PAID: &str =
 /// What the pages share: `named(shown, ...refs)` for the options that pay a shown destination, and
 /// `handoffs`, the attempts the payment method was given.
 const PAGE: &str = "
-    const named = ({ appId, identifier, payloadHash, amount }, ...confirmed) => ({
-        listApp: appId, endpoint: identifier, expectedPayloadHash: payloadHash,
-        expectedAmount: amount, confirmed,
-    });
+    const named = (destination, ...confirmed) => ({ destination, confirmed });
     const { handoffs } = globalThis;
 ";
 
@@ -109,7 +109,7 @@ async fn test_exports_request_is_previewed_then_paid() {
     let hash = &told["shown"][0]["payloadHash"];
     let shown = json!([{
         "appId": app, "identifier": BOLT11, "payload": PAYLOAD, "payloadHash": hash,
-        "amount": btc("0.001"), "confirmations": [],
+        "amount": btc("0.001"), "publicEndpoints": false, "confirmations": [],
     }]);
     assert_eq!(told["shown"], shown);
     assert_eq!(told["paidFor"], 0);
@@ -117,7 +117,9 @@ async fn test_exports_request_is_previewed_then_paid() {
     let attempt = &told["handoffs"][0];
     let proof = &told["result"]["outcome"]["proofMessageId"];
     assert!(attempt.is_string() && proof.is_string(), "{told}");
-    let outcome = json!({ "kind": "Paid", "attemptId": attempt, "proofMessageId": proof });
+    let outcome = json!({
+        "kind": "Paid", "attemptId": attempt, "proofMessageId": proof, "paid": "Yes",
+    });
     let result = json!({ "outcome": outcome, "publicFailures": [] });
     assert_eq!(told["result"], result);
     assert_eq!(told["handoffs"], json!([attempt]));
@@ -145,20 +147,22 @@ async fn test_exports_request_is_previewed_then_paid() {
 #[wasm_bindgen_test]
 async fn test_exports_destination_that_changed_is_not_paid() {
     let (world, wallet) = wallet().await;
-    let other_app = format!("listApp: '{}'", bytes_text(&[9; 16]));
-    let other_hash = format!("expectedPayloadHash: '{}'", bytes_text(&[9; 32]));
+    let other_app = format!("appId: '{}'", bytes_text(&[9; 16]));
+    let other = payload_hash(&PaymentEndpointPayload::new("lnbc1other").unwrap());
+    let other = bytes_text(&other);
+    let other_payload = format!("payload: 'lnbc1other', payloadHash: '{other}'");
     for change in [
-        "expectedAmount: { asset: 'btc', value: '0.002' }",
-        "endpoint: 'btc-bitcoin-p2tr'",
+        "amount: { asset: 'btc', value: '0.002' }",
+        "identifier: 'btc-bitcoin-p2tr'",
         &other_app,
-        &other_hash,
+        &other_payload,
     ] {
         let told = on_page(
             &world,
             &wallet,
             &format!(
                 "const [shown] = await w.requestDestinationPreview(id, {{}});
-                const options = {{ ...named(shown), {change} }};
+                const options = named({{ ...shown, {change} }});
                 const error = await refused(w.payRequest(id, options));
                 return [error, handoffs, (await w.request(id)).status];"
             ),
@@ -293,6 +297,105 @@ async fn test_exports_confirmation_of_one_refusal_lifts_no_other() {
 }
 
 #[wasm_bindgen_test]
+async fn test_exports_destination_is_paid_by_the_public_endpoints_it_was_previewed_with() {
+    let (world, wallet) = wallet().await;
+    let told = on_page(
+        &world,
+        &wallet,
+        "const [shown] = await w.requestDestinationPreview(id, { publicEndpoints: true });
+        const { outcome } = await w.payRequest(id, named(shown));
+        return [shown.publicEndpoints, outcome.kind, handoffs.length];",
+    )
+    .await;
+    assert_eq!(told, json!([true, "Paid", 1]));
+}
+
+#[wasm_bindgen_test]
+async fn test_exports_payment_of_a_held_request_goes_on_once_the_user_confirmed() {
+    // Whether the first handoff paid isn't known, and the history forgets at once.
+    let forgets = "{ declaration: {
+        idempotent: true, history: true, historySurvivesRestore: false, historyRetentionMs: 0,
+        longestCompletionMs: 86400000, paymentTimeToleranceMs: 7200000,
+    } }";
+    let pays = format!(
+        "() => {{
+            if (handoffs.length === 1) throw new Error('lost');
+            return {PAID};
+        }}"
+    );
+    let (world, driver) = paying(&pays, forgets).await;
+    let wallet = page(driver);
+    let told = on_page(
+        &world,
+        &wallet,
+        "const [shown] = await w.requestDestinationPreview(id, {});
+        return (await w.payRequest(id, named(shown))).outcome.kind;",
+    )
+    .await;
+    assert_eq!(told, "Pending");
+    world.miss_a_message();
+    let told = on_page(
+        &world,
+        &wallet,
+        "await w.receive();
+        const [waiting] = await w.resumePayments();
+        const [{ held, status }] = (await w.requests()).entries;
+        const earlier = handoffs.length;
+        const confirmed = await w.confirmPossiblyCancelled(id, held.ref);
+        const released = [(await w.request(id)).held, handoffs.length];
+        const [paid] = await w.resumePayments();
+        return [waiting.kind, held.code, status, earlier, confirmed === undefined, released,
+            paid.kind, handoffs.length, new Set(handoffs).size];",
+    )
+    .await;
+    let expected = json!([
+        "Uncertain",
+        "held_after_restore",
+        "BeingPaidHere",
+        1,
+        true,
+        [null, 1],
+        "Paid",
+        2,
+        1
+    ]);
+    assert_eq!(told, expected);
+}
+
+#[wasm_bindgen_test]
+async fn test_exports_only_the_hold_shown_now_is_confirmed_as_possibly_cancelled() {
+    let (world, wallet) = refused_with("blocked").await;
+    let told = on_page(
+        &world,
+        &wallet,
+        "const [shown] = await w.requestDestinationPreview(id, {});
+        const other = shown.confirmations[0];
+        const error = await refused(w.confirmPossiblyCancelled(id, other.ref));
+        return [other.code, error.kind, error.field];",
+    )
+    .await;
+    assert_eq!(told, json!(["blocked", "InvalidInput", "ref"]));
+
+    let (world, wallet) = refused_with("held_after_restore").await;
+    let held = on_page(&world, &wallet, "return (await w.request(id)).held.ref;").await;
+    world.miss_a_message();
+    let told = on_page(
+        &world,
+        &wallet,
+        &format!(
+            "await w.receive();
+            const {{ code, refusal }} = await refused(w.confirmPossiblyCancelled(id, {held}));
+            const now = (await w.request(id)).held;
+            await w.confirmPossiblyCancelled(id, refusal.ref);
+            return [code, refusal.ref === {held}, refusal.ref === now.ref,
+                (await w.request(id)).held];"
+        ),
+    )
+    .await;
+    assert_eq!(told, json!(["held_after_restore", false, true, null]));
+}
+
+#[wasm_bindgen_test]
 async fn test_exports_reference_the_wallet_did_not_give_confirms_nothing() {
     let (world, other) = refused_with("blocked").await;
     let of_another = on_page(
@@ -359,14 +462,13 @@ async fn test_exports_method_without_a_history_is_given_no_payment() {
     let told = on_page(
         &world,
         &page(driver),
-        "const options = {
-            listApp: 'A'.repeat(22), endpoint: 'btc-lightning-bolt11',
-            expectedPayloadHash: 'A'.repeat(43), expectedAmount: { asset: 'btc', value: '1' },
-        };
-        const errors = [await refused(w.requestDestinationPreview(id, {})),
-            await refused(w.payRequest(id, options))];
-        return [errors.map(({ kind }) => kind), errors[1].publicFailures, handoffs,
-            (await w.request(id)).status];",
+        &format!(
+            "const errors = [await refused(w.requestDestinationPreview(id, {{}})),
+                await refused(w.payRequest(id, named({})))];
+            return [errors.map(({{ kind }}) => kind), errors[1].publicFailures, handoffs,
+                (await w.request(id)).status];",
+            a_destination()
+        ),
     )
     .await;
     let kind = "PaymentMethodWithoutLookup";
@@ -436,7 +538,7 @@ async fn test_exports_payment_made_but_not_recorded_is_told_paid_unreported() {
     )
     .await;
     let attempt = &told[1][0];
-    let outcome = json!({ "kind": "PaidUnreported", "attemptId": attempt });
+    let outcome = json!({ "kind": "PaidUnreported", "attemptId": attempt, "paid": "Yes" });
     let result = json!({ "outcome": outcome, "publicFailures": [] });
     assert_eq!(told, json!([result, [attempt], false, ["Paid"], "Paid", 1]));
 }
@@ -468,6 +570,8 @@ async fn test_exports_payment_that_was_handed_off_resolves_whatever_became_of_it
         )
         .await;
         assert_eq!(told[0]["outcome"]["kind"], outcome, "{pay}: {told}");
+        let paid = if outcome == "Failed" { "No" } else { "Maybe" };
+        assert_eq!(told[0]["outcome"]["paid"], paid, "{pay}");
         assert_eq!(told[1], json!([told[0]["outcome"]["attemptId"]]));
         assert_eq!(told[2], status, "{pay}");
         assert!(!told.to_string().contains("hidden"), "{told}");
@@ -498,6 +602,8 @@ async fn test_exports_outcome_comes_again_until_it_is_acknowledged() {
             told.push(paid.kind, (await w.paymentOutcomes()).length);
             await w.acknowledgePaymentOutcome(pending);
             told.push((await w.paymentOutcomes()).length);
+            const {{ proofMessageId, ...without }} = paid;
+            told.push((await refused(w.acknowledgePaymentOutcome(without))).field);
             await w.acknowledgePaymentOutcome(paid);
             told.push(await w.paymentOutcomes(), (await w.payments())[0].paidByMethod,
                 handoffs.length);
@@ -519,6 +625,7 @@ async fn test_exports_outcome_comes_again_until_it_is_acknowledged() {
         "Paid",
         1,
         1,
+        "outcome",
         [],
         true,
         1

@@ -27,6 +27,11 @@ impl JsWallet {
     /// complete }`. While `complete` is `false`, don't show a request as unpaid: read the feed first.
     /// `notLoaded` counts payments whose records are at the user's Homeserver, which this package
     /// can't read.
+    ///
+    /// A request whose `held` isn't `null` may have been cancelled by the payee. Show the user that.
+    /// If they want it paid anyway, a new payment takes the `ref` in `held` in its `confirmed`, and
+    /// so does its preview. A payment started before, as the `status` `BeingPaidHere` says, needs
+    /// `confirmPossiblyCancelled` with it. Each `ref` here counts until the next call of this.
     pub fn requests(&self) -> Promise {
         self.promise(Ok(self.driver.requests()), |requests, refusals| {
             js_value(&ActivityListView::one_time(requests, refusals))
@@ -39,7 +44,9 @@ impl JsWallet {
     pub fn request(&self, id: &JsValue) -> Promise {
         let call = request_of(id).map(|request| self.driver.request(request));
         self.promise(call, |request, refusals| {
-            js_value(&OneTimeRequestView::new(request, refusals))
+            js_value(&OneTimeRequestView::new(request, |held| {
+                refusals.keep(held)
+            }))
         })
     }
 
@@ -69,18 +76,46 @@ impl JsWallet {
         self.promise(call, plain(|message: String| message))
     }
 
+    /// Let a payment of the request `id` that was started before go on, though the payee may have
+    /// cancelled the request. `ref` is that of a `held_after_restore` refusal: of the request's
+    /// `held`, or of the error a call rejected with. Any other is `InvalidInput` for `ref`. Resolves
+    /// with `undefined`. Then call `resumePayments`, which goes on with the payment.
+    ///
+    /// First ask the user. The wallet came back from a backup or missed messages, and the payee may
+    /// have cancelled the request meanwhile. Do they want it paid anyway? Never answer for them. A
+    /// payment that wasn't started yet doesn't need this call: it takes the `ref` in `confirmed`.
+    ///
+    /// It rejects with `held_after_restore` and another `ref` when more was missed since: nothing is
+    /// confirmed then, and the user is asked again. It takes back no cancellation the wallet knows
+    /// of.
+    #[wasm_bindgen(js_name = confirmPossiblyCancelled)]
+    pub fn confirm_possibly_cancelled(&self, id: &JsValue, reference: &JsValue) -> Promise {
+        let read = || {
+            let request = request_of(id)?;
+            let reference = argument(reference, "ref")?;
+            let held = with(&self.refusals, |refusals| {
+                input::held_request(&reference, refusals)
+            });
+            Ok((request, held?))
+        };
+        let call =
+            read().map(|(request, held)| self.driver.confirm_possibly_cancelled(request, held));
+        self.promise(call, nothing)
+    }
+
     /// Where the request `id` can be paid to now, for the user to approve. Resolves with an array
     /// that is never empty, in the payment method's order, of `{ appId, identifier, payload,
-    /// payloadHash, amount, confirmations }`. It pays nothing.
+    /// payloadHash, amount, publicEndpoints, confirmations }`. It pays nothing.
     ///
     /// Show the user the destination, its `amount` and each of its `confirmations`, which is a
-    /// refusal to confirm. Then pass what was shown to `payRequest`.
+    /// refusal to confirm. Then pass the destination to `payRequest`, unchanged.
     ///
     /// `options` is an object, `{}` at first. Its members, each of which may be left out:
     ///
     /// - `publicEndpoints`: `true` if the user chose to pay one of the payee's public endpoints;
     /// - `unconfirmedIdentity`: `true` if the user saw that the payee's Dispatch couldn't confirm the
-    ///   payee's apps (`identity_unconfirmed`), and goes on anyway;
+    ///   payee's apps (`identity_unconfirmed`), and goes on anyway. This option is the only way to
+    ///   confirm that refusal: its `ref` is always `null`;
     /// - `confirmed`: an array with the `ref` of each refusal this call rejected with and the user
     ///   confirmed. Only what holds the request wherever it is paid to comes so, `held_after_restore`
     ///   and `may_be_paid`. Any other is `InvalidInput`.
@@ -91,12 +126,16 @@ impl JsWallet {
     /// payment: ask, and never confirm it for them.
     #[wasm_bindgen(js_name = requestDestinationPreview)]
     pub fn request_destination_preview(&self, id: &JsValue, options: &JsValue) -> Promise {
-        let call = self
-            .choices_of(id, options, input::preview_options)
-            .map(|(request, options)| self.driver.request_destination_preview(request, options));
-        self.promise(call, |shown, refusals| {
+        let call =
+            self.choices_of(id, options, input::preview_options)
+                .map(|(request, options)| {
+                    let mode = options.mode;
+                    let shown = self.driver.request_destination_preview(request, options);
+                    async move { Ok((shown.await?, mode)) }
+                });
+        self.promise(call, |(shown, mode), refusals| {
             let shown = shown.into_iter();
-            let shown = shown.map(|destination| ShownDestinationView::new(destination, refusals));
+            let shown = shown.map(|shown| ShownDestinationView::new(shown, mode, refusals));
             js_value(&shown.collect::<Vec<_>>())
         })
     }
@@ -105,29 +144,32 @@ impl JsWallet {
     ///
     /// `options` is an object. All of it is what the user saw:
     ///
-    /// - `listApp`, `endpoint`, `expectedPayloadHash` and `expectedAmount`: the `appId`,
-    ///   `identifier`, `payloadHash` and `amount` of the destination from
-    ///   `requestDestinationPreview`. Only it is paid, and only that amount;
+    /// - `destination`: the one the user approved, exactly as `requestDestinationPreview` gave it,
+    ///   with every member. Only it is paid, and only its `amount`. A `payload` that isn't the one of
+    ///   the `payloadHash` is refused. Its `confirmations` are what the user was asked, and confirm
+    ///   nothing here;
     /// - `confirmed`: an array with the `ref` of each refusal the user confirmed, such as those in
     ///   the destination's `confirmations`, and those the preview was made with. Each lifts that one
     ///   refusal. A `ref` the wallet doesn't know any more is `InvalidInput` with the field
     ///   `confirmed`: preview again;
-    /// - `publicEndpoints` and `unconfirmedIdentity`: as the preview was made with them.
+    /// - `unconfirmedIdentity`: `true` if the user saw `identity_unconfirmed` and goes on anyway, as
+    ///   in the preview. Its `ref` is always `null`, so it is never in `confirmed`.
     ///
     /// # When it resolves
     ///
-    /// It resolves with `{ outcome, publicFailures }`, **also when nothing was paid**. The `kind` of
-    /// `outcome` says what to show, and whether the page may offer to pay again:
+    /// It resolves with `{ outcome, publicFailures }`, **also when nothing was paid**. **The page
+    /// offers to pay again only when the `paid` of `outcome` is `"No"`, with a new preview that the
+    /// user approves.** `paid` is `"Yes"`, `"Maybe"` or `"No"`, and the `kind` of `outcome` says what
+    /// to show:
     ///
-    /// - `Paid`: it is paid. Never pay it again;
+    /// - `Paid`: it is paid;
     /// - `PaidUnreported`, `PaidOutcomeUnwritten`, `RecordHeld`, `RecordDivergent`: it is paid too,
-    ///   and only the wallet's record of it is late. Show it as paid. Never pay it again;
-    /// - `Pending`: it isn't known yet, and may still be paid. Show it as under way. **Don't pay it
-    ///   again.** `resumePayments` brings it up to date;
+    ///   and only the wallet's record of it is late. Show it as paid;
+    /// - `Pending`: it isn't known yet, and may still be paid. Show it as under way.
+    ///   `resumePayments` brings it up to date;
     /// - `Uncertain`, `Resolved`, `Other`, and every kind the page doesn't know: it may be paid. Say
-    ///   so, and show how the request and its receipts stand. **Don't pay it again**;
-    /// - `Failed`: nothing was paid. Only now the page may offer to pay again, with a new preview that
-    ///   the user approves.
+    ///   so, and show how the request and its receipts stand;
+    /// - `Failed`: nothing was paid.
     ///
     /// # When it rejects
     ///
@@ -143,7 +185,8 @@ impl JsWallet {
     /// - `destination_changed` says that the user approved something that isn't so any more. Preview
     ///   again;
     /// - a refusal whose `ref` isn't `null` can be confirmed: show it, and pay with its `ref` if the
-    ///   user says so. Never confirm one the user didn't see.
+    ///   user says so. Of those without one, only `identity_unconfirmed` can be, by
+    ///   `unconfirmedIdentity`. Never confirm one the user didn't see.
     ///
     /// # When the page goes away
     ///
@@ -158,8 +201,10 @@ impl JsWallet {
         answer(call, Arc::clone(&self.refusals), paid)
     }
 
-    /// The payments in the wallet's journal. One whose `stage` is `Paying` may be paid, and
-    /// `paidByMethod` says whether it is.
+    /// The payments in the wallet's journal. `paidByMethod` is `true` once the payment method
+    /// reported a payment paid. `false` never says that it isn't: while the `stage` is `Paying` it
+    /// says nothing, as the payment may be paid and the journal has no proof yet. So don't take it as
+    /// leave to pay again: only the `paid` of an outcome is.
     pub fn payments(&self) -> Promise {
         let views = |payments: Vec<_>| {
             let views = payments.into_iter().map(PaymentEntryView::from);
@@ -197,8 +242,13 @@ impl JsWallet {
         self.promise(Ok(self.driver.payment_outcomes()), plain(outcomes))
     }
 
-    /// Acknowledge `outcome`, exactly as the wallet gave it, once the host has stored it. It doesn't
-    /// come again. A later outcome of the same attempt does, such as `Paid` after `Pending`.
+    /// Acknowledge `outcome` once the host has stored it. It doesn't come again. A later outcome of
+    /// the same attempt does, such as `Paid` after `Pending`.
+    ///
+    /// Pass back what the wallet gave, with every member as it was, and never build one. The wallet
+    /// refuses what it never writes, such as an outcome without its `proofMessageId`, or whose `paid`
+    /// doesn't fit its `kind`, as `InvalidInput` for `outcome`. But it can't tell an outcome it
+    /// didn't give from one acknowledged before: this resolves then too, and acknowledges nothing.
     #[wasm_bindgen(js_name = acknowledgePaymentOutcome)]
     pub fn acknowledge_payment_outcome(&self, outcome: &JsValue) -> Promise {
         let call = input::payment_outcome(&json(outcome))

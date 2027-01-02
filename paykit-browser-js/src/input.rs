@@ -11,7 +11,8 @@
 //!
 //! Each byte string has one text, and every other text is refused. An object is refused for a name
 //! it can't have, so that no misspelled member is ignored, and its `null` is as good as a member
-//! left out. An error names the field and never repeats its contents.
+//! left out. Only an outcome to acknowledge is taken exactly as the page got it. An error names the
+//! field and never repeats its contents.
 
 use paykit_sdk::{Asset, Decimal, PaymentAmount};
 use pubky_dispatch_client::app::EventId;
@@ -24,7 +25,9 @@ mod object;
 mod payment;
 mod scopes;
 
-pub use payment::{attempt_id, payment_options, payment_outcome, preview_options, request_id};
+pub use payment::{
+    attempt_id, held_request, payment_options, payment_outcome, preview_options, request_id,
+};
 pub use scopes::scopes;
 
 pub use enc::{b64 as bytes_text, pubky_id as pubky_id_text};

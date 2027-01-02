@@ -3,8 +3,8 @@
 use paykit_lib::bodies::PaymentDeadline;
 use paykit_sdk::app_records::PublicAppFailureReason;
 use paykit_sdk::{
-    PayOutcome, PaykitError, PaymentView, ReceiptDetails, ReceiptsOf, RequestStatus, RequestView,
-    Stage, StoppedBy,
+    PayOutcome, PaykitError, PaymentMode, PaymentView, ReceiptDetails, ReceiptsOf, RequestStatus,
+    RequestView, Stage, StoppedBy, UserConfirmed, WasPaid,
 };
 
 use super::*;
@@ -12,7 +12,8 @@ use crate::input::payment_options;
 use crate::payment::PaymentResult;
 use crate::test_world::pay_unreadable_payee;
 use crate::views::payment::{
-    payment_answer, PaymentEntryView, PublicFailureView, ShownDestinationView,
+    payment_answer, PaymentEntryView, PaymentOutcomeCase, PaymentOutcomeView, PublicFailureView,
+    ShownDestinationView,
 };
 use crate::views::receipt::ReceiptView;
 use crate::views::request::{ConversionView, OneTimeRequestView};
@@ -25,7 +26,7 @@ async fn listed(wallet: &Paykit) -> RequestView {
 }
 
 fn request_json(request: RequestView) -> Value {
-    json_of(OneTimeRequestView::new(request, &mut Refusals::default()).unwrap())
+    json_of(OneTimeRequestView::new(request, |_| None).unwrap())
 }
 
 fn object(value: Value) -> serde_json::Map<String, Value> {
@@ -177,7 +178,8 @@ async fn test_views_request_held_gives_the_refusal_to_confirm() {
     let request = listed(&wallet).await;
     let held = Box::new(request.held.clone().unwrap());
     let mut refusals = Refusals::default();
-    let view = json_of(OneTimeRequestView::new(request, &mut refusals).unwrap());
+    let keep = |refusal: &Refusal| refusals.keep(refusal);
+    let view = json_of(OneTimeRequestView::new(request, keep).unwrap());
     assert_eq!(view["status"], "Held");
     assert_eq!(view["held"]["code"], "held_after_restore");
     let evidence = json!({"kind": "HeldAfterRestore", "record": view["record"]});
@@ -188,12 +190,27 @@ async fn test_views_request_held_gives_the_refusal_to_confirm() {
 }
 
 #[tokio::test]
+async fn test_views_request_list_keeps_its_holds_until_the_next_list() {
+    let (world, mut wallet, _) = world().await;
+    world.miss_a_message();
+    Box::pin(wallet.receive(None)).await.unwrap();
+    let mut requests = wallet.requests().await.unwrap();
+    let mut refusals = Refusals::default();
+    let view = json_of(ActivityListView::one_time(requests.clone(), &mut refusals));
+    let reference = view["entries"][0]["held"]["ref"].as_str().unwrap();
+    assert!(refusals.get(reference, "confirmed").is_ok());
+    requests.entries.clear();
+    ActivityListView::one_time(requests, &mut refusals);
+    assert!(refusals.get(reference, "confirmed").is_err());
+}
+
+#[tokio::test]
 async fn test_views_request_list_leaves_recurring_requests_out() {
     let (_world, wallet, _) = world().await;
     let mut requests = wallet.requests().await.unwrap();
     let mut recurring = requests.entries[0].clone();
     recurring.recurring = true;
-    assert!(OneTimeRequestView::new(recurring.clone(), &mut Refusals::default()).is_none());
+    assert!(OneTimeRequestView::new(recurring.clone(), |_| None).is_none());
     let one_time = request_json(requests.entries[0].clone());
     requests.entries.insert(0, recurring);
     (requests.left_out, requests.not_loaded) = (2, 3);
@@ -318,7 +335,7 @@ async fn test_views_payment_entry_has_every_member() {
     }
 }
 
-/// The one destination the preview of `request` shows, and what a page names it by in a payment.
+/// The one destination the preview of `request` shows, and the options of a payment to it.
 async fn previewed(
     wallet: &mut Paykit,
     request: RequestRef,
@@ -329,12 +346,16 @@ async fn previewed(
     assert_eq!(shown.len(), 1);
     let shown = shown.remove(0);
     let payload_hash = bytes_text(&shown.payload_hash);
-    let view = json_of(ShownDestinationView::new(shown, refusals));
+    let public = PaymentMode::Public(UserConfirmed::new());
+    let as_public = ShownDestinationView::new(shown.clone(), public, refusals);
+    assert_eq!(json_of(as_public)["publicEndpoints"], true);
+    let view = json_of(ShownDestinationView::new(
+        shown,
+        PaymentMode::Private,
+        refusals,
+    ));
     assert_eq!(view["payloadHash"], payload_hash);
-    let named = json!({
-        "listApp": view["appId"], "endpoint": view["identifier"],
-        "expectedPayloadHash": view["payloadHash"], "expectedAmount": view["amount"],
-    });
+    let named = json!({ "destination": view });
     (view, named)
 }
 
@@ -346,7 +367,8 @@ async fn test_views_shown_destination_is_paid_as_the_page_passes_it_back() {
     let expected = json!({
         "appId": bytes_text(&world.shop.app_id()), "identifier": BOLT11, "payload": PAYLOAD,
         "payloadHash": view["payloadHash"],
-        "amount": {"asset": "btc", "value": "0.001"}, "confirmations": [],
+        "amount": {"asset": "btc", "value": "0.001"}, "publicEndpoints": false,
+        "confirmations": [],
     });
     assert_eq!(view, expected);
     let options = payment_options(&named.to_string(), &refusals).unwrap();
@@ -395,10 +417,25 @@ async fn test_views_payment_answer_resolves_with_an_outcome_that_paid_nothing() 
     told.outcome = Ok(PayOutcome::failed(attempt, "no route".into()));
     let answer = payment_answer(Ok(told), &mut Refusals::default());
     let expected = json!({
-        "outcome": {"kind": "Failed", "attemptId": text::<16>(7), "reason": "no route"},
+        "outcome": {
+            "kind": "Failed", "attemptId": text::<16>(7), "reason": "no route", "paid": "No",
+        },
         "publicFailures": [{"appId": failed_app, "kind": "Homeserver"}],
     });
     assert_eq!(json_of(answer.ok().unwrap()), expected);
+}
+
+#[test]
+fn test_views_outcome_of_an_unknown_kind_may_be_paid() {
+    let attempt_id = || text::<16>(7);
+    for was_paid in [WasPaid::Yes, WasPaid::Maybe, WasPaid::No] {
+        let case = PaymentOutcomeCase::Other {
+            attempt_id: attempt_id(),
+        };
+        let view = json_of(PaymentOutcomeView::new(case, was_paid));
+        let expected = json!({"kind": "Other", "attemptId": attempt_id(), "paid": "Maybe"});
+        assert_eq!(view, expected);
+    }
 }
 
 #[tokio::test]

@@ -98,7 +98,7 @@ impl PublicEndpoint {
     /// payment passes as [`crate::PayOptions::expected_payload_hash`] to pay only this
     /// payload (Paykit spec 8.4).
     pub fn payload_hash(&self) -> [u8; 32] {
-        pubky_dispatch_core::enc::hash(self.payload.as_str().as_bytes())
+        crate::payload_hash(&self.payload)
     }
 }
 

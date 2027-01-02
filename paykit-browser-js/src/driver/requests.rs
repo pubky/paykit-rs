@@ -3,8 +3,8 @@
 use std::future::Future;
 
 use paykit_sdk::{
-    ActivityList, PayOptions, Paykit, PaykitError, Refusal, RequestRef, RequestView,
-    ShownDestination,
+    ActivityList, HeldRequest, PayOptions, Paykit, PaykitError, Refusal, RequestRef, RequestView,
+    ShownDestination, UserConfirmed,
 };
 
 use super::Driver;
@@ -73,6 +73,28 @@ impl Driver<Paykit> {
     ) -> impl Future<Output = Result<String, WalletError>> + Send {
         self.call(move |wallet| {
             Box::pin(async move { Ok(wallet.cancel_request(&request, reason).await?) })
+        })
+    }
+
+    /// Let a payment of `request` that was started before go on, though the payee may have cancelled
+    /// the request ([`Paykit::confirm_possibly_cancelled`]). The user was shown `held`. A
+    /// [`Self::resume_payments`] then goes on with the payment.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::call`], and `held_after_restore` with the hold to show now, when it isn't `held`
+    /// any more. Nothing is confirmed then.
+    pub fn confirm_possibly_cancelled(
+        &self,
+        request: RequestRef,
+        held: HeldRequest,
+    ) -> impl Future<Output = Result<(), WalletError>> + Send {
+        self.call(move |wallet| {
+            Box::pin(async move {
+                let confirmed = UserConfirmed::new();
+                let confirmed = wallet.confirm_possibly_cancelled(&request, &held, confirmed);
+                Ok(confirmed.await?)
+            })
         })
     }
 

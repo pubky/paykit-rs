@@ -307,6 +307,7 @@ fn test_views_refusal_that_cannot_be_confirmed_has_no_reference() {
         in_doubt,
         Refusal::AlreadyPaid,
         Refusal::PeriodNotStarted,
+        Refusal::IdentityUnconfirmed,
         Refusal::Usage("outside text".into()),
         Refusal::DispatchUnavailable("outside text".into()),
     ] {

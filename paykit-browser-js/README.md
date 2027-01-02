@@ -49,6 +49,7 @@ A `Wallet` has these calls:
 | `requests()`, `request(id)` | lists the one-time Payment Requests the user received, and reads one |
 | `requestDestinationPreview(id, options)` | shows where a request can be paid to, for the user to approve |
 | `payRequest(id, options)` | pays what the user approved ([Paying a request](#paying-a-request)) |
+| `confirmPossiblyCancelled(id, ref)` | lets a payment that was started go on, though the payee may have cancelled its request |
 | `rejectRequest(id, reason)`, `cancelRequest(id, reason)` | dismisses a request, or ends one that may be accepted already |
 | `resumePayments()` | brings every open payment up to date with the payment method |
 | `paymentOutcomes()`, `acknowledgePaymentOutcome(outcome)` | lists the outcomes the host still has to acknowledge, and acknowledges one |
@@ -135,18 +136,29 @@ the senders that received messages wait for.
 
 1. Show the user a destination of `requestDestinationPreview(id, {})`, with its `amount` and each
    refusal in its `confirmations`.
-2. Once the user approved it, call `payRequest` with exactly what was shown, and the `ref` of each
-   refusal the user confirmed. If that changed since, nothing is paid, and the page previews again.
-3. Look at `outcome.kind` of what it resolves with. **Only after `Failed` may the page offer to pay
-   again.** Every other kind is paid or may be paid, also one the page doesn't know.
-4. Store the outcome, then acknowledge it.
+2. Once the user approved it, call `payRequest(id, { destination, confirmed })` with that destination,
+   unchanged, and the `ref` of each refusal the user confirmed. The `confirmations` inside the
+   destination confirm nothing. If what was shown changed since, nothing is paid, and the page
+   previews again.
+3. Look at the `outcome` of what it resolves with. **The page offers to pay again only when
+   `outcome.paid` is `"No"`, with a new preview.** With `"Yes"` it is paid, with `"Maybe"` it may be,
+   and `outcome.kind` says what to show.
+4. Store the outcome, then acknowledge it by passing it back exactly as it came.
+
+One refusal has no `ref`: the user confirms `identity_unconfirmed` by the option
+`unconfirmedIdentity: true` of the preview and of the payment.
 
 A promise that rejects says that this call paid nothing. An earlier attempt may still have paid,
 which the error's `code` says. The package never calls `payRequest` by itself, and the page calls it
 only when the user approved a payment.
 
 Call `resumePayments` each time the wallet was opened, once a read of the feed has no `more`. It
-settles the payments that a closed page left open. The docs of `payRequest` in
+settles the payments that a closed page left open. While the request of one is `held`, it doesn't give
+the method that payment again, because the payee may have cancelled the request unseen. Ask the user,
+and after their yes call `confirmPossiblyCancelled` with the `ref` in `held`, then `resumePayments`
+again. A payment that wasn't started yet takes the same `ref` in `confirmed`.
+
+The docs of `payRequest` in
 [`src/exports/wallet/payments.rs`](src/exports/wallet/payments.rs) list each outcome, and what the
 page does for each rejection.
 

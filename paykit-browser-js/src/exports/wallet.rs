@@ -53,7 +53,9 @@ mod payments;
 /// payment whose outcome it acknowledged is still in `payments`.
 ///
 /// A refusal the user may confirm has a `ref`, whichever call gave it. A `ref` counts for the wallet
-/// that gave it, until that wallet closes. The wallet keeps the latest 256.
+/// that gave it, until that wallet closes. The wallet keeps the latest 256, and apart from them
+/// every `ref` of the latest `requests`. A later `requests` replaces those, and a refusal that still
+/// stands keeps its `ref`.
 ///
 /// # Events
 ///

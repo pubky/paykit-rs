@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+use std::ops::Range;
+
 use super::*;
 use crate::error::PaymentRefusal;
 use crate::views::refusal::RefusalView;
@@ -97,6 +100,66 @@ fn test_refusals_drop_the_one_shown_longest_ago_for_a_new_one() {
     assert_ne!(refusals.keep(&refusal(1)).unwrap(), references[1]);
 }
 
+/// The references of a list of the refusals `named`.
+fn list(refusals: &mut Refusals, named: Range<usize>) -> Vec<String> {
+    refusals.list(|keep| named.map(|n| keep(&refusal(n)).unwrap()).collect())
+}
+
+/// Each of `references` gives its refusal, the first that of `first`.
+#[track_caller]
+fn assert_known(refusals: &Refusals, references: &[String], first: usize) {
+    for (n, reference) in (first..).zip(references) {
+        assert_eq!(refusals.get(reference, "confirmed").unwrap(), &refusal(n));
+    }
+}
+
+#[test]
+fn test_refusals_of_a_long_list_are_all_kept_and_push_no_other_out() {
+    let mut refusals = Refusals::default();
+    let shown: Vec<String> = (0..MAX_REFUSALS)
+        .map(|n| refusals.keep(&refusal(n)).unwrap())
+        .collect();
+    let first = 1_000;
+    for _ in 0..2 {
+        let listed = list(&mut refusals, first..first + MAX_REFUSALS + 10);
+        assert_eq!(listed.iter().collect::<BTreeSet<_>>().len(), listed.len());
+        assert_known(&refusals, &listed, first);
+        assert_known(&refusals, &shown, 0);
+    }
+    // Nor does what is shown after the list push out one of the list.
+    let listed = list(&mut refusals, first..first + 2);
+    for n in 0..=MAX_REFUSALS {
+        refusals.keep(&refusal(5_000 + n)).unwrap();
+    }
+    assert_known(&refusals, &listed, first);
+}
+
+#[test]
+fn test_refusals_of_a_list_go_with_the_next_one_but_for_equal_ones() {
+    let mut refusals = Refusals::default();
+    let earlier = list(&mut refusals, 1..4);
+    let later = list(&mut refusals, 2..5);
+    assert_eq!(later[..2], earlier[1..]);
+    assert_known(&refusals, &later, 2);
+    assert_eq!(refused(&refusals, &earlier[0]), "invalid confirmed");
+    assert!(list(&mut refusals, 0..0).is_empty());
+    assert_eq!(refused(&refusals, &later[0]), "invalid confirmed");
+}
+
+#[test]
+fn test_refusals_in_a_list_and_shown_alone_share_a_reference() {
+    let mut refusals = Refusals::default();
+    let listed = list(&mut refusals, 1..3);
+    // Shown alone too, it outlives the list.
+    assert_eq!(refusals.keep(&refusal(1)).unwrap(), listed[0]);
+    assert_eq!(list(&mut refusals, 1..2), listed[..1]);
+    list(&mut refusals, 0..0);
+    assert_known(&refusals, &listed[..1], 1);
+    assert_eq!(list(&mut refusals, 1..2), listed[..1]);
+    let twice: Vec<_> = refusals.list(|keep| (0..2).map(|_| keep(&refusal(7))).collect());
+    assert_eq!(twice[0], twice[1]);
+}
+
 #[test]
 fn test_refusals_keep_only_what_a_user_may_confirm() {
     let mut refusals = Refusals::default();
@@ -112,5 +175,6 @@ fn test_refusals_keep_only_what_a_user_may_confirm() {
 fn test_refusals_debug_shows_only_how_many() {
     let mut refusals = Refusals::default();
     refusals.keep(&refusal(1)).unwrap();
-    assert_eq!(format!("{refusals:?}"), "Refusals { kept: 1 }");
+    list(&mut refusals, 1..3);
+    assert_eq!(format!("{refusals:?}"), "Refusals { kept: 1, listed: 2 }");
 }

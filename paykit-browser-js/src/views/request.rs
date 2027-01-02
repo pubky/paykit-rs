@@ -44,8 +44,12 @@ pub struct OneTimeRequestView {
     pub stop_reason: Option<String>,
     /// Who rejected or cancelled it, `Payer` or `Payee`.
     pub stopped_by: Option<&'static str>,
-    /// Set while the payee may have cancelled it unseen. A payment of it confirms the `ref` in
-    /// here, once the user was shown that.
+    /// Set while the payee may have cancelled it unseen. Show the user that. Once they want it paid
+    /// anyway, where the `ref` in here goes depends on the payment:
+    ///
+    /// - a new one takes it in `confirmed`, of `requestDestinationPreview` and of `payRequest`;
+    /// - one that was started before, as the `status` `BeingPaidHere` says, goes on only after
+    ///   `confirmPossiblyCancelled` with it, and then `resumePayments`.
     pub held: Option<RefusalView>,
     /// Whether it is paid only by hand.
     pub manual_only: bool,
@@ -61,9 +65,12 @@ pub struct OneTimeRequestView {
 }
 
 impl OneTimeRequestView {
-    /// The view of `request`, whose hold `refusals` keeps for the user to confirm. `None` for a
-    /// recurring request, which is paid by its Billing Periods.
-    pub fn new(request: RequestView, refusals: &mut Refusals) -> Option<Self> {
+    /// The view of `request`, whose hold `keep` keeps for the user to confirm, and gives its
+    /// reference. `None` for a recurring request, which is paid by its Billing Periods.
+    pub fn new(
+        request: RequestView,
+        keep: impl FnOnce(&Refusal) -> Option<String>,
+    ) -> Option<Self> {
         if request.recurring {
             return None;
         }
@@ -110,7 +117,7 @@ impl OneTimeRequestView {
             }),
             held: request.held.map(|held| {
                 let held = Box::new(held);
-                RefusalView::new(&Refusal::HeldAfterRestore { held }.into(), refusals)
+                RefusalView::kept_by(&Refusal::HeldAfterRestore { held }.into(), keep)
             }),
             manual_only: request.manual_only,
             divergent: request.divergent,
@@ -123,10 +130,12 @@ impl OneTimeRequestView {
 
 impl ActivityListView<OneTimeRequestView> {
     /// The one-time requests among `requests`, with the counts of the whole read. `refusals` keeps
-    /// the holds for the user to confirm.
+    /// the holds for the user to confirm, in place of those of the list before.
     pub fn one_time(requests: ActivityList<RequestView>, refusals: &mut Refusals) -> Self {
-        Self::new(requests, |request| {
-            OneTimeRequestView::new(request, refusals)
+        refusals.list(|keep| {
+            Self::new(requests, |request| {
+                OneTimeRequestView::new(request, &mut *keep)
+            })
         })
     }
 }

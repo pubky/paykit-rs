@@ -31,7 +31,7 @@
 mod offline;
 mod shown;
 
-pub use shown::ShownDestination;
+pub use shown::{payload_hash, ShownDestination};
 pub(crate) use shown::{Named, Planned, Reads};
 
 use std::collections::{BTreeMap, HashMap, HashSet};

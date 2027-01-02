@@ -1,7 +1,7 @@
 //! The calls about requests and payments, which the driver makes on the SDK's own wallet.
 
 use paykit_lib::periods::{AnchoredRule, Recurrence, Unit};
-use paykit_sdk::{PayOptions, ReceiptDetails, ReceiptsOf, RequestRef, RequestStatus};
+use paykit_sdk::{HeldRequest, PayOptions, ReceiptDetails, ReceiptsOf, RequestRef, RequestStatus};
 use pubky_dispatch_client::testing::START_MS;
 use std::slice::from_ref;
 
@@ -21,6 +21,14 @@ async fn pay(p: &Payer) -> PayOutcome {
 
 fn no_choices() -> PayOptions {
     PayOptions::default()
+}
+
+/// Have the wallet of `p` miss a message, and give the hold on its request.
+async fn miss_a_message(p: &Payer) -> HeldRequest {
+    p.world.miss_a_message();
+    p.driver.receive().await.unwrap();
+    let request = p.driver.request(p.world.request).await.unwrap();
+    request.held.unwrap()
 }
 
 #[tokio::test]
@@ -54,10 +62,13 @@ async fn test_driver_removed_app_still_reads_its_requests_and_payments() {
 async fn test_driver_removed_app_answers_and_pays_no_request() {
     let p = Payer::new().await;
     let request = p.world.request;
+    let held = miss_a_message(&p).await;
     p.world.remove(p.app);
     assert_eq!(code(invite(&p.driver).await), "app_removed");
 
     let d = &p.driver;
+    let confirmed = d.confirm_possibly_cancelled(request, held);
+    assert_eq!(code(confirmed.await), "app_removed");
     assert_eq!(code(d.reject_request(request, None).await), "app_removed");
     assert_eq!(code(d.cancel_request(request, None).await), "app_removed");
     let shown = d.request_destination_preview(request, no_choices());
@@ -155,6 +166,42 @@ async fn test_driver_answers_a_request_with_the_users_reason() {
         let asked = p.world.shop.payee_activity().await.unwrap();
         assert_eq!(asked[0].stop_reason.as_deref(), Some("sold out"));
     }
+}
+
+#[tokio::test]
+async fn test_driver_held_payment_goes_on_once_the_hold_shown_now_is_confirmed() {
+    // The history forgets at once, so a resume hands the attempt off again.
+    let host = TestHost {
+        history_retention_ms: Some(0),
+        ..TestHost::default()
+    };
+    let p = Payer::at(host, false).await;
+    let (d, request) = (&p.driver, p.world.request);
+    let attempt = p.left_paying().await;
+    let earlier = miss_a_message(&p).await;
+    let held = miss_a_message(&p).await;
+    let lost = RailError::Unavailable("the answer was lost".into());
+    p.host.answer(Err(lost)).await;
+    d.resume_payments().await.unwrap();
+    assert_eq!(p.host.method.paid_for(), [attempt]);
+    assert_eq!(p.status().await, RequestStatus::BeingPaidHere);
+
+    let refused = d.confirm_possibly_cancelled(request, earlier).await;
+    assert_eq!(code(refused), "held_after_restore");
+    d.resume_payments().await.unwrap();
+    assert_eq!(p.host.method.paid_for(), [attempt]);
+
+    d.confirm_possibly_cancelled(request, held).await.unwrap();
+    assert_eq!(d.request(request).await.unwrap().held, None);
+    let resume = tokio::spawn(d.resume_payments());
+    p.host.runtime.settled().await;
+    assert_eq!(p.host.method.paid_for(), [attempt, attempt]);
+    p.host.answer(Ok(paid())).await;
+    let outcomes = resume.await.unwrap().unwrap();
+    assert!(
+        matches!(&outcomes[..], [PayOutcome::Paid { attempt_id, .. }] if *attempt_id == attempt),
+        "{outcomes:?}"
+    );
 }
 
 #[tokio::test]
