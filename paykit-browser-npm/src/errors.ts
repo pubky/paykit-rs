@@ -7,7 +7,7 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
   );
 }
 
-/** Whether `value` is the plain object that a call of the wallet rejects with. */
+/** Whether `value` is the plain object that a call of this package rejects with. */
 export function isPaykitError(value: unknown): value is WalletError {
   return (
     isPlainObject(value) &&

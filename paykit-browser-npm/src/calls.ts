@@ -45,6 +45,7 @@ import type {
  * after about ten seconds.
  *
  * Every promise rejects with a `WalletError`. No argument and no answer holds a secret of the identity.
+ * After the code `worker_ended`, the call may have had its effect: repeat it with the same `reference`.
  */
 export interface PaykitCalls {
   /**
@@ -92,6 +93,9 @@ export interface PaykitCalls {
  * Every promise rejects with a `WalletError`, and that of `payRequest` with a `PaymentError`. After
  * `close`, each call rejects with the `kind` `Closed`. Once the identity's signer removed the app, one
  * rejects with the code `app_removed`, unless it only reads or acknowledges what the wallet holds.
+ *
+ * **After the code `worker_ended`, a call may have had its effect**, whatever its docs say of other
+ * errors. The docs of `Paykit` say what to do then.
  *
  * # Events
  *
@@ -323,8 +327,11 @@ export interface WalletCalls {
    *
    * # When it rejects
    *
-   * It rejects with a `PaymentError` when the wallet refused or stopped before it gave the payment method
-   * anything. So this call paid nothing. But don't show the request as unpaid for that:
+   * **With the code `worker_ended`, this call may have paid the request, or may still pay it.** The
+   * worker ended before it answered. Do what "When the page goes away" below says.
+   *
+   * With any other error, the wallet refused or stopped before it gave the payment method anything. So
+   * this call paid nothing. But don't show the request as unpaid for that:
    *
    * - `already_paid` says that it is paid, and `payment_in_progress`, `being_handled_by_other_wallet`,
    *   `may_be_paid` and `may_be_paid_reconcile` that an earlier attempt is paying it or may have paid it;
@@ -342,9 +349,10 @@ export interface WalletCalls {
    *
    * # When the page goes away
    *
-   * What the payment method was given may go on without the page. Once the wallet is opened again,
-   * `resumePayments` has what became of it. A page that got no answer doesn't know whether the request is
-   * paid, so **never call this again by yourself**.
+   * What the payment method was given may go on without the page or its worker. Once the wallet is opened
+   * again, call `receive` until a report has no `more`, and then `resumePayments`, which has what became
+   * of it. A page that got no answer doesn't know whether the request is paid, so **never call this again
+   * by yourself**.
    */
   payRequest(id: RequestId, options: PaymentOptions): Promise<PaymentResult>;
   /**
@@ -400,11 +408,11 @@ export interface WalletCalls {
    * # When it rejects
    *
    * No request was made, and none goes out later: you can make the call again once the cause is gone.
-   * There is one exception, the code `maybe_sent`: the request may be made, and may still go out. A page
-   * that ended during the call doesn't know either. Then:
+   * There are two exceptions, the codes `maybe_sent` and `worker_ended`: the request may be made, and may
+   * still go out. A page that ended during the call doesn't know either. Then:
    *
-   * 1. open the wallet again if it isn't open, and call `receive` until a report has neither `more` nor
-   *    `stopped` and no event `KeptBatchesWaiting`;
+   * 1. open the wallet again if it isn't open, in a new worker after `worker_ended`, and call `receive`
+   *    until a report has neither `more` nor `stopped` and no event `KeptBatchesWaiting`;
    * 2. look for the `paymentReference` in the `entries` of `payeeActivity`. If one has it, the request
    *    was made: store its `requestHash`, and send no other;
    * 3. if none has it, show the order as not sent only when `leftOut` is 0 and `complete` is `true`.

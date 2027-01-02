@@ -99,9 +99,10 @@ export interface PaymentResult {
 }
 
 /**
- * What the promise of a payment rejects with. The call then gave the payment method nothing, or
- * nothing new: a payment that may have been made is always an outcome. But an earlier attempt may have
- * paid, which a `code` such as `may_be_paid` or `already_paid` says.
+ * What the promise of a payment rejects with. **With the code `worker_ended`, the payment may have been
+ * made.** With any other, the call gave the payment method nothing, or nothing new: a payment that may
+ * have been made is then always an outcome. But an earlier attempt may have paid, which a `code` such as
+ * `may_be_paid` or `already_paid` says.
  *
  * Log of it only what the docs of `WalletError` allow, and never `publicFailures`: they name the payee's
  * apps.

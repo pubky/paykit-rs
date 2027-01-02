@@ -11,23 +11,10 @@ import { serve, type Engine } from "../src/bridge/serve.js";
 import { walletError } from "../src/errors.js";
 import type { PaymentMethod, PaymentRules, WalletHomeserver } from "../src/index.js";
 import { VERSION } from "../src/version.js";
-import { standIn, type Scripted } from "./engine.js";
+import { deferred, rules, standIn, type Scripted } from "./engine.js";
 import { WorkerGlobal } from "./worker-global.js";
 
 // The page's side is played by hand, over a real MessageChannel, so each message is really cloned.
-
-const rules: PaymentRules = {
-  selectEndpoints: () => ({ payable: [], undecided: [] }),
-  transfer: () => null,
-  settlementId: () => null,
-};
-
-/** A promise that the test resolves. */
-function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
-  let resolve: (value: T) => void = () => {};
-  const promise = new Promise<T>((resolved) => (resolve = resolved));
-  return { promise, resolve };
-}
 
 /** The page's end of the connection. */
 class Page {

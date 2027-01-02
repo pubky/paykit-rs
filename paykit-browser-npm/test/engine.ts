@@ -1,5 +1,20 @@
 import { paykitCalls, walletCalls, type PaykitCalls, type WalletCalls } from "../src/calls.js";
 import type { Engine, EngineWallet } from "../src/bridge/serve.js";
+import type { PaymentRules } from "../src/index.js";
+
+/** Rules that choose nothing. */
+export const rules: PaymentRules = {
+  selectEndpoints: () => ({ payable: [], undecided: [] }),
+  transfer: () => null,
+  settlementId: () => null,
+};
+
+/** A promise that the test resolves. */
+export function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve: (value: T) => void = () => {};
+  const promise = new Promise<T>((resolved) => (resolve = resolved));
+  return { promise, resolve };
+}
 
 type Name = keyof PaykitCalls | keyof WalletCalls;
 
