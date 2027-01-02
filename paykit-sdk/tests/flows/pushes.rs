@@ -119,9 +119,8 @@ async fn test_pushes_are_asked_for_by_the_kind_and_never_by_a_resend() {
     let second = draft("1", w.clock.now_ms());
     let second = request_from(&mut shop, w.alice_id(), second).await;
     assert_eq!(to_alice.pushes(), [true]);
-    let sales = shop.payee_activity().await.unwrap();
-    let mut sales = sales.into_iter();
-    let second = sales.find(|sale| sale.request_hash == Some(second.request_hash));
+    let mut sent = shop.payee_activity().await.unwrap().into_iter();
+    let second = sent.find(|request| request.request_hash == Some(second.request_hash));
     let record = second.unwrap().record;
     shop.cancel_sent_request(&record, None).await.unwrap();
     assert_eq!(to_alice.pushes(), [true]);

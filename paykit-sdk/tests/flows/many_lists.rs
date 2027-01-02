@@ -100,7 +100,7 @@ async fn test_many_lists_go_on_after_a_certificate_renewal() {
     }
     let named: Vec<_> = answers.iter().map(|answer| answer.recipient).collect();
     assert_eq!(named, to);
-    assert!(errors(answers).is_empty());
+    messages(answers);
 }
 
 /// The message each answer names: every call was made, and had something to send.

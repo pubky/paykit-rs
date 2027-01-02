@@ -19,8 +19,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 ### The wallet
 
 - While the Dispatch holds a newer entry of an Allowance that the wallet can't take yet, the
-  Allowance is no longer shown as agreed to. Nothing was paid under it then before either. It shows
-  as agreed to again once the wallet has taken the entry.
+  Allowance is no longer shown as agreed to. Nothing was paid under it then before either. Once the
+  wallet has taken the entry, that entry decides what is shown.
 
 ## [0.2.0-rc25] - 2027-01-02
 

@@ -837,9 +837,8 @@ async fn test_allowance_refusals_view_flag_matches_the_payment_refusal() {
 }
 
 /// Another own app writes the Allowance's record while the wallet can't look that app up. The
-/// wallet still reads the value before that write, and execution refuses the record: shown by that
-/// value alone, the Allowance would read as consented while nothing is paid under it (Paykit
-/// spec 8.3, "Executor").
+/// wallet still reads the value before that write and pays nothing under it: shown by that value
+/// alone, the Allowance would read as consented (Paykit spec 8.3, "Executor").
 #[tokio::test]
 async fn test_allowance_refusals_view_isnt_consented_under_a_write_not_taken() {
     let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
@@ -868,13 +867,7 @@ async fn test_allowance_refusals_view_isnt_consented_under_a_write_not_taken() {
     let view = payer.allowance(&key).await.unwrap();
     assert!(!view.consented && !view.confirmation_needed, "{view:?}");
     let paid = refused(Box::pin(payer.pay_under_allowance(&request, &key)).await);
-    assert!(
-        matches!(
-            paid,
-            Refusal::HeldForUser(paykit_sdk::HeldForUserReason::AllowanceExecutionHeld(_))
-        ),
-        "{paid:?}"
-    );
+    assert!(matches!(paid, Refusal::IdentityUnavailable(_)), "{paid:?}");
     assert!(w.rail.all_executions().is_empty());
 
     // The next read brings the new app, and the write is taken: the consent counts again.
