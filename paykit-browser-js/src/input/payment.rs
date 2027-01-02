@@ -13,11 +13,11 @@ use super::{amount, fixed_bytes, pubky_id};
 use crate::error::WalletError;
 use crate::refusals::Refusals;
 use crate::views::payment::PaymentOutcomeView;
-use crate::views::RequestIdView;
+use crate::views::{AmountView, RequestIdView};
 
 /// The choices of a payment made by hand.
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PaymentOptions {
     list_app: Option<String>,
     endpoint: Option<String>,
@@ -26,13 +26,6 @@ struct PaymentOptions {
     public_endpoints: Option<bool>,
     unconfirmed_identity: Option<bool>,
     confirmed: Option<Vec<String>>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Amount {
-    asset: String,
-    value: String,
 }
 
 /// The request named by the JSON text of an object `{ payee, requestHash }`, such as the `id` of a
@@ -59,20 +52,12 @@ pub fn attempt_id(text: &str) -> Result<AttemptId, WalletError> {
     AttemptId::parse(text).map_err(|_| invalid("attemptId"))
 }
 
-/// The choices of a payment, from the JSON text of an object:
+/// The choices of a payment, from the JSON text of the `options` of `payRequest`, whose docs say what
+/// each member is.
 ///
-/// - `listApp`, `endpoint`, `expectedPayloadHash` and `expectedAmount`: the `appId`, `identifier`,
-///   `payloadHash` and `amount` of the destination the user was shown, as the preview gave them.
-///   Only that destination is paid, and only that amount;
-/// - `publicEndpoints`: `true` if the user chose to pay the payee's public endpoints. Pass what the
-///   preview was made with. Only then may `expectedAmount` be left out;
-/// - `unconfirmedIdentity`: `true` if the user was shown that the payee's Dispatch couldn't confirm
-///   the payee's apps (`identity_unconfirmed`), and pays anyway;
-/// - `confirmed`: the `ref` of each refusal the user was shown and confirmed for this payment.
-///
-/// `null` is as good as left out. Nothing confirms every refusal, and a reference confirms only its
-/// own: of two refusals of the same kind, the later counts. A reference the wallet doesn't know any
-/// more is refused. The page then asks for the preview again.
+/// `null` is as good as left out. Every member of the destination must be there, but for
+/// `expectedAmount` with `publicEndpoints`. Nothing confirms every refusal, and a reference confirms
+/// only its own: of two refusals of the same kind, the later counts.
 ///
 /// # Errors
 ///
@@ -96,10 +81,11 @@ pub fn payment_options(json: &str, refusals: &Refusals) -> Result<PayOptions, Wa
     Ok(options)
 }
 
-/// The choices of a preview, from the JSON text of an object with the `publicEndpoints`,
-/// `unconfirmedIdentity` and `confirmed` of [`payment_options`]. A preview lists every destination,
-/// so it takes none, and confirms only what holds the payment wherever it goes:
-/// `held_after_restore` and `may_be_paid`. Each destination lists the other refusals to confirm.
+/// The choices of a preview, from the JSON text of the `options` of `requestDestinationPreview`,
+/// which has the `publicEndpoints`, `unconfirmedIdentity` and `confirmed` of [`payment_options`]. A
+/// preview lists every destination, so it takes none, and confirms only what holds the payment
+/// wherever it goes: `held_after_restore` and `may_be_paid`. Each destination lists the other
+/// refusals to confirm.
 ///
 /// # Errors
 ///
@@ -134,37 +120,26 @@ pub fn preview_options(json: &str, refusals: &Refusals) -> Result<PayOptions, Wa
 /// `outcome` for anything else no wallet gives, and for `Other`, which doesn't say what to
 /// acknowledge.
 pub fn payment_outcome(json: &str) -> Result<PayOutcome, WalletError> {
+    use PaymentOutcomeView as View;
+    let id = |text: String| attempt_id(&text);
     Ok(match object(json).ok_or(invalid("outcome"))? {
-        PaymentOutcomeView::Paid {
+        View::Paid {
             attempt_id,
             proof_message_id,
-        } => PayOutcome::paid(self::attempt_id(&attempt_id)?, proof_message_id),
-        PaymentOutcomeView::PaidUnreported { attempt_id } => {
-            PayOutcome::paid_unreported(self::attempt_id(&attempt_id)?)
+        } => PayOutcome::paid(id(attempt_id)?, proof_message_id),
+        View::PaidUnreported { attempt_id } => PayOutcome::paid_unreported(id(attempt_id)?),
+        View::Failed { attempt_id, reason } => PayOutcome::failed(id(attempt_id)?, reason),
+        View::Pending { attempt_id } => PayOutcome::pending(id(attempt_id)?),
+        View::Uncertain { attempt_id } => PayOutcome::uncertain(id(attempt_id)?),
+        View::PaidOutcomeUnwritten { attempt_id } => {
+            PayOutcome::paid_outcome_unwritten(id(attempt_id)?)
         }
-        PaymentOutcomeView::Failed { attempt_id, reason } => {
-            PayOutcome::failed(self::attempt_id(&attempt_id)?, reason)
+        View::RecordHeld { attempt_id } => PayOutcome::record_held(id(attempt_id)?),
+        View::RecordDivergent { attempt_id, record } => {
+            PayOutcome::record_divergent(id(attempt_id)?, fixed_bytes(&record, "record")?)
         }
-        PaymentOutcomeView::Pending { attempt_id } => {
-            PayOutcome::pending(self::attempt_id(&attempt_id)?)
-        }
-        PaymentOutcomeView::Uncertain { attempt_id } => {
-            PayOutcome::uncertain(self::attempt_id(&attempt_id)?)
-        }
-        PaymentOutcomeView::PaidOutcomeUnwritten { attempt_id } => {
-            PayOutcome::paid_outcome_unwritten(self::attempt_id(&attempt_id)?)
-        }
-        PaymentOutcomeView::RecordHeld { attempt_id } => {
-            PayOutcome::record_held(self::attempt_id(&attempt_id)?)
-        }
-        PaymentOutcomeView::RecordDivergent { attempt_id, record } => PayOutcome::record_divergent(
-            self::attempt_id(&attempt_id)?,
-            fixed_bytes(&record, "record")?,
-        ),
-        PaymentOutcomeView::Resolved { attempt_id } => {
-            PayOutcome::resolved(self::attempt_id(&attempt_id)?)
-        }
-        PaymentOutcomeView::Other { .. } => return Err(invalid("outcome")),
+        View::Resolved { attempt_id } => PayOutcome::resolved(id(attempt_id)?),
+        View::Other { .. } => return Err(invalid("outcome")),
     })
 }
 
@@ -204,7 +179,7 @@ fn shown<'a>(given: &'a Option<String>, field: &'static str) -> Result<&'a str, 
 
 fn shown_amount(given: Map<String, Value>) -> Result<PaymentAmount, WalletError> {
     let field = "expectedAmount";
-    let given: Amount = members(given).ok_or(invalid(field))?;
+    let given: AmountView = members(given).ok_or(invalid(field))?;
     amount(&given.asset, &given.value, field)
 }
 

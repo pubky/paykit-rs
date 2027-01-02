@@ -191,8 +191,7 @@ async fn refused_with(code: &str) -> (World, JsValue) {
         }
         "priced_by_rate" => {
             let (mut world, driver) = paying(&pays, "{}").await;
-            let payer = driver.read(|wallet| Box::pin(async { Ok(wallet.identity()) }));
-            let payer = in_time(payer).await.unwrap();
+            let payer = world.payer.identity().public();
             world.request = in_time(send(&mut world.shop, payer, priced_draft())).await;
             in_time(driver.receive()).await.unwrap();
             (world, page(driver))

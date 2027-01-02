@@ -9,8 +9,8 @@ use crate::error::WalletError;
 
 /// The scopes by the names of the Swift and Kotlin bindings (`paykit-ffi`), in lowerCamelCase. One
 /// left out, or `null`, isn't asked for.
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WalletScopes {
     pay: Option<bool>,
     request: Option<bool>,

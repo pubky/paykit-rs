@@ -44,7 +44,8 @@ macro_rules! case_name {
 use case_name;
 
 /// An amount of an asset, as the SDK's decimal text.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AmountView {
     /// The asset.
     pub asset: String,

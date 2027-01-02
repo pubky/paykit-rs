@@ -14,9 +14,9 @@ use paykit_sdk::rail::FakeRail;
 #[cfg(target_arch = "wasm32")]
 use paykit_sdk::Resolution;
 use paykit_sdk::{
-    AppEnv, AppScopes, Asset, AttemptId, Decimal, Paykit, PaykitConfig, PaymentAmount,
-    PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Rail, ReceiptDetails,
-    RequestDestination, RequestDraft, RequestRef, RequestedScopes, Timer,
+    AppEnv, AppScopes, AttemptId, Paykit, PaykitConfig, PaymentAmount, PaymentEndpointIdentifier,
+    PaymentEndpointPayload, PaymentReference, Rail, ReceiptDetails, RequestDestination,
+    RequestDraft, RequestRef, RequestedScopes, Timer,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use paykit_sdk::{PayOptions, PayResult, PaymentMode, RequestStatus, UnrequestedPayment};
@@ -39,6 +39,7 @@ use serde_json::{Map, Value};
 use crate::driver::Driver;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::error::WalletError;
+use crate::input;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::testing::TestRuntime;
 
@@ -309,10 +310,7 @@ pub(crate) fn priced_draft() -> RequestDraft {
 }
 
 pub(crate) fn amount(asset: &str, value: &str) -> PaymentAmount {
-    PaymentAmount {
-        value: Decimal::new(value).unwrap(),
-        asset: Asset::new(asset).unwrap(),
-    }
+    input::amount(asset, value, "amount").unwrap()
 }
 
 /// The kinds of the messages `app` receives now, in their order.

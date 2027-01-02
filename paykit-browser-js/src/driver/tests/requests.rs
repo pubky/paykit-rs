@@ -113,12 +113,9 @@ async fn test_driver_recurring_request_is_listed_but_is_no_one_time_request() {
     let mut p = Payer::new().await;
     let rule = AnchoredRule::new(START_MS, 1, Unit::Month).unwrap();
     let schedule = Recurrence::new(rule, START_MS, None).unwrap();
-    let identity = p
-        .driver
-        .read(|wallet| Box::pin(async { Ok(wallet.identity()) }));
-    let identity = identity.await.unwrap();
+    let payer = p.world.payer.identity().public();
     let recurring = draft(amount("btc", "0.001")).with_recurrence(schedule);
-    let recurring = send(&mut p.world.shop, identity, recurring).await;
+    let recurring = send(&mut p.world.shop, payer, recurring).await;
     p.driver.receive().await.unwrap();
 
     let listed = p.driver.requests().await.unwrap().entries;

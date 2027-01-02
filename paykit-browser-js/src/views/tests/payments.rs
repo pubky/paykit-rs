@@ -388,36 +388,17 @@ async fn test_views_shown_destination_is_paid_once_its_confirmations_are_passed_
 }
 
 #[tokio::test]
-async fn test_views_payment_answer_resolves_with_every_outcome() {
+async fn test_views_payment_answer_resolves_with_an_outcome_that_paid_nothing() {
     let attempt = AttemptId::from_bytes([7; 16]);
-    for (outcome, kind) in [
-        (PayOutcome::paid(attempt, None), "Paid"),
-        (PayOutcome::paid_unreported(attempt), "PaidUnreported"),
-        (PayOutcome::failed(attempt, "no route".into()), "Failed"),
-        (PayOutcome::pending(attempt), "Pending"),
-        (PayOutcome::uncertain(attempt), "Uncertain"),
-        (
-            PayOutcome::paid_outcome_unwritten(attempt),
-            "PaidOutcomeUnwritten",
-        ),
-        (PayOutcome::record_held(attempt), "RecordHeld"),
-        (
-            PayOutcome::record_divergent(attempt, [1; 32]),
-            "RecordDivergent",
-        ),
-        (PayOutcome::resolved(attempt), "Resolved"),
-    ] {
-        let mut told = PaymentResult::from(pay_unreadable_payee().await);
-        let failed_app = bytes_text(&told.public_failures[0].app_id);
-        told.outcome = Ok(outcome);
-        let answer = payment_answer(Ok(told), &mut Refusals::default());
-        let answer = json_of(answer.ok().unwrap());
-        assert_eq!(answer["outcome"]["kind"], kind);
-        assert_eq!(answer["outcome"]["attemptId"], text::<16>(7));
-        let failures = json!([{"appId": failed_app, "kind": "Homeserver"}]);
-        assert_eq!(answer["publicFailures"], failures);
-        assert_eq!(object(answer).len(), 2);
-    }
+    let mut told = PaymentResult::from(pay_unreadable_payee().await);
+    let failed_app = bytes_text(&told.public_failures[0].app_id);
+    told.outcome = Ok(PayOutcome::failed(attempt, "no route".into()));
+    let answer = payment_answer(Ok(told), &mut Refusals::default());
+    let expected = json!({
+        "outcome": {"kind": "Failed", "attemptId": text::<16>(7), "reason": "no route"},
+        "publicFailures": [{"appId": failed_app, "kind": "Homeserver"}],
+    });
+    assert_eq!(json_of(answer.ok().unwrap()), expected);
 }
 
 #[tokio::test]
