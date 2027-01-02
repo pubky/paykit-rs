@@ -33,10 +33,9 @@ others are `request`, `allowance`, `allowanceExecute`, `contacts` and `recovery`
 `requestLabels` and `extensions`. `authRequest` is `{ clientId, clientKey, capabilities, secret }` of
 the user's sign-in.
 
-**Each time it opened a wallet, the page calls `receive`, and once one succeeded, `flush` once.** That
-sends what an earlier page left, such as a request that was `Kept` ([Asking for a
-payment](#asking-for-a-payment)). With `followFeed`, call `flush` after the first read without an
-error.
+**Each time it opened a wallet, the page calls `receive` or `followFeed`, and from then on `flush` as
+[When to call `flush`](#when-to-call-flush) says.** Otherwise what an earlier page left isn't sent, such
+as a request that was `Kept` ([Asking for a payment](#asking-for-a-payment)).
 
 A `Wallet` has these calls:
 
@@ -143,8 +142,20 @@ for each contact, so a contact that can't be reached holds up nobody else. The s
 senders that received messages wait for.
 
 - `flush` has every queued message tried once, also those whose contact couldn't be reached
-  before, and waits for that. Call it before the page goes away.
+  before, and waits for that.
 - `messageDeliveryAfterTry` tells where one message stands after its try.
+
+#### When to call `flush`
+
+- After a read of the feed, by `receive` or `followFeed`, whose report shows another `generation` or
+  `sequence` than the report before it. The first report after the wallet was opened counts as one.
+- When the network is back.
+- Before the page goes away.
+
+Only a `flush` sends what a `receive` queues by itself, such as the renewal of a Private Payment List or
+a list that a failed call kept. That moves the `sequence`, so the next report asks for the `flush`.
+Don't call it after a read that brought nothing: each `flush` asks again for every contact that can't be
+reached.
 
 ### Paying a request
 
@@ -218,9 +229,9 @@ may have is in [`src/input/payee.rs`](src/input/payee.rs).
 `true` for an address or an invoice made for one payment of this contact. Take a new one for each
 list that changes, and never give one to two contacts. `endpoint_reused` refuses one that is in a list
 shared now. `withdrawListFrom(recipient)` ends the sharing. After most errors of either call the wallet
-can have kept the list or the withdrawal, and a later `receive` and `flush` still send it: never tell
-the user that nothing will be shared, treat the endpoints as given out, and call again with what the
-user wants last.
+can have kept the list or the withdrawal, and a later `receive` and [`flush`](#when-to-call-flush)
+still send it: never tell the user that nothing will be shared, treat the endpoints as given out, and
+call again with what the user wants last.
 
 ### Previews and payments in the driver
 
@@ -278,8 +289,11 @@ with `Closed` once the wallet closes, and with `app_removed` once the app was re
 - These aren't exported yet: recurring requests and their Billing Periods, Allowances, sending a
   payment without a request (`payeeActivity` still lists those the user received), the user's
   decision on a payment that stays uncertain, public endpoints, lists for many contacts in one call
-  (`queue_lists` in the SDK), asking a contact to send messages again (`request_resend`), push, and
-  backup and restore.
+  (`queue_lists` in the SDK), asking a contact to send messages again (`request_resend`), the user's
+  confirmation of divergent records (`confirm_divergent`), push, and backup and restore.
+- So a credit or a payment that is refused as `divergent` stays refused here. Show a received payment as
+  received and not confirmed. The user can confirm it, or pay the request, in another of their apps that
+  can confirm the records. That confirmation counts only in the app where the user gave it.
 - A recurring request isn't listed, and can't be sent, previewed or paid. `payeeActivity` counts those
   the user sent in `recurringLeftOut`. The calls that would end one, `rejectRequest`, `cancelRequest`
   and `cancelSentRequest`, answer `not_found` and send nothing, so the user ends it in an app that

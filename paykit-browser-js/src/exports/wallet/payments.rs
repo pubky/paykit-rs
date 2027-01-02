@@ -156,6 +156,9 @@ impl JsWallet {
     ///   for them;
     /// - `waiting_for_list_clock_behind` says that the device's clock is behind. Ask the user to
     ///   correct it;
+    /// - `divergent` says that the user first has to confirm a record the payment depends on. This package
+    ///   has no call for that yet, so previewing again doesn't help. The user can pay the request in
+    ///   another of their apps that can confirm the record;
     /// - `counterparty_blocked` says that the user blocks the payee. Call `unblock` if they want that;
     /// - `scope_missing` and `app_removed` need the user's signer: to approve the scope that the
     ///   `evidence` names, or to connect the app again;
@@ -205,7 +208,9 @@ impl JsWallet {
     ///
     /// - `Paid`: it is paid;
     /// - `PaidUnreported`, `PaidOutcomeUnwritten`, `RecordHeld`, `RecordDivergent`: it is paid too,
-    ///   and only the wallet's record of it is late. Show it as paid;
+    ///   and only the wallet's record of it is late. Show it as paid. After `RecordDivergent` the payee
+    ///   gets no proof from this wallet until the user confirmed the record, for which this package has
+    ///   no call yet;
     /// - `Pending`: it isn't known yet, and may still be paid. Show it as under way.
     ///   `resumePayments` brings it up to date;
     /// - `Uncertain`, `Resolved`, `Other`, and every kind the page doesn't know: it may be paid. Say

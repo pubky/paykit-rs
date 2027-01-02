@@ -26,9 +26,8 @@ impl JsWallet {
     /// **Once it resolved, the request is made. Never send a second one for it, whatever `delivery`
     /// says**: the payer could pay both. The wallet delivers it with no further call while it is
     /// open, and `flush` tries it once more. One whose `delivery` is `Kept` waits for the Dispatch, and
-    /// goes by itself once a `receive` succeeds. What an earlier page left goes with the `flush` that
-    /// follows each opening of the wallet, as the README says. A payer whom the user blocks gets
-    /// nothing.
+    /// goes by itself once a `receive` succeeds. What an earlier page left goes with a `flush`, as "When
+    /// to call `flush`" in the README says. A payer whom the user blocks gets nothing.
     ///
     /// # When it rejects
     ///
@@ -134,7 +133,8 @@ impl JsWallet {
     /// - the payment is credited to another request or payment already. Only this case has a notice,
     ///   `SettlementCreditedElsewhere`, whose `settlement` names the `record`. Show that, and don't
     ///   call again;
-    /// - it is a payment without a request that can't be credited now.
+    /// - it is a payment without a request that can't be credited now, such as one of a payer with a
+    ///   divergent record, as `divergent` below.
     ///
     /// # When it rejects
     ///
@@ -148,6 +148,10 @@ impl JsWallet {
     ///   names no settlement for the proof. To credit it can be to credit one payment twice;
     /// - `settlement_bucket_full`: the credit can't be marked, so the same payment could be credited
     ///   again later;
+    /// - `divergent`: a record of this payer may hold a credit that the wallet can't see, until the user
+    ///   confirms the record. This package has no call for that yet, so calling again doesn't help. Show
+    ///   the payment as received and not confirmed. The user can confirm it in another of their apps
+    ///   that can confirm the record;
     /// - `payment_time_outside`: the payment was made when the request didn't allow it. It isn't
     ///   credited. The user settles that with the payer;
     /// - with the `kind` `RetryLater`, such as `dispatch_unavailable`, call again later. It says

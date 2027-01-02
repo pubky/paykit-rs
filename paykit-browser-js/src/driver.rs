@@ -826,7 +826,7 @@ impl Driver<Paykit> {
     /// The other calls go on meanwhile, and the sends also when the caller drops the future.
     ///
     /// A message that couldn't be delivered is no error: it stays queued, and
-    /// [`Paykit::message_delivery`] says so. Call this before the page goes away.
+    /// [`Paykit::message_delivery`] says so. "When to call `flush`" in the README says when.
     ///
     /// # Errors
     ///

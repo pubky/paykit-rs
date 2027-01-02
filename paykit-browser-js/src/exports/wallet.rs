@@ -344,8 +344,9 @@ impl JsWallet {
         self.promise(call, nothing)
     }
 
-    /// Have every queued message tried once, and wait for that. Call it before the page goes away. A
-    /// message that couldn't be delivered is no error, and stays queued.
+    /// Have every queued message tried once, and wait for that. A message that couldn't be delivered is
+    /// no error, and stays queued. "When to call `flush`" in the README says when: after some reads of
+    /// the feed too, since only this sends what a read queued by itself.
     pub fn flush(&self) -> Promise {
         self.promise(Ok(self.driver.flush()), nothing)
     }
