@@ -11,9 +11,11 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::transport::BoxFuture;
 use serde_json::{Map, Value};
-use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen::JsValue;
 
-use super::{has_code, member, object, Callback, Given, WorkerRuntime};
+use super::{
+    has_code, list, member, object, optional, required, text, Callback, Given, WorkerRuntime,
+};
 use crate::error::WalletError;
 use crate::input::{self, bytes_text, pubky_id_text};
 use crate::method::{EndpointSupport, HostRail, PaymentMethod};
@@ -112,15 +114,6 @@ fn fraction_digits(endpoint: &JsValue) -> Result<Option<u32>, WalletError> {
     digits.map_err(|_| WalletError::InvalidInput { field })
 }
 
-/// The member `name`, `None` when it is left out or null.
-fn optional(object: &JsValue, name: &str) -> Option<JsValue> {
-    member(object, name).filter(|value| !value.is_null() && !value.is_undefined())
-}
-
-fn required(object: &JsValue, name: &'static str) -> Result<JsValue, WalletError> {
-    optional(object, name).ok_or(WalletError::InvalidInput { field: name })
-}
-
 fn flag(object: &JsValue, name: &'static str) -> Result<bool, WalletError> {
     let value = required(object, name)?.as_bool();
     value.ok_or(WalletError::InvalidInput { field: name })
@@ -132,14 +125,6 @@ fn count(object: &JsValue, name: &'static str) -> Result<Option<u64>, WalletErro
     value
         .map(|value| input::whole_number(value.as_f64().unwrap_or(f64::NAN), name))
         .transpose()
-}
-
-fn text(object: &JsValue, name: &str) -> Option<String> {
-    member(object, name)?.as_string()
-}
-
-fn list(value: &JsValue) -> Option<Vec<JsValue>> {
-    Some(value.dyn_ref::<Array>()?.to_vec())
 }
 
 /// The host's payment method.

@@ -1,0 +1,284 @@
+//! An enrollment from its begin to a wallet, for a user at the scripted Dispatch. Node has no
+//! durable store: the exported functions are called up to its opening, and what they do with an
+//! open store on one in memory.
+
+use pubky_dispatch_client::store::MemoryStore;
+use pubky_dispatch_client::testing::TestSigner;
+use serde_json::{json, Value};
+use wasm_bindgen_futures::JsFuture;
+use wasm_bindgen_test::wasm_bindgen_test;
+
+use super::*;
+use crate::exports::tests::{refused, run, told};
+use crate::host::tests::{js, method};
+use crate::input::{bytes_text, pubky_id_text};
+use crate::runtime::in_callback;
+use crate::test_world::{approve, newcomer};
+
+const SCOPES: &str = "{ pay: true, manageContacts: true }";
+
+fn scopes() -> AppScopes {
+    AppScopes::new().pay().manage_contacts()
+}
+
+fn text(text: &str) -> JsValue {
+    JsValue::from_str(text)
+}
+
+fn reference() -> JsValue {
+    text(&bytes_text(&[1; 16]))
+}
+
+/// A sign-in request, with `members` in place of its own.
+fn sign_in(capabilities: &str, members: &str) -> JsValue {
+    js(&format!(
+        "{{ clientId: 'wallet.example', clientKey: '{}', secret: '{}',
+            capabilities: '{capabilities}', ...{members} }}",
+        bytes_text(&[7; 32]),
+        bytes_text(&[8; 32]),
+    ))
+}
+
+/// A page with a store in memory, and the user's signer.
+struct Page {
+    store: Arc<dyn StateStore>,
+    user: TestSigner,
+}
+
+impl Page {
+    fn new() -> Self {
+        Self {
+            store: Arc::new(MemoryStore::new()),
+            user: newcomer(),
+        }
+    }
+
+    fn store(&self) -> Opening<Arc<dyn StateStore>> {
+        let store = Arc::clone(&self.store);
+        Ok(Box::pin(async { Ok(store) }))
+    }
+
+    fn host(&self) -> Opening<WalletHost> {
+        let host = WalletHost {
+            store: Arc::clone(&self.store),
+            env: self.user.env(Arc::clone(&self.store)),
+            rail: Arc::new(host_rail(&method("{}")).unwrap()),
+        };
+        Ok(Box::pin(async { Ok(host) }))
+    }
+
+    /// Begin and prepare. Returns the App ID, and the claim of the user's signer.
+    async fn approved(&self) -> (JsValue, JsValue) {
+        let begun = told(begin(self.store(), &reference(), &js(SCOPES))).await;
+        let capabilities = begun["capabilities"].as_str().unwrap();
+        let auth = sign_in(capabilities, "{}");
+        let prepared = prepare(self.store(), &reference(), &auth, &js(SCOPES));
+        let prepared = told(prepared).await;
+        assert_eq!(prepared["appId"], begun["appId"]);
+        let signed = prepared["signedRequest"].as_str().unwrap();
+        let signed = input::bytes(signed, "signedRequest").unwrap();
+        let auth = auth_request_of(&auth).unwrap();
+        let claim = approve(&self.user, &auth, &signed, scopes());
+        let app_id = begun["appId"].as_str().unwrap();
+        (text(app_id), text(&bytes_text(&claim)))
+    }
+
+    fn identity(&self) -> JsValue {
+        text(&pubky_id_text(&self.user.identity().public()))
+    }
+}
+
+#[wasm_bindgen_test]
+async fn test_exports_enrollment_ends_in_a_wallet_that_opens_again() {
+    let page = Page::new();
+    let (app_id, claim) = page.approved().await;
+    let accepted = accept(page.store(), &reference(), &page.identity(), &claim);
+    assert!(JsFuture::from(accepted).await.unwrap().is_undefined());
+
+    let completed = complete(page.host(), &reference());
+    let receive = "const report = await w.receive(); await w.close(); return report.stopped;";
+    let wallet = JsFuture::from(completed).await.unwrap();
+    assert_eq!(run(&wallet, receive).await, json!(false));
+    let wallet = JsFuture::from(open(page.host(), &app_id)).await.unwrap();
+    assert_eq!(run(&wallet, receive).await, json!(false));
+}
+
+#[wasm_bindgen_test]
+async fn test_exports_enrollment_refusals_reject_with_their_case() {
+    let page = Page::new();
+    let unavailable = [
+        prepare(
+            page.store(),
+            &reference(),
+            &sign_in("/pub/a/:rw", "{}"),
+            &js(SCOPES),
+        ),
+        accept(page.store(), &reference(), &page.identity(), &text("AA")),
+        complete(page.host(), &reference()),
+    ];
+    for call in unavailable {
+        assert_eq!(refused(call).await["kind"], "EnrollmentUnavailable");
+    }
+    let unknown = open(page.host(), &text(&bytes_text(&[9; 16])));
+    assert_eq!(refused(unknown).await["kind"], "NotJoined");
+    let none = begin(page.store(), &reference(), &js("{}"));
+    assert_eq!(field(refused(none).await), "scopes");
+
+    // A sign-in the app's request can't carry.
+    let begun = told(begin(page.store(), &reference(), &js(SCOPES))).await;
+    let capabilities = begun["capabilities"].as_str().unwrap();
+    for (members, name) in [
+        ("{ clientId: '' }", "authRequest"),
+        ("{ capabilities: '/pub/a/:rw' }", "capabilities"),
+    ] {
+        let auth = sign_in(capabilities, members);
+        let call = prepare(page.store(), &reference(), &auth, &js(SCOPES));
+        assert_eq!(field(refused(call).await), name);
+    }
+}
+
+/// The field an argument was refused for.
+fn field(error: Value) -> String {
+    assert_eq!(error["kind"], "InvalidInput", "{error}");
+    assert!(!error.to_string().contains("hidden"), "{error}");
+    error["field"].as_str().unwrap().to_owned()
+}
+
+#[wasm_bindgen_test]
+async fn test_exports_enrollment_names_the_argument_it_refuses() {
+    let page = Page::new();
+    let (reference, scopes) = (reference(), js(SCOPES));
+    for wrong in ["undefined", "null", "1", "{}", "'hidden'", "'AA'"] {
+        let wrong = js(wrong);
+        let auth = sign_in("/pub/a/:rw", "{}");
+        for call in [
+            begin(page.store(), &wrong, &scopes),
+            prepare(page.store(), &wrong, &auth, &scopes),
+            accept(page.store(), &wrong, &page.identity(), &text("AA")),
+            complete(page.host(), &wrong),
+        ] {
+            assert_eq!(field(refused(call).await), "reference");
+        }
+        let call = accept(page.store(), &reference, &wrong, &text("AA"));
+        assert_eq!(field(refused(call).await), "identity");
+        let call = open(page.host(), &wrong);
+        assert_eq!(field(refused(call).await), "appId");
+    }
+    for wrong in ["undefined", "1", "'not base64url'", "new Uint8Array(1)"] {
+        let call = accept(page.store(), &reference, &page.identity(), &js(wrong));
+        assert_eq!(field(refused(call).await), "claim");
+    }
+    // The last three have no JSON.
+    for wrong in [
+        "null",
+        "{ hidden: true }",
+        "[true]",
+        "undefined",
+        "() => 1",
+        "{ pay: 1n }",
+    ] {
+        let wrong = js(wrong);
+        let call = begin(page.store(), &reference, &wrong);
+        assert_eq!(field(refused(call).await), "scopes");
+        let auth = sign_in("/pub/a/:rw", "{}");
+        let call = prepare(page.store(), &reference, &auth, &wrong);
+        assert_eq!(field(refused(call).await), "scopes");
+    }
+    for (members, name) in [
+        ("{ clientId: 1 }", "clientId"),
+        ("{ clientKey: undefined }", "clientKey"),
+        ("{ clientKey: 'hidden' }", "clientKey"),
+        ("{ capabilities: null }", "capabilities"),
+        ("{ secret: undefined }", "secret"),
+        ("{ secret: 'hidden' }", "secret"),
+    ] {
+        let auth = sign_in("/pub/a/:rw", members);
+        let call = prepare(page.store(), &reference, &auth, &scopes);
+        assert_eq!(field(refused(call).await), name);
+    }
+    for none in ["undefined", "null"] {
+        let call = prepare(page.store(), &reference, &js(none), &scopes);
+        assert_eq!(field(refused(call).await), "secret");
+    }
+}
+
+/// What a wallet needs of the host, with `members` in place of its own.
+fn host(members: &str) -> JsValue {
+    let host = js(&format!(
+        "{{ storeName: 'wallet', wrappingKey: 'origin', homeserver: {{ get: () => null }},
+            ...{members} }}"
+    ));
+    if !js_sys::Reflect::has(&host, &"paymentMethod".into()).unwrap() {
+        js_sys::Reflect::set(&host, &"paymentMethod".into(), &method("{}")).unwrap();
+    }
+    host
+}
+
+/// Each exported function on `host`, with good arguments else. Those that open a wallet are last.
+fn exported(host: &JsValue) -> [Promise; 5] {
+    let (reference, scopes) = (reference(), js(SCOPES));
+    let identity = text(&pubky_id_text(&newcomer().identity().public()));
+    [
+        begin_enrollment(host, &reference, &scopes),
+        prepare_enrollment(host, &reference, &sign_in("/pub/a/:rw", "{}"), &scopes),
+        accept_approval(host, &reference, &identity, &text("AA")),
+        complete_enrollment(host, &reference),
+        open_wallet(host, &text(&bytes_text(&[9; 16]))),
+    ]
+}
+
+#[wasm_bindgen_test]
+async fn test_exports_enrollment_opens_the_store_the_host_named() {
+    for ports in ["undefined", "null", "[]", "[8443, 65535]"] {
+        for call in exported(&host(&format!("{{ extraPorts: {ports} }}"))) {
+            let error = refused(call).await;
+            assert_eq!(error["kind"], "Storage", "{error}");
+        }
+    }
+    for call in exported(&host("{ storeName: '../hidden' }")) {
+        assert_eq!(field(refused(call).await), "storeName");
+    }
+}
+
+#[wasm_bindgen_test]
+async fn test_exports_enrollment_names_the_host_member_it_refuses() {
+    for (members, name) in [
+        ("{ storeName: undefined }", "storeName"),
+        ("{ wrappingKey: undefined }", "wrappingKey"),
+        ("{ wrappingKey: 'hidden' }", "wrappingKey"),
+    ] {
+        for call in exported(&host(members)) {
+            assert_eq!(field(refused(call).await), name);
+        }
+    }
+    for none in ["undefined", "null", "'hidden'"] {
+        for call in exported(&js(none)) {
+            assert_eq!(field(refused(call).await), "storeName");
+        }
+    }
+    for (members, name) in [
+        ("{ homeserver: undefined }", "homeserver"),
+        ("{ homeserver: {} }", "get"),
+        ("{ paymentMethod: null }", "paymentMethod"),
+        ("{ paymentMethod: {} }", "declaration"),
+        ("{ extraPorts: 8443 }", "extraPorts"),
+        ("{ extraPorts: ['8443'] }", "extraPorts"),
+        ("{ extraPorts: [443, 65536] }", "extraPorts"),
+    ] {
+        let [begin, prepare, accept, complete, open] = exported(&host(members));
+        for call in [complete, open] {
+            assert_eq!(field(refused(call).await), name);
+        }
+        // An enrollment needs only the store before its end.
+        for call in [begin, prepare, accept] {
+            assert_eq!(refused(call).await["kind"], "Storage");
+        }
+    }
+}
+
+#[wasm_bindgen_test]
+async fn test_exports_enrollment_from_inside_a_callback_is_refused() {
+    for call in in_callback(|| exported(&host("{}"))) {
+        assert_eq!(refused(call).await["kind"], "Reentrant");
+    }
+}

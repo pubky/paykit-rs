@@ -16,6 +16,13 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `handoff_cases` lists what the rail must answer about a handoff in each situation, and `payment`
   makes the `RailPayment` to call its `pay` with. It needs the feature `test-support`.
 
+### Browser
+
+- The new crate `paykit-browser-js` is the start of a package for JavaScript in a browser. It enrolls
+  an app, opens and closes its wallet, keeps contacts and blocks, follows the feed, and lists and
+  acknowledges events and notices. It can't pay or request yet, and it isn't published: there is no
+  npm package.
+
 ### Local development
 
 - A wallet under development can use a Dispatch on the developer's own machine, over plain HTTP.

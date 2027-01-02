@@ -283,7 +283,7 @@ impl Enrollment {
     ///
     /// - [`WalletError::InvalidInput`] for `scopes`; for `capabilities` that lack one of
     ///   [`EnrollmentInfo::capabilities`] or break a rule of Dispatch wire 3.9 step 3; or for
-    ///   another value of `auth` the request can't carry, as `app_request`.
+    ///   another value of `auth` the request can't carry, as `authRequest`.
     /// - [`WalletError::EnrollmentConflict`] when the reference has a request for another
     ///   sign-in or other scopes.
     /// - [`WalletError::EnrollmentUnavailable`] before [`Enrollment::begin`] and after the join.
@@ -325,7 +325,7 @@ impl Enrollment {
                 let body = AppRequestBody::new(&keys, requested.scopes, &auth);
                 let request =
                     AppRequest::sign(&keys, body).map_err(|_| WalletError::InvalidInput {
-                        field: "app_request",
+                        field: "authRequest",
                     })?;
                 let state = State::Pending {
                     keys,
