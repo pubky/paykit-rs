@@ -14,7 +14,7 @@ totals
   virtual time: 240 ms
   rounds: 3
   wire bytes: up 4597, down 6442
-  store calls: get 163, scan 89, commit 7, commit_if 0, acquire 0
+  store calls: get 163, scan 90, commit 7, commit_if 0, acquire 0
   store bytes: read 12030, scanned 1028, written 26229
   timers armed: none
   rail calls: none
@@ -76,6 +76,7 @@ store bytes scanned by key family
   p/paykit/us/: 0
   proct/: 0
   rcread/: 0
+  unconf/: 0
 
 calls in order
   0 ms | mark start
