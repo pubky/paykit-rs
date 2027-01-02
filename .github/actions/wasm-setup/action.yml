@@ -3,12 +3,17 @@ description: >-
   The Rust toolchain with the wasm32 target, the build cache, and wasm-bindgen-cli at the
   version in Cargo.lock. Run it after the checkout.
 
+inputs:
+  toolchain:
+    description: The Rust toolchain to install and use.
+    default: stable
+
 runs:
   using: composite
   steps:
     - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
       with:
-        toolchain: stable
+        toolchain: ${{ inputs.toolchain }}
         targets: wasm32-unknown-unknown
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
     # The CLI must be the exact wasm-bindgen version in Cargo.lock, so the lock sets both the

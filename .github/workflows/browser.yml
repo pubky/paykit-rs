@@ -68,17 +68,23 @@ jobs:
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
 
-  # The npm package (paykit-browser-npm). It needs no Rust: the crate's native tests, in the CI
+  # The npm package (paykit-browser-npm): its sources, then its build with the real WebAssembly
+  # module, and what npm would pack. Nothing is published. The crate's native tests, in the CI
   # workflow, compare the samples that its types are checked against with what the crate gives.
   npm-package:
     name: npm package
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: paykit-browser-npm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/wasm-setup
+        with:
+          # The version that the wasm32 check pins, for the same reason. Also, the .wasm in the
+          # package shouldn't change with each Rust release.
+          toolchain: "1.100.1"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: paykit-browser-npm/.nvmrc
@@ -88,6 +94,10 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
+      # The only slow step, so it comes after the checks that need no build.
+      - run: npm run build
+      - run: npm run module:check
+      - run: npm run pack:check
 
   browser-tests:
     name: Tests (${{ matrix.engine }})
