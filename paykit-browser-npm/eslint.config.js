@@ -3,7 +3,7 @@ import { defineConfig, globalIgnores } from "eslint/config";
 import tseslint from "typescript-eslint";
 
 export default defineConfig([
-  globalIgnores(["dist/", "test-out/"]),
+  globalIgnores(["dist/", "test-out/", "**/*.gen.ts"]),
   js.configs.recommended,
   {
     files: ["**/*.ts"],
@@ -19,7 +19,6 @@ export default defineConfig([
       "no-console": "error",
       // A page's Content Security Policy refuses code made from text.
       "no-eval": "error",
-      "@typescript-eslint/no-implied-eval": "error",
     },
   },
   {

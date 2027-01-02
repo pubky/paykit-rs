@@ -1,9 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { relative } from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import ts from "typescript";
 import { VERSION } from "../src/index.js";
 
 // The tests run compiled, from test-out/test.
@@ -73,23 +70,11 @@ function exportProblems({ exports }: Manifest, built: ReadonlySet<string>): stri
   return problems;
 }
 
-/** The files that `tsc -p tsconfig.build.json` writes, as `exports` names them. */
+/** The files that the build makes of each source, as `exports` names them. */
 function builtFiles(): Set<string> {
-  const config = ts.getParsedCommandLineOfConfigFile(
-    fileURLToPath(new URL("tsconfig.build.json", packageRoot)),
-    {},
-    {
-      ...ts.sys,
-      onUnRecoverableConfigFileDiagnostic: ({ messageText }) =>
-        assert.fail(ts.flattenDiagnosticMessageText(messageText, "\n")),
-    },
-  );
-  assert(config);
-  return new Set(
-    config.fileNames
-      .flatMap((source) => ts.getOutputFileNames(config, source, !ts.sys.useCaseSensitiveFileNames))
-      .map((file) => `./${relative(fileURLToPath(packageRoot), file)}`),
-  );
+  const sources = readdirSync(new URL("src/", packageRoot), { encoding: "utf8", recursive: true });
+  const names = sources.filter((file) => file.endsWith(".ts")).map((file) => file.slice(0, -3));
+  return new Set(names.flatMap((name) => [`./dist/${name}.js`, `./dist/${name}.d.ts`]));
 }
 
 test("every version is that of the workspace", () => {

@@ -14,7 +14,7 @@ the docs of the types:
 | File | What it has |
 | --- | --- |
 | [`src/calls.ts`](src/calls.ts) | the functions that give a wallet, the wallet's calls, and the names of their arguments |
-| [`src/types/host.ts`](src/types/host.ts) | what the host gives a wallet: its store, its Homeserver reader and its payment method |
+| [`src/types/host.ts`](src/types/host.ts) | what the host gives a wallet: its store, its Homeserver reader and its payment method, with what that is given |
 | [`src/types/inputs.ts`](src/types/inputs.ts) | the objects that a page passes to a call |
 | [`src/types/answers.ts`](src/types/answers.ts) | what the calls answer, and their errors |
 
@@ -22,12 +22,15 @@ the docs of the types:
 
 The types are written by hand, and the Rust tests of `paykit-browser-js` hold them to the crate:
 
-- They write samples of every object that crosses to `test/answers.gen.ts` and `test/inputs.gen.ts`.
-  The compiler checks the types against those.
+- They write samples of every object that the crate gives to `test/answers.gen.ts`, and of those that a
+  page passes to a call to `test/inputs.gen.ts`. The compiler checks that the types allow each sample,
+  and nothing that no sample has. It doesn't find a name that a page passes, such as a `kind`, whose type
+  became any text.
 - They write the calls that the crate exports, with their arguments, to `src/calls.gen.ts`. The compiler
-  checks the interfaces in `src/calls.ts` against those.
-- Of what the host gives a wallet, they compare only the names: those in `src/types/host.ts` with those
-  the crate reads.
+  checks the interfaces in `src/calls.ts` against those, but not the order of the arguments: compare that
+  yourself.
+- Of what the host gives a wallet, and of a sign-in's `AuthRequest`, they compare only the names: those
+  in `src/types` with those the crate reads.
 
 Never edit the three files by hand. After a change of what crosses, the Rust tests fail until the files
 are written again. From the root of the repository:

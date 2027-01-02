@@ -3,9 +3,7 @@ export type Same<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
 
 /** Compiles only with the right answer to whether two types are the same. */
-export function same<A, B>(answer: Same<A, B>): boolean {
-  return answer;
-}
+export const same: <A, B>(answer: Same<A, B>) => void = () => undefined;
 
 /** What the samples have as `Member`: `undefined` for one that leaves it out. */
 type Given<Sample, Member extends PropertyKey> = Sample extends unknown

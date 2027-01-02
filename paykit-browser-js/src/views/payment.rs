@@ -74,22 +74,12 @@ impl PaymentOutcomeView {
     /// The view of `case`, of whose outcome the SDK says `was_paid`. One this version doesn't know
     /// may be paid, whatever the SDK says.
     pub(super) fn new(case: PaymentOutcomeCase, was_paid: WasPaid) -> Self {
-        let was_paid = match case {
-            PaymentOutcomeCase::Other { .. } => WasPaid::Maybe,
-            _ => was_paid,
+        let paid = match (&case, was_paid) {
+            (PaymentOutcomeCase::Other { .. }, _) | (_, WasPaid::Maybe) => "Maybe",
+            (_, WasPaid::Yes) => "Yes",
+            (_, WasPaid::No) => "No",
         };
-        Self {
-            case,
-            paid: paid(was_paid),
-        }
-    }
-}
-
-case_names! {
-    fn paid(WasPaid) in PAID {
-        Yes,
-        Maybe,
-        No,
+        Self { case, paid }
     }
 }
 

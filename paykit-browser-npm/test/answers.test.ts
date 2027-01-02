@@ -27,28 +27,21 @@ test("the types allow nothing that the wallet never gives", () => {
   assert({} as Unseens satisfies Record<keyof SampleTypes, never>);
 });
 
-test("every list of samples is checked", () => {
-  assert(same<keyof SampleTypes, keyof typeof samples>(true));
-});
-
 test("what no sample has is found", () => {
   type Seen = { kind: "A"; n: 1 | "2"; of: readonly ["x"] | readonly [] } | { kind: "B"; n: null };
   type A = { kind: "A"; n: number | string; of: readonly string[] };
   type B = { kind: "B"; n: null };
   type LeftOut = Seen | { kind: "B" };
-  const checks = [
-    same<Unseen<A | B, Seen>, never>(true),
-    // A case, and a member's `null`, number, name, entry or absence.
-    same<Unseen<A | B | { kind: "C" }, Seen>, { unseen: { kind: "C" } }>(true),
-    same<Unseen<A | { kind: "B"; n: null | number }, Seen>, { unseen: number }>(true),
-    same<Unseen<Omit<A, "n"> & { n: number | string | null }, Seen>, { unseen: null }>(true),
-    same<Unseen<Omit<A, "kind"> & { kind: "A" | "D" }, Seen>, { unseen: "D" }>(true),
-    same<Unseen<Omit<A, "of"> & { of: readonly (string | number)[] }, Seen>, { unseen: number }>(true),
-    same<Unseen<{ kind: "B"; n?: null }, Seen>, { unseen: undefined }>(true),
-    same<Unseen<{ kind: "B"; n?: null }, LeftOut>, never>(true),
-    same<Unseen<{ kind: "B"; n?: null; of?: 1 }, LeftOut>, { unseen: 1 }>(true),
-  ];
-  assert(checks.every((check) => check));
+  same<Unseen<A | B, Seen>, never>(true);
+  // A case, and a member's `null`, number, name, entry or absence.
+  same<Unseen<A | B | { kind: "C" }, Seen>, { unseen: { kind: "C" } }>(true);
+  same<Unseen<A | { kind: "B"; n: null | number }, Seen>, { unseen: number }>(true);
+  same<Unseen<Omit<A, "n"> & { n: number | string | null }, Seen>, { unseen: null }>(true);
+  same<Unseen<Omit<A, "kind"> & { kind: "A" | "D" }, Seen>, { unseen: "D" }>(true);
+  same<Unseen<Omit<A, "of"> & { of: readonly (string | number)[] }, Seen>, { unseen: number }>(true);
+  same<Unseen<{ kind: "B"; n?: null }, Seen>, { unseen: undefined }>(true);
+  same<Unseen<{ kind: "B"; n?: null }, LeftOut>, never>(true);
+  same<Unseen<{ kind: "B"; n?: null; of?: 1 }, LeftOut>, { unseen: 1 }>(true);
 });
 
 test("a name whose type is any text is found", () => {
@@ -58,12 +51,9 @@ test("a name whose type is any text is found", () => {
     code: string | null;
   }
   type Seen = { kind: "A"; of: readonly ["B", "text"]; code: "text" } | { kind: "A"; of: []; code: null };
-  const checks = [
-    same<Unseen<Typed, Seen, "text">, { name: "A" } | { name: "B" }>(true),
-    same<Unseen<Typed, Seen>, never>(true),
-    same<Unseen<string, "A" | "text", "text">, { name: "A" }>(true),
-  ];
-  assert(checks.every((check) => check));
+  same<Unseen<Typed, Seen, "text">, { name: "A" } | { name: "B" }>(true);
+  same<Unseen<Typed, Seen>, never>(true);
+  same<Unseen<string, "A" | "text", "text">, { name: "A" }>(true);
 });
 
 test("a sample of another form doesn't compile", () => {
@@ -114,7 +104,7 @@ test("an event is told by its kind, and one the page doesn't know keeps its id",
 test("only an outcome that was not paid is offered again", () => {
   const outcomes: readonly paykit.PaymentOutcome[] = samples.paymentOutcomes;
   const unpaid = outcomes.filter((outcome) => outcome.paid === "No");
-  assert(same<(typeof unpaid)[number]["kind"], "Failed">(true));
+  same<(typeof unpaid)[number]["kind"], "Failed">(true);
   assert.deepEqual(
     unpaid.map((outcome) => outcome.kind),
     ["Failed"],

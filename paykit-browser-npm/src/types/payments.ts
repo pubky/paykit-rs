@@ -45,7 +45,6 @@ interface OutcomeOf<Kind extends string, Paid extends "Yes" | "Maybe" | "No"> {
  * Pass it back as it is to `acknowledgePaymentOutcome` once you stored it.
  */
 export type PaymentOutcome =
-  /** Paid and recorded, and the payee is told. */
   | PaidOutcome
   /**
    * Paid, but the wallet stopped before it recorded that. Show it as paid. The wallet records it
@@ -56,7 +55,6 @@ export type PaymentOutcome =
   | OutcomeOf<"PaidOutcomeUnwritten", "Yes">
   /** Paid, but not recorded while the payment's activity record can't be read. */
   | OutcomeOf<"RecordHeld", "Yes">
-  /** Paid, but not recorded while the payment's activity record diverges. */
   | RecordDivergentOutcome
   /** Not known yet: the payment method hasn't said. It may still be paid. */
   | OutcomeOf<"Pending", "Maybe">
@@ -69,7 +67,6 @@ export type PaymentOutcome =
   | OutcomeOf<"Resolved", "Maybe">
   /** An outcome this version doesn't know. It may be paid. It can't be passed back. */
   | OutcomeOf<"Other", "Maybe">
-  /** Not paid, for good. Another payment is a new attempt. */
   | FailedOutcome;
 
 /** Paid and recorded, and the payee is told. */

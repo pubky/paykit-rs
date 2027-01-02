@@ -88,6 +88,27 @@ fn write_or_check(file: &Path, text: &str, asked: Option<&str>) {
     );
 }
 
+/// Each struct and enum that the module `name` of this crate and the files in its folder declare, after
+/// the name of its file. Those in folders further down are for tests.
+pub(crate) fn declared_types(name: &str) -> Vec<(String, String)> {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let in_folder = fs::read_dir(source.join(name)).unwrap();
+    let in_folder = in_folder.map(|entry| entry.unwrap().path());
+    let files = in_folder.filter(|path| path.is_file());
+    let mut declared = Vec::new();
+    for file in files.chain([source.join(name).with_extension("rs")]) {
+        let module = file.file_stem().unwrap().to_str().unwrap();
+        for line in fs::read_to_string(&file).unwrap().lines() {
+            let mut words = line.split(' ').skip_while(|word| word.starts_with("pub"));
+            if let (Some("struct" | "enum"), Some(rest)) = (words.next(), words.next()) {
+                let name = rest.split(|c: char| !c.is_ascii_alphanumeric()).next();
+                declared.push((module.to_owned(), name.unwrap().to_owned()));
+            }
+        }
+    }
+    declared
+}
+
 #[test]
 fn test_testing_file_that_is_old_or_missing_is_refused_and_written_only_if_asked() {
     let file = env::temp_dir().join(format!("paykit-browser-js-{}.ts", std::process::id()));

@@ -46,16 +46,16 @@ export const shownDestinations = [
 ] as const satisfies readonly ShownDestination[];
 
 export const paymentOutcomes = [
-  {"attemptId":"AQEBAQEBAQEBAQEBAQEBAQ","kind":"Paid","paid":"Yes","proofMessageId":"message-1"},
-  {"attemptId":"AQEBAQEBAQEBAQEBAQEBAQ","kind":"Paid","paid":"Yes","proofMessageId":null},
-  {"attemptId":"AQEBAQEBAQEBAQEBAQEBAQ","kind":"PaidUnreported","paid":"Yes"},
-  {"attemptId":"AQEBAQEBAQEBAQEBAQEBAQ","kind":"Failed","paid":"No","reason":"not sent"},
-  {"attemptId":"AQEBAQEBAQEBAQEBAQEBAQ","kind":"Pending","paid":"Maybe"},
-  {"attemptId":"AQEBAQEBAQEBAQEBAQEBAQ","kind":"Uncertain","paid":"Maybe"},
-  {"attemptId":"AQEBAQEBAQEBAQEBAQEBAQ","kind":"PaidOutcomeUnwritten","paid":"Yes"},
-  {"attemptId":"AQEBAQEBAQEBAQEBAQEBAQ","kind":"RecordHeld","paid":"Yes"},
-  {"attemptId":"AQEBAQEBAQEBAQEBAQEBAQ","kind":"RecordDivergent","paid":"Yes","record":"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"},
-  {"attemptId":"AQEBAQEBAQEBAQEBAQEBAQ","kind":"Resolved","paid":"Maybe"},
+  {"kind":"Paid","attemptId":"BwcHBwcHBwcHBwcHBwcHBw","proofMessageId":"proof-1","paid":"Yes"},
+  {"kind":"Paid","attemptId":"BwcHBwcHBwcHBwcHBwcHBw","proofMessageId":null,"paid":"Yes"},
+  {"kind":"PaidUnreported","attemptId":"BwcHBwcHBwcHBwcHBwcHBw","paid":"Yes"},
+  {"kind":"Failed","attemptId":"BwcHBwcHBwcHBwcHBwcHBw","reason":"no route","paid":"No"},
+  {"kind":"Pending","attemptId":"BwcHBwcHBwcHBwcHBwcHBw","paid":"Maybe"},
+  {"kind":"Uncertain","attemptId":"BwcHBwcHBwcHBwcHBwcHBw","paid":"Maybe"},
+  {"kind":"PaidOutcomeUnwritten","attemptId":"BwcHBwcHBwcHBwcHBwcHBw","paid":"Yes"},
+  {"kind":"RecordHeld","attemptId":"BwcHBwcHBwcHBwcHBwcHBw","paid":"Yes"},
+  {"kind":"RecordDivergent","attemptId":"BwcHBwcHBwcHBwcHBwcHBw","record":"CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg","paid":"Yes"},
+  {"kind":"Resolved","attemptId":"BwcHBwcHBwcHBwcHBwcHBw","paid":"Maybe"},
 ] as const satisfies readonly KnownPaymentOutcome[];
 
 export const requestDrafts = [

@@ -106,8 +106,6 @@ export interface PaykitCalls {
  *   `unacknowledgedEvents` lists, and wait for the next read that succeeds before you acknowledge as
  *   above. An event first listed after that read began waits for the one after it.
  *
- * Take a `kind` you don't know like `Other`: store the event's `id`, and acknowledge it as usual.
- *
  * While `unacknowledgedEvents` still lists a `StoredEntryDropped` of a message that waited for admission
  * after the read, acknowledge only up to the event before it.
  *

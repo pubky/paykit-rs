@@ -3,17 +3,17 @@
 //! have every member that the parsers here know, left out and `null` wherever its parser takes that.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::Path;
 
-use paykit_sdk::{payload_hash, AttemptId, PayOutcome, PaymentDoubt, PaymentEndpointPayload};
+use paykit_sdk::PaymentDoubt;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
+use super::payment::tests::{outcomes, shown_destination};
+use super::testing::with;
 use super::*;
 use crate::refusals::Refusals;
 use crate::test_world::{may_be_paid, BOLT11, PAYLOAD};
-use crate::testing::{assert_written, SampleFile, ONCHAIN};
+use crate::testing::{assert_written, declared_types, SampleFile, ONCHAIN};
 use crate::views::payment::PaymentOutcomeView;
 use crate::views::refusal::RefusalView;
 use crate::views::{AmountView, RequestIdView};
@@ -97,36 +97,6 @@ fn set_null(given: &mut Value, member: &str) {
     given[member] = Value::Null;
 }
 
-/// `given` with `member` set to `value`.
-fn with(given: &Value, member: &str, value: &Value) -> Value {
-    let mut given = given.clone();
-    given[member] = value.clone();
-    given
-}
-
-/// An outcome of each kind that can be acknowledged, as the page gets it.
-fn outcomes() -> Vec<Value> {
-    let attempt = AttemptId::from_bytes([1; 16]);
-    let outcomes = [
-        PayOutcome::paid(attempt, Some("message-1".into())),
-        PayOutcome::paid(attempt, None),
-        PayOutcome::paid_unreported(attempt),
-        PayOutcome::failed(attempt, "not sent".into()),
-        PayOutcome::pending(attempt),
-        PayOutcome::uncertain(attempt),
-        PayOutcome::paid_outcome_unwritten(attempt),
-        PayOutcome::record_held(attempt),
-        PayOutcome::record_divergent(attempt, [2; 32]),
-        PayOutcome::resolved(attempt),
-    ];
-    let given = outcomes.map(|outcome| {
-        let given = serde_json::to_value(PaymentOutcomeView::from(outcome.clone())).unwrap();
-        assert_eq!(payment_outcome(&given.to_string()).unwrap(), outcome);
-        given
-    });
-    given.into()
-}
-
 #[test]
 fn test_inputs_have_the_types_of_the_npm_package() {
     let mut file = SampleFile::default();
@@ -158,23 +128,21 @@ fn test_inputs_have_the_types_of_the_npm_package() {
     let input = Input::new(names::<payment::PreviewOptions>(), options, &takes);
     file.list("previewOptions", "PreviewOptions", input.samples());
 
-    let hash = payload_hash(&PaymentEndpointPayload::new(PAYLOAD).unwrap());
-    let shown = json!({
-        "appId": app_id, "identifier": BOLT11, "payload": PAYLOAD,
-        "payloadHash": bytes_text(&hash), "amount": amount, "publicEndpoints": false,
-        "confirmations": [refusal],
-    });
+    let (given, _) = shown_destination();
+    let shown = with(&given["destination"], "confirmations", json!([refusal]));
     let options = json!({
         "destination": shown, "unconfirmedIdentity": true, "confirmed": [reference],
     });
     let takes = |given: &Value| payment_options(&given.to_string(), &refusals).is_ok();
     let input = Input::new(names::<payment::PaymentOptions>(), options.clone(), &takes);
     file.list("paymentOptions", "PaymentOptions", input.samples());
-    let takes_shown = |given: &Value| takes(&with(&options, "destination", given));
+    let takes_shown = |given: &Value| takes(&with(&options, "destination", given.clone()));
     let input = Input::new(names::<payment::Destination>(), shown, &takes_shown);
     file.list("shownDestinations", "ShownDestination", input.samples());
 
-    file.list("paymentOutcomes", "KnownPaymentOutcome", outcomes());
+    let outcomes = outcomes().into_iter();
+    let outcomes = outcomes.map(|(outcome, ..)| PaymentOutcomeView::from(outcome));
+    file.list("paymentOutcomes", "KnownPaymentOutcome", outcomes.collect());
 
     let endpoint = json!({"identifier": BOLT11, "payload": PAYLOAD});
     let destinations = [
@@ -190,10 +158,10 @@ fn test_inputs_have_the_types_of_the_npm_package() {
         "metadataJson": r#"{"order":"1"}"#, "inviteCode": "invite-1",
     });
     let takes = |given: &Value| request_draft(&given.to_string()).is_ok();
-    let takes_in = |member: &str, given: &Value| takes(&with(&draft, member, given));
+    let takes_in = |member: &str, given: &Value| takes(&with(&draft, member, given.clone()));
     let to_others = destinations[1..].iter();
     let to_others: Vec<_> = to_others
-        .map(|to| with(&draft, "destination", to))
+        .map(|to| with(&draft, "destination", to.clone()))
         .collect();
     assert!(to_others.iter().all(takes));
     let input = Input::new(names::<payee::Draft>(), draft.clone(), &takes);
@@ -227,7 +195,7 @@ fn test_inputs_have_the_types_of_the_npm_package() {
     let input = Input::new(of_request, endpoint.clone(), &takes_endpoint);
     file.list("requestEndpoints", "RequestEndpoint", input.samples());
 
-    let endpoint = with(&endpoint, "singleUse", &json!(true));
+    let endpoint = with(&endpoint, "singleUse", json!(true));
     let takes = |given: &Value| private_list(&json!([given]).to_string()).is_ok();
     let input = Input::new(names::<payee::Endpoint>(), endpoint, &takes);
     file.list(
@@ -251,20 +219,17 @@ fn test_inputs_have_the_types_of_the_npm_package() {
 
 #[test]
 fn test_inputs_have_samples_of_every_object() {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/input");
-    let mut checked = Vec::new();
-    for module in ["payee", "payment", "scopes"] {
-        let source = fs::read_to_string(folder.join(format!("{module}.rs"))).unwrap();
-        for line in source.lines() {
-            let Some((_, name)) = line.split_once("struct ") else {
-                continue;
-            };
-            let name = name.split(' ').next().unwrap();
-            checked.push(format!("names::<{module}::{name}>()"));
+    let declared = declared_types("input");
+    let declared: Vec<_> = declared
+        .iter()
+        .map(|(module, name)| format!("{module}::{name}"))
+        .collect();
+    assert!(declared.contains(&"payee::Draft".to_owned()));
+    for object in declared {
+        // What a page gets, and what makes the samples here.
+        if !["input::WholeNumber", "samples::Input"].contains(&object.as_str()) {
+            let sampled = include_str!("samples.rs").contains(&format!("names::<{object}>()"));
+            assert!(sampled, "{object}");
         }
-    }
-    assert!(checked.contains(&"names::<payee::Draft>()".to_owned()));
-    for object in checked {
-        assert!(include_str!("samples.rs").contains(&object), "{object}");
     }
 }

@@ -8,8 +8,6 @@
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::Path;
 
 use paykit_sdk::{PaykitError, WasPaid};
 
@@ -30,7 +28,7 @@ use super::super::request::*;
 use super::*;
 use crate::error::{WalletFailure, QUOTA_LIMITS};
 use crate::input::payment_outcome;
-use crate::testing::{assert_written, SampleFile};
+use crate::testing::{assert_written, declared_types, SampleFile};
 
 /// A type with samples of all its forms.
 trait Sample: Sized {
@@ -252,9 +250,10 @@ samples! {
     versions: "Version" = VersionView { generation, version }
 
     walletReceiveReports: "WalletReceiveReport" = ReceiveReportView {
-        generation, sequence, stopped, more, held_cursor, senders_awaited, events, applied,
-        held_messages, resends, resend_refused, records_unlisted, scope_keys_awaited,
-        key_epochs_awaited, account_gone, divergent, app_record_owed,
+        generation, sequence, stopped, more, held_cursor, senders_awaited,
+        events = events_of_reports(), applied, held_messages, resends, resend_refused,
+        records_unlisted, scope_keys_awaited, key_epochs_awaited, account_gone, divergent,
+        app_record_owed,
     }
     cursorStatuses: "CursorStatus" = CursorView [
         Clean,
@@ -507,10 +506,23 @@ impl Sample for EventView {
     }
 }
 
-// Of a read, either the report or the error is there.
+/// The events of each sample of a report. They are many, so only the first report has them. The member
+/// with the most values, the cursor, says how many samples there are.
+fn events_of_reports() -> Vec<Vec<EventView>> {
+    let reports = Option::<CursorView>::samples().len();
+    let mut events = vec![EventView::as_member()];
+    events.resize_with(reports, Vec::new);
+    events
+}
+
+// Of a read, either the report or the error is there. The events of a report are in its own list.
 impl Sample for FeedReadView {
     fn samples() -> Vec<Self> {
         let report = ReceiveReportView::as_member().into_iter().next();
+        let report = report.map(|report| ReceiveReportView {
+            events: Vec::new(),
+            ..report
+        });
         let error = ErrorView::as_member().into_iter().next();
         [(report, None), (None, error)]
             .map(|(report, error)| Self { report, error })
@@ -571,21 +583,8 @@ fn test_answers_have_the_types_of_the_npm_package() {
 
 #[test]
 fn test_answers_have_samples_of_every_view() {
-    let views = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views");
-    let mut sources = include_str!("../../views.rs").to_owned();
-    for entry in fs::read_dir(views).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_file() {
-            sources += &fs::read_to_string(path).unwrap();
-        }
-    }
-    let declared = sources.lines().filter_map(|line| {
-        let shape = line
-            .strip_prefix("pub struct ")
-            .or(line.strip_prefix("pub enum "))?;
-        shape.split(|c: char| !c.is_ascii_alphanumeric()).next()
-    });
-    let declared: Vec<&str> = declared.collect();
+    let declared = declared_types("views");
+    let declared: Vec<&str> = declared.iter().map(|(_, view)| view.as_str()).collect();
     assert!(declared.contains(&"AmountView") && declared.contains(&"EvidenceView"));
     for view in declared {
         assert!(include_str!("answers.rs").contains(view), "{view}");
@@ -604,7 +603,7 @@ fn test_answers_have_each_outcome_once_for_each_form() {
     let outcomes = PaymentOutcomeView::samples();
     assert_eq!(outcomes.len(), PaymentOutcomeCase::samples().len());
     let answers: BTreeSet<&str> = outcomes.iter().map(|outcome| outcome.paid).collect();
-    assert_eq!(answers, PAID.iter().copied().collect());
+    assert_eq!(answers, BTreeSet::from(["Yes", "Maybe", "No"]));
     for outcome in outcomes {
         let failed = matches!(outcome.case, PaymentOutcomeCase::Failed { .. });
         assert_eq!(outcome.paid == "No", failed);
